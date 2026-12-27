@@ -14,6 +14,10 @@ readme = "README.md"
 
 [workspace.dependencies]
 runcollect-core = { path = "crates/runcollect-core", version = "0.1.0" }
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+anyhow = { version = "1.0", default-features = false, features = ["std"] }
 arch-lint = "0.11"
 # The test tools are here from the start, so that nobody writes a snapshot
 # comparison or a timing loop by hand: insta for snapshots, Criterion for

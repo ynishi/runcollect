@@ -49,10 +49,10 @@
 //! help text. Typical workflow:
 //!
 //! ```text
-//! runcollect collect --repo <path> --ledger <tokenprobe.jsonl> --out <dir>
-//! runcollect export --in <dir> --format runchart
-//! runcollect snapshot --in <dir> --runchart-json <file> --out <public.json>
-//! runcollect event add --kind <kind> --title <text> [--at <RFC3339>]
+//! runcollect collect --repo <path> [--repo-name <owner/name>] [--ledger <jsonl>] --out <dir> [--rework-window-days <days>] [--gh-ci]
+//! runcollect export --in <dir> [--out <file>]
+//! runcollect snapshot --in <dir> --allow-repo <repo>... [--events <jsonl>] --out <public.json>
+//! runcollect event add --events <jsonl> --kind <model|jig|process> --title <text> --repo <name> [--at <unix-secs>]
 //! runcollect doctor --in <dir>
 //! ```
 //!

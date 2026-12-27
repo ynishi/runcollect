@@ -18,7 +18,7 @@ readme.workspace = true
 # boundary.
 [features]
 default = ["cli"]
-cli = []
+cli = ["dep:clap", "dep:anyhow"]
 
 [[bin]]
 name = "runcollect"
@@ -30,6 +30,10 @@ doc = false
 
 [dependencies]
 runcollect-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap = { workspace = true, optional = true }
+anyhow = { workspace = true, optional = true }
 
 [dev-dependencies]
 arch-lint.workspace = true

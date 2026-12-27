@@ -2,9 +2,10 @@
 
 use runcollect::app::{self, AppError, Clock, EventStore, GitSource, SnapshotSink, TokenSource};
 use runcollect::domain::{
-    AttributionMethod, ClearedSnapshot, DomainError, ProcessEvent, ProcessEventKind,
-    PublicSnapshot, ReviewRound, ReworkFact, UnattributedRow, WorkUnit, add_review_round,
-    append_process_event, attribute_row, build_process_timeline, check_conservation,
+    AccountSummary, AttributionMethod, ClearedSnapshot, DomainError, ModelSummary, ProcessEvent,
+    ProcessEventKind, PublicEventSummary, PublicSnapshot, PublicTrialSummary, ReviewRound,
+    ReworkFact, UnattributedRow, WorkUnit, add_review_round, append_process_event, attribute_row,
+    attribute_row_with_lookback, build_process_timeline, build_public_snapshot, check_conservation,
     clear_for_public, compute_lead_time, into_public_snapshot, lead_time_secs,
     new_attribution_ledger, new_process_event, new_process_timeline, new_work_unit,
     new_work_unit_id, record_rework,
@@ -271,6 +272,58 @@ fn attribution_ledger_methods_and_conservation() {
     assert_eq!(ledger.allocated_cost_micros, 8_000);
     assert_eq!(ledger.unallocated_cost_micros, 2_000);
     assert!(check_conservation(&ledger, 2_000, 10_000));
+
+    // Single-commit work unit (started_at == merged_at) matches untagged rows
+    // within [commit_ts - fallback_window_secs, commit_ts].
+    let single_id =
+        new_work_unit_id("ynishi/runcollect".to_string(), "abc1234".to_string()).expect("valid id");
+    let single_units = vec![new_work_unit(
+        single_id,
+        vec!["abc1234".to_string()],
+        5_000,
+        Some(5_000),
+        true,
+    )];
+    let mut single_ledger = new_attribution_ledger();
+    attribute_row(
+        &mut single_ledger,
+        UnattributedRow {
+            call_id: "c-before".to_string(),
+            account: "a".to_string(),
+            model: "m".to_string(),
+            tokens: 300,
+            cost_micros: 900,
+            explicit_work_unit: None,
+            timestamp: 4_000,
+        },
+        &single_units,
+        1_800,
+    );
+    attribute_row_with_lookback(
+        &mut single_ledger,
+        UnattributedRow {
+            call_id: "c-too-old".to_string(),
+            account: "a".to_string(),
+            model: "m".to_string(),
+            tokens: 200,
+            cost_micros: 600,
+            explicit_work_unit: None,
+            timestamp: 2_000,
+        },
+        &single_units,
+        1_800,
+        1_800,
+    );
+    assert_eq!(
+        single_ledger.rows[0].method,
+        AttributionMethod::TimeWindowFallback
+    );
+    assert_eq!(
+        single_ledger.rows[0].work_unit_key.as_deref(),
+        Some("abc1234")
+    );
+    assert_eq!(single_ledger.rows[1].method, AttributionMethod::Unallocated);
+    assert!(check_conservation(&single_ledger, 500, 1_500));
 }
 
 #[test]
@@ -335,6 +388,10 @@ fn public_gate_rejects_leaks_and_disallowed_repos_and_publish_consumes_once() {
         allocated_cost_micros: 500,
         unallocated_cost_micros: 0,
         event_count: 0,
+        by_account: Vec::new(),
+        by_model: Vec::new(),
+        events: Vec::new(),
+        trials: Vec::new(),
     };
     assert_eq!(
         clear_for_public(leak_home, &allowed),
@@ -355,12 +412,134 @@ fn public_gate_rejects_leaks_and_disallowed_repos_and_publish_consumes_once() {
         allocated_cost_micros: 500,
         unallocated_cost_micros: 0,
         event_count: 0,
+        by_account: Vec::new(),
+        by_model: Vec::new(),
+        events: Vec::new(),
+        trials: Vec::new(),
     };
     assert_eq!(
         clear_for_public(leak_secret, &allowed),
         Err(DomainError::LeakDetected {
             field: "repo".to_string(),
             pattern: "sk-".to_string(),
+        })
+    );
+
+    let leak_event_title = PublicSnapshot {
+        repo: "ynishi/runcollect".to_string(),
+        generated_at: 5_000,
+        work_unit_count: 0,
+        first_pass_count: 0,
+        rework_count: 0,
+        allocated_tokens: 0,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 0,
+        unallocated_cost_micros: 0,
+        event_count: 1,
+        by_account: Vec::new(),
+        by_model: Vec::new(),
+        events: vec![PublicEventSummary {
+            timestamp: 4_000,
+            kind: ProcessEventKind::ProcessChange,
+            title: "Rotated ghp_secret123 key".to_string(),
+        }],
+        trials: Vec::new(),
+    };
+    assert_eq!(
+        clear_for_public(leak_event_title, &allowed),
+        Err(DomainError::LeakDetected {
+            field: "events.title".to_string(),
+            pattern: "ghp_".to_string(),
+        })
+    );
+
+    let leak_account = PublicSnapshot {
+        repo: "ynishi/runcollect".to_string(),
+        generated_at: 5_000,
+        work_unit_count: 0,
+        first_pass_count: 0,
+        rework_count: 0,
+        allocated_tokens: 0,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 0,
+        unallocated_cost_micros: 0,
+        event_count: 0,
+        by_account: vec![AccountSummary {
+            account: "acct-token=secret".to_string(),
+            row_count: 1,
+            tokens: 10,
+            cost_micros: 50,
+        }],
+        by_model: Vec::new(),
+        events: Vec::new(),
+        trials: Vec::new(),
+    };
+    assert_eq!(
+        clear_for_public(leak_account, &allowed),
+        Err(DomainError::LeakDetected {
+            field: "by_account.account".to_string(),
+            pattern: "token=".to_string(),
+        })
+    );
+
+    let leak_model = PublicSnapshot {
+        repo: "ynishi/runcollect".to_string(),
+        generated_at: 5_000,
+        work_unit_count: 0,
+        first_pass_count: 0,
+        rework_count: 0,
+        allocated_tokens: 0,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 0,
+        unallocated_cost_micros: 0,
+        event_count: 0,
+        by_account: Vec::new(),
+        by_model: vec![ModelSummary {
+            model: "sk-model-leak".to_string(),
+            row_count: 1,
+            tokens: 10,
+            cost_micros: 50,
+        }],
+        events: Vec::new(),
+        trials: Vec::new(),
+    };
+    assert_eq!(
+        clear_for_public(leak_model, &allowed),
+        Err(DomainError::LeakDetected {
+            field: "by_model.model".to_string(),
+            pattern: "sk-".to_string(),
+        })
+    );
+
+    let leak_trial_key = PublicSnapshot {
+        repo: "ynishi/runcollect".to_string(),
+        generated_at: 5_000,
+        work_unit_count: 1,
+        first_pass_count: 1,
+        rework_count: 0,
+        allocated_tokens: 0,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 0,
+        unallocated_cost_micros: 0,
+        event_count: 0,
+        by_account: Vec::new(),
+        by_model: Vec::new(),
+        events: Vec::new(),
+        trials: vec![PublicTrialSummary {
+            work_unit_key: concat!("/", "Users/", "dev/proj#1").to_string(),
+            merged_at: Some(4_500),
+            lead_time_secs: 100,
+            ci_first_pass: true,
+            had_rework: false,
+            allocated_tokens: 0,
+            allocated_cost_micros: 0,
+        }],
+    };
+    assert_eq!(
+        clear_for_public(leak_trial_key, &allowed),
+        Err(DomainError::LeakDetected {
+            field: "trials.work_unit_key".to_string(),
+            pattern: "/Users/".to_string(),
         })
     );
 
@@ -375,6 +554,10 @@ fn public_gate_rejects_leaks_and_disallowed_repos_and_publish_consumes_once() {
         allocated_cost_micros: 500,
         unallocated_cost_micros: 0,
         event_count: 0,
+        by_account: Vec::new(),
+        by_model: Vec::new(),
+        events: Vec::new(),
+        trials: Vec::new(),
     };
     assert_eq!(
         clear_for_public(private_repo, &allowed),
@@ -483,4 +666,58 @@ fn app_use_cases_collect_export_record_event_and_diagnose() {
     assert_eq!(recorded.timestamp, 9_000);
     assert_eq!(store.events.len(), 1);
     assert_eq!(store.events[0], recorded);
+
+    // Verify 4-view PublicSnapshot aggregation and deterministic sorting.
+    let mut multi_ledger = new_attribution_ledger();
+    attribute_row(
+        &mut multi_ledger,
+        UnattributedRow {
+            call_id: "r1".to_string(),
+            account: "zeta".to_string(),
+            model: "model-b".to_string(),
+            tokens: 400,
+            cost_micros: 1_200,
+            explicit_work_unit: Some("pr#10".to_string()),
+            timestamp: 1_200,
+        },
+        &collected.work_units,
+        600,
+    );
+    attribute_row(
+        &mut multi_ledger,
+        UnattributedRow {
+            call_id: "r2".to_string(),
+            account: "alpha".to_string(),
+            model: "model-a".to_string(),
+            tokens: 600,
+            cost_micros: 1_800,
+            explicit_work_unit: Some("pr#10".to_string()),
+            timestamp: 1_300,
+        },
+        &collected.work_units,
+        600,
+    );
+    let timeline = build_process_timeline(vec![recorded]).expect("timeline");
+    let snap = build_public_snapshot(
+        "ynishi/runcollect".to_string(),
+        9_500,
+        &collected.work_units,
+        &multi_ledger,
+        &timeline,
+    );
+    assert_eq!(snap.by_account.len(), 2);
+    assert_eq!(snap.by_account[0].account, "alpha");
+    assert_eq!(snap.by_account[0].tokens, 600);
+    assert_eq!(snap.by_account[1].account, "zeta");
+    assert_eq!(snap.by_account[1].tokens, 400);
+    assert_eq!(snap.by_model.len(), 2);
+    assert_eq!(snap.by_model[0].model, "model-a");
+    assert_eq!(snap.by_model[1].model, "model-b");
+    assert_eq!(snap.events.len(), 1);
+    assert_eq!(snap.events[0].title, "Adopt rsfx linear gate");
+    assert_eq!(snap.trials.len(), 1);
+    assert_eq!(snap.trials[0].work_unit_key, "pr#10");
+    assert_eq!(snap.trials[0].lead_time_secs, 1_000);
+    assert_eq!(snap.trials[0].allocated_tokens, 1_000);
+    assert_eq!(snap.trials[0].allocated_cost_micros, 3_000);
 }

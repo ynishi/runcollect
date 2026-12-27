@@ -405,12 +405,93 @@ pub mod domain {
         }
     }
 
+    /// Consume one linear [`UnattributedRow`] and record it into `ledger` with an
+    /// explicit pre-start lookback window for time-window fallback attribution.
+    ///
+    /// Resolution order:
+    /// 1. `ExplicitTag` if `explicit_work_unit` matches a known work unit key.
+    /// 2. `TimeWindowFallback` if `timestamp` falls within a work unit's
+    ///    `[started_at - fallback_lookback_secs, merged_at.unwrap_or(started_at + fallback_window_secs)]`.
+    /// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
+    pub fn attribute_row_with_lookback(
+        ledger: &mut AttributionLedger,
+        row: UnattributedRow,
+        work_units: &[WorkUnit],
+        fallback_window_secs: u64,
+        fallback_lookback_secs: u64,
+    ) {
+        let UnattributedRow {
+            call_id,
+            account,
+            model,
+            tokens,
+            cost_micros,
+            explicit_work_unit,
+            timestamp,
+        } = row;
+
+        let mut matched_key: Option<String> = None;
+        let mut method = AttributionMethod::Unallocated;
+
+        if let Some(ref tag) = explicit_work_unit {
+            for wu in work_units {
+                if wu.id.key.as_str() == tag.as_str() {
+                    matched_key = Some(wu.id.key.clone());
+                    method = AttributionMethod::ExplicitTag;
+                    break;
+                }
+            }
+        }
+
+        if matched_key.is_none() {
+            for wu in work_units {
+                let end = match wu.merged_at {
+                    Some(m) => m,
+                    None => wu.started_at.saturating_add(fallback_window_secs),
+                };
+                let start = wu.started_at.saturating_sub(fallback_lookback_secs);
+                if timestamp >= start && timestamp <= end {
+                    matched_key = Some(wu.id.key.clone());
+                    method = AttributionMethod::TimeWindowFallback;
+                    break;
+                }
+            }
+        }
+
+        match method {
+            AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
+                ledger.allocated_tokens = ledger.allocated_tokens.saturating_add(tokens);
+                ledger.allocated_cost_micros =
+                    ledger.allocated_cost_micros.saturating_add(cost_micros);
+            }
+            AttributionMethod::Unallocated => {
+                ledger.unallocated_tokens = ledger.unallocated_tokens.saturating_add(tokens);
+                ledger.unallocated_cost_micros =
+                    ledger.unallocated_cost_micros.saturating_add(cost_micros);
+            }
+        }
+
+        ledger.rows.push(AttributedRow {
+            call_id,
+            account,
+            model,
+            tokens,
+            cost_micros,
+            work_unit_key: matched_key,
+            method,
+            timestamp,
+        });
+    }
+
     /// Consume one linear [`UnattributedRow`] and record it into `ledger`.
     ///
     /// Resolution order:
     /// 1. `ExplicitTag` if `explicit_work_unit` matches a known work unit key.
     /// 2. `TimeWindowFallback` if `timestamp` falls within a work unit's
     ///    `[started_at, merged_at.unwrap_or(started_at + fallback_window_secs)]`.
+    ///    For single-commit work units where `merged_at == Some(started_at)`,
+    ///    the window extends backwards by `fallback_window_secs` so untagged calls
+    ///    leading up to the commit are attributed.
     /// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
     pub fn attribute_row(
         ledger: &mut AttributionLedger,
@@ -443,11 +524,17 @@ pub mod domain {
 
         if matched_key.is_none() {
             for wu in work_units {
-                let end = match wu.merged_at {
-                    Some(m) => m,
-                    None => wu.started_at.saturating_add(fallback_window_secs),
+                let (start, end) = match wu.merged_at {
+                    Some(m) if m == wu.started_at => {
+                        (wu.started_at.saturating_sub(fallback_window_secs), m)
+                    }
+                    Some(m) => (wu.started_at, m),
+                    None => (
+                        wu.started_at,
+                        wu.started_at.saturating_add(fallback_window_secs),
+                    ),
                 };
-                if timestamp >= wu.started_at && timestamp <= end {
+                if timestamp >= start && timestamp <= end {
                     matched_key = Some(wu.id.key.clone());
                     method = AttributionMethod::TimeWindowFallback;
                     break;
@@ -776,6 +863,62 @@ pub mod domain {
         Ok(ProcessTimeline { events })
     }
 
+    /// Allowlist-only token and cost summary grouped by account label.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AccountSummary {
+        /// Account label that incurred the usage.
+        pub account: String,
+        /// Number of ledger rows attributed to this account.
+        pub row_count: u64,
+        /// Total tokens consumed by this account.
+        pub tokens: u64,
+        /// Total cost in micro-USD incurred by this account.
+        pub cost_micros: u64,
+    }
+
+    /// Allowlist-only token and cost summary grouped by model identifier.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ModelSummary {
+        /// Model identifier used for the calls.
+        pub model: String,
+        /// Number of ledger rows attributed to this model.
+        pub row_count: u64,
+        /// Total tokens consumed by this model.
+        pub tokens: u64,
+        /// Total cost in micro-USD incurred by this model.
+        pub cost_micros: u64,
+    }
+
+    /// Allowlist-only public summary of a timestamped process event.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PublicEventSummary {
+        /// Unix timestamp (seconds) when the change took effect.
+        pub timestamp: u64,
+        /// Category of the process event.
+        pub kind: ProcessEventKind,
+        /// Short non-empty title describing the change.
+        pub title: String,
+    }
+
+    /// Allowlist-only public summary of a single work-unit trial.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PublicTrialSummary {
+        /// Work-unit key (e.g. `owner/repo#42` or short commit hash).
+        pub work_unit_key: String,
+        /// Unix timestamp (seconds) when the work unit was merged, if merged.
+        pub merged_at: Option<u64>,
+        /// Elapsed lead time in seconds (`0` when unmerged).
+        pub lead_time_secs: u64,
+        /// Whether CI passed on the first attempt.
+        pub ci_first_pass: bool,
+        /// Whether post-merge rework was recorded.
+        pub had_rework: bool,
+        /// Total tokens attributed to this work unit.
+        pub allocated_tokens: u64,
+        /// Total cost (micro-USD) attributed to this work unit.
+        pub allocated_cost_micros: u64,
+    }
+
     /// Allowlist-only aggregate payload for public dashboards.
     ///
     /// Structurally excludes prompts, diffs, commit bodies, local paths,
@@ -802,6 +945,14 @@ pub mod domain {
         pub unallocated_cost_micros: u64,
         /// Number of process events included in the timeline.
         pub event_count: u64,
+        /// Per-account token and cost totals sorted by account name ascending.
+        pub by_account: Vec<AccountSummary>,
+        /// Per-model token and cost totals sorted by model name ascending.
+        pub by_model: Vec<ModelSummary>,
+        /// Public summaries of process events in timeline order.
+        pub events: Vec<PublicEventSummary>,
+        /// Public summaries of individual work-unit trials.
+        pub trials: Vec<PublicTrialSummary>,
     }
 
     /// Linear capability proof that a [`PublicSnapshot`] passed allowlist and
@@ -828,14 +979,88 @@ pub mod domain {
     ) -> PublicSnapshot {
         let mut first_pass_count: u64 = 0;
         let mut rework_count: u64 = 0;
+        let mut trials: Vec<PublicTrialSummary> = Vec::with_capacity(work_units.len());
+
         for wu in work_units {
+            let had_rework = wu.judgement.rework.is_some();
             if wu.judgement.ci_first_pass {
                 first_pass_count += 1;
             }
-            if wu.judgement.rework.is_some() {
+            if had_rework {
                 rework_count += 1;
             }
+            let mut allocated_tokens: u64 = 0;
+            let mut allocated_cost_micros: u64 = 0;
+            for row in &ledger.rows {
+                if row.work_unit_key.as_deref() == Some(wu.id.key.as_str()) {
+                    allocated_tokens = allocated_tokens.saturating_add(row.tokens);
+                    allocated_cost_micros = allocated_cost_micros.saturating_add(row.cost_micros);
+                }
+            }
+            trials.push(PublicTrialSummary {
+                work_unit_key: wu.id.key.clone(),
+                merged_at: wu.merged_at,
+                lead_time_secs: lead_time_secs(wu).unwrap_or(0),
+                ci_first_pass: wu.judgement.ci_first_pass,
+                had_rework,
+                allocated_tokens,
+                allocated_cost_micros,
+            });
         }
+
+        let mut by_account: Vec<AccountSummary> = Vec::new();
+        let mut by_model: Vec<ModelSummary> = Vec::new();
+        for row in &ledger.rows {
+            let mut found_account = false;
+            for entry in &mut by_account {
+                if entry.account.as_str() == row.account.as_str() {
+                    entry.row_count = entry.row_count.saturating_add(1);
+                    entry.tokens = entry.tokens.saturating_add(row.tokens);
+                    entry.cost_micros = entry.cost_micros.saturating_add(row.cost_micros);
+                    found_account = true;
+                    break;
+                }
+            }
+            if !found_account {
+                by_account.push(AccountSummary {
+                    account: row.account.clone(),
+                    row_count: 1,
+                    tokens: row.tokens,
+                    cost_micros: row.cost_micros,
+                });
+            }
+
+            let mut found_model = false;
+            for entry in &mut by_model {
+                if entry.model.as_str() == row.model.as_str() {
+                    entry.row_count = entry.row_count.saturating_add(1);
+                    entry.tokens = entry.tokens.saturating_add(row.tokens);
+                    entry.cost_micros = entry.cost_micros.saturating_add(row.cost_micros);
+                    found_model = true;
+                    break;
+                }
+            }
+            if !found_model {
+                by_model.push(ModelSummary {
+                    model: row.model.clone(),
+                    row_count: 1,
+                    tokens: row.tokens,
+                    cost_micros: row.cost_micros,
+                });
+            }
+        }
+        by_account.sort_by(|a, b| a.account.cmp(&b.account));
+        by_model.sort_by(|a, b| a.model.cmp(&b.model));
+
+        let mut events: Vec<PublicEventSummary> = Vec::with_capacity(timeline.events.len());
+        for ev in &timeline.events {
+            events.push(PublicEventSummary {
+                timestamp: ev.timestamp,
+                kind: ev.kind.clone(),
+                title: ev.title.clone(),
+            });
+        }
+
         PublicSnapshot {
             repo,
             generated_at,
@@ -847,6 +1072,10 @@ pub mod domain {
             allocated_cost_micros: ledger.allocated_cost_micros,
             unallocated_cost_micros: ledger.unallocated_cost_micros,
             event_count: timeline.events.len() as u64,
+            by_account,
+            by_model,
+            events,
+            trials,
         }
     }
 
@@ -907,6 +1136,38 @@ pub mod domain {
             return Err(DomainError::RepoNotAllowed {
                 repo: snapshot.repo,
             });
+        }
+        for item in &snapshot.by_account {
+            if let Some(pattern) = detect_leak_pattern(&item.account) {
+                return Err(DomainError::LeakDetected {
+                    field: "by_account.account".to_string(),
+                    pattern: pattern.to_string(),
+                });
+            }
+        }
+        for item in &snapshot.by_model {
+            if let Some(pattern) = detect_leak_pattern(&item.model) {
+                return Err(DomainError::LeakDetected {
+                    field: "by_model.model".to_string(),
+                    pattern: pattern.to_string(),
+                });
+            }
+        }
+        for item in &snapshot.events {
+            if let Some(pattern) = detect_leak_pattern(&item.title) {
+                return Err(DomainError::LeakDetected {
+                    field: "events.title".to_string(),
+                    pattern: pattern.to_string(),
+                });
+            }
+        }
+        for item in &snapshot.trials {
+            if let Some(pattern) = detect_leak_pattern(&item.work_unit_key) {
+                return Err(DomainError::LeakDetected {
+                    field: "trials.work_unit_key".to_string(),
+                    pattern: pattern.to_string(),
+                });
+            }
         }
         Ok(ClearedSnapshot { snapshot })
     }
