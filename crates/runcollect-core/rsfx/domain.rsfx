@@ -1,0 +1,23 @@
+//! Pure domain types and rules for `runcollect`.
+//!
+//! Defines work units (`WorkUnit`), cost attribution (`CostAllocation`),
+//! primary-source judgement facts (`JudgementFact`), process events
+//! (`ProcessEvent`), and allowlist-only public snapshots (`PublicSnapshot`),
+//! together with attribution, rework detection, and conversion rules.
+//!
+//! Pure: nothing here touches the file system, a process, the environment, the
+//! network, the clock or a random source. External inputs (ledger entries,
+//! repository metadata, timestamps) are passed in as values.
+//!
+//! # Invariants
+//!
+//! - **Attribution transparency**: every cost entry is explicitly classified as
+//!   an explicit tag match (`ExplicitTag`), a time-window fallback
+//!   (`TimeWindowFallback`), or unallocated (`Unallocated`). Unallocated cost
+//!   is retained for diagnostics rather than silently dropped.
+//! - **Primary-source judgements**: quality observations (first-pass CI status,
+//!   review rounds, post-merge rework within a configurable window) come from
+//!   primary sources without heuristic scoring.
+//! - **Public snapshot allowlist**: `PublicSnapshot` contains only allowlisted
+//!   structural fields and never holds free-form text (prompts, diffs, full
+//!   commit bodies), local paths, credentials, or personal identifiers.

@@ -1,0 +1,17 @@
+[package]
+name = "runcollect-core"
+description = "Core (SDK) of runcollect: Collect and attribute agent work facts for runchart and public IC dashboards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+
+# Write each dependency with its version here (`thiserror = "2"`): rsfx, which
+# checks the sources of `rsfx/` with these dependencies, does not read what is
+# inherited from the workspace. The same goes for `[dev-dependencies]` if you add
+# it: `rsfx test` reads those too.
+[dependencies]

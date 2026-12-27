@@ -1,0 +1,20 @@
+//! Use cases and external port traits for `runcollect`.
+//!
+//! Orchestrates fact collection and attribution, `runchart` export, public
+//! snapshot generation, process event recording, and attribution diagnostics
+//! using [`crate::domain`] rules.
+//!
+//! What a use case needs from the outside world is a port: an `#[effect]` trait
+//! declared here (token ledger source, Git/GitHub metadata source, process
+//! event store, exporter). Adapters live in `infra` of the `runcollect` crate.
+//!
+//! # Flow
+//!
+//! ```text
+//! TokenSource ──┐
+//! GitSource ────┼──> collect (domain attribution & rework) ──> normalized records
+//! EventStore ───┘                                                    │
+//!                                                                    ├──> export (runchart trials/judgements)
+//!                                                                    ├──> snapshot (allowlist + leak check)
+//!                                                                    └──> doctor (unallocated diagnostics)
+//! ```

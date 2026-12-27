@@ -1,0 +1,29 @@
+//! Core (SDK) of `runcollect`: pure work-unit attribution, rework detection,
+//! `runchart` conversion, and public-snapshot allowlist rules.
+//!
+//! Two layers, inner to outer.
+//!
+//! - [`domain`]: the rules and types of the problem (`WorkUnit`,
+//!   `CostAllocation`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`).
+//!   Pure: no file system, process, environment, network, clock or randomness.
+//!   Those come in as values.
+//! - [`app`]: the use cases and the ports (traits) they need from the outside
+//!   world. Also free of direct I/O. The adapters that implement the ports are
+//!   in `infra` of the `runcollect` crate.
+//!
+//! The sources are the `.rsfx` files under `rsfx/`. `just rsfx-gen` makes
+//! `src/lib.rs` from them: change `rsfx/`, never `src/lib.rs`, and commit both.
+//! `just rsfx-check` fails when the two differ. rsfx checks which layer uses
+//! which (`#[deps]`) and what a layer may do (`#[allow_effects]`), and
+//! `arch-lint.toml` at the workspace root checks the generated code.
+#![warn(missing_docs)]
+
+// `allow_effects` is what a module may do: in `app`, add each port the module
+// declares (a trait marked `#[effect]`), and nothing else.
+#[allow_effects()]
+#[deps()]
+pub mod domain;
+
+#[allow_effects()]
+#[deps(domain)]
+pub mod app;

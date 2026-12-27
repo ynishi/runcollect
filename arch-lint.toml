@@ -1,0 +1,61 @@
+#:schema https://raw.githubusercontent.com/ynishi/arch-lint/v0.11.0/schema/arch-lint.schema.json
+#
+# Architecture rules, run by `cargo test` (crates/runcollect/tests/architecture.rs).
+# When a review catches a structural mistake, add the rule here so it is never caught by hand again.
+#
+# The core is written in rsfx (crates/runcollect-core/rsfx/), and the rules are split:
+# rsfx holds which layer uses which (`#[deps]`) and what a layer may do (`#[allow_effects]`);
+# that the core does not use the adapters is the crates' `[dependencies]`; the rules here
+# read the Rust that rsfx generates, and catch some of what rsfx lets through (a clock or a
+# random source of another crate, a std call under a port that has the name of a std effect).
+# Only a call written as a path is caught: a method of a value (`path.exists()`, which is
+# `Path::exists`) is not.
+#
+# Scope paths are relative to this file's directory (the workspace root). `crate::`, `self::` and
+# `super::` in a member crate resolve against that crate's `src/` (arch-lint 0.10+), so one file
+# here covers every crate under crates/. References across crates (`use other_crate::..`) are not
+# followed: a rule between crates is a `[dependencies]` decision, not an arch-lint one.
+
+preset = "recommended"
+
+[rules.no-sync-io]
+# Blocking I/O is fine in a synchronous program. Turn this on when the code runs on an async runtime.
+enabled = false
+
+[[scopes]]
+name = "core"
+paths = ["crates/runcollect-core/src/**"]
+
+# A path is matched as it is written, so a call is listed both in full and as it reads after a
+# `use` of its type (`uuid::Uuid::now_v7`, `Uuid::now_v7`).
+[[restrict-use]]
+name = "pure-core"
+scope = "core"
+deny = [
+    "std::fs", "std::fs::**",
+    "std::process", "std::process::**",
+    "std::env", "std::env::**",
+    "std::net", "std::net::**",
+    "std::io::stdin", "std::io::stdout", "std::io::stderr", "io::stdin", "io::stdout", "io::stderr",
+    "std::thread", "std::thread::**", "thread::spawn", "thread::sleep",
+    "std::os", "std::os::**",
+    "std::path::absolute", "path::absolute",
+    "std::hash::RandomState", "std::hash::RandomState::**",
+    "std::collections::hash_map::RandomState", "std::collections::hash_map::RandomState::**",
+    "hash::RandomState::**", "hash_map::RandomState::**", "RandomState::new",
+    "std::time::SystemTime", "std::time::SystemTime::**", "std::time::Instant", "std::time::Instant::**",
+    "tokio::time::Instant", "tokio::time::Instant::**",
+    "time::SystemTime::now", "time::Instant::now", "SystemTime::now", "Instant::now",
+    "tokio::fs", "tokio::fs::**", "tokio::process", "tokio::process::**", "tokio::net", "tokio::net::**",
+    "rand", "rand::**", "git2", "git2::**", "reqwest", "reqwest::**",
+    "chrono::Utc::now", "chrono::Local::now", "Utc::now", "Local::now",
+    "jiff::Timestamp::now", "jiff::Zoned::now", "Timestamp::now", "Zoned::now",
+    "uuid::Uuid::new_v4", "uuid::Uuid::now_v7", "Uuid::new_v4", "Uuid::now_v7",
+]
+message = "the core is pure: take I/O, time, randomness and new ids as values, or through a port of app implemented in infra of the umbrella crate."
+
+[[restrict-use]]
+name = "typed-errors-in-core"
+scope = "core"
+deny = ["anyhow", "anyhow::**", "eyre", "eyre::**", "color_eyre", "color_eyre::**"]
+message = "a caller must be able to tell errors apart: define an error enum with thiserror. anyhow is for main and the outermost handlers."
