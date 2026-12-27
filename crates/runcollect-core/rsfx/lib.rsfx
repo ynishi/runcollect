@@ -4,7 +4,7 @@
 //! Two layers, inner to outer.
 //!
 //! - [`domain`]: the rules and types of the problem (`WorkUnit`,
-//!   `CostAllocation`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`).
+//!   `AttributionLedger`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`).
 //!   Pure: no file system, process, environment, network, clock or randomness.
 //!   Those come in as values.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
@@ -24,6 +24,6 @@
 #[deps()]
 pub mod domain;
 
-#[allow_effects()]
+#[allow_effects(TokenSource, GitSource, mut EventStore, mut SnapshotSink, Clock)]
 #[deps(domain)]
 pub mod app;

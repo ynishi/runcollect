@@ -1,0 +1,486 @@
+//! Integration tests for `runcollect-core` aggregates, public gate, and use cases.
+
+use runcollect::app::{self, AppError, Clock, EventStore, GitSource, SnapshotSink, TokenSource};
+use runcollect::domain::{
+    AttributionMethod, ClearedSnapshot, DomainError, ProcessEvent, ProcessEventKind,
+    PublicSnapshot, ReviewRound, ReworkFact, UnattributedRow, WorkUnit, add_review_round,
+    append_process_event, attribute_row, build_process_timeline, check_conservation,
+    clear_for_public, compute_lead_time, into_public_snapshot, lead_time_secs,
+    new_attribution_ledger, new_process_event, new_process_timeline, new_work_unit,
+    new_work_unit_id, record_rework,
+};
+
+struct FixedClock(u64);
+
+impl Clock for FixedClock {
+    fn now_unix(&self) -> u64 {
+        self.0
+    }
+}
+
+struct MockGitSource {
+    units: Vec<WorkUnit>,
+}
+
+impl GitSource for MockGitSource {
+    fn read_work_units(&self) -> Result<Vec<WorkUnit>, AppError> {
+        Ok(self.units.clone())
+    }
+}
+
+struct MockTokenSource;
+
+impl TokenSource for MockTokenSource {
+    fn read_rows(&self) -> Result<Vec<UnattributedRow>, AppError> {
+        Ok(vec![
+            UnattributedRow {
+                call_id: "c-explicit".to_string(),
+                account: "team-a".to_string(),
+                model: "claude-sonnet".to_string(),
+                tokens: 1_200,
+                cost_micros: 3_600,
+                explicit_work_unit: Some("pr#10".to_string()),
+                timestamp: 900,
+            },
+            UnattributedRow {
+                call_id: "c-window".to_string(),
+                account: "team-a".to_string(),
+                model: "claude-sonnet".to_string(),
+                tokens: 800,
+                cost_micros: 2_400,
+                explicit_work_unit: None,
+                timestamp: 1_500,
+            },
+            UnattributedRow {
+                call_id: "c-unallocated".to_string(),
+                account: "team-a".to_string(),
+                model: "claude-sonnet".to_string(),
+                tokens: 500,
+                cost_micros: 1_500,
+                explicit_work_unit: None,
+                timestamp: 9_999,
+            },
+        ])
+    }
+}
+
+struct MemoryEventStore {
+    events: Vec<ProcessEvent>,
+}
+
+impl EventStore for MemoryEventStore {
+    fn read_events(&self) -> Result<Vec<ProcessEvent>, AppError> {
+        Ok(self.events.clone())
+    }
+
+    fn append_event(&mut self, event: ProcessEvent) -> Result<(), AppError> {
+        self.events.push(event);
+        Ok(())
+    }
+}
+
+struct MemorySnapshotSink {
+    written: Vec<PublicSnapshot>,
+}
+
+impl SnapshotSink for MemorySnapshotSink {
+    fn write(&mut self, snapshot: ClearedSnapshot) -> Result<(), AppError> {
+        self.written.push(into_public_snapshot(snapshot));
+        Ok(())
+    }
+}
+
+#[test]
+fn work_unit_lead_time_review_rounds_and_rework_window() {
+    assert_eq!(
+        new_work_unit_id("   ".to_string(), "pr#1".to_string()),
+        Err(DomainError::EmptyField {
+            field: "repo".to_string()
+        })
+    );
+    assert_eq!(
+        new_work_unit_id("ynishi/runcollect".to_string(), String::new()),
+        Err(DomainError::EmptyField {
+            field: "key".to_string()
+        })
+    );
+
+    let id =
+        new_work_unit_id("ynishi/runcollect".to_string(), "pr#10".to_string()).expect("valid id");
+    let mut unmerged = new_work_unit(id.clone(), vec!["abc".to_string()], 1_000, None, true);
+    assert_eq!(lead_time_secs(&unmerged), None);
+    assert_eq!(
+        record_rework(
+            &mut unmerged,
+            ReworkFact {
+                rework_at: 1_200,
+                reason: "hotfix".to_string(),
+            },
+            3_600,
+        ),
+        Err(DomainError::WorkUnitNotMerged)
+    );
+
+    let mut unit = new_work_unit(id, vec!["abc".to_string()], 1_000, Some(2_500), true);
+    assert_eq!(lead_time_secs(&unit), Some(1_500));
+    assert_eq!(compute_lead_time(1_000, 2_500), 1_500);
+
+    // Review rounds must start at 1 and increase monotonically.
+    assert_eq!(
+        add_review_round(
+            &mut unit,
+            ReviewRound {
+                round: 2,
+                findings: 1,
+                fixed: true,
+            },
+        ),
+        Err(DomainError::InvalidReviewRound {
+            expected: 1,
+            actual: 2,
+        })
+    );
+    add_review_round(
+        &mut unit,
+        ReviewRound {
+            round: 1,
+            findings: 3,
+            fixed: true,
+        },
+    )
+    .expect("round 1 accepted");
+    add_review_round(
+        &mut unit,
+        ReviewRound {
+            round: 2,
+            findings: 1,
+            fixed: true,
+        },
+    )
+    .expect("round 2 accepted");
+    assert_eq!(unit.judgement.review_rounds.len(), 2);
+
+    // Rework before merge is rejected.
+    assert_eq!(
+        record_rework(
+            &mut unit,
+            ReworkFact {
+                rework_at: 2_499,
+                reason: "before-merge".to_string(),
+            },
+            3_600,
+        ),
+        Err(DomainError::ReworkBeforeMerge {
+            merged_at: 2_500,
+            rework_at: 2_499,
+        })
+    );
+
+    // Rework outside post-merge window is rejected.
+    assert_eq!(
+        record_rework(
+            &mut unit,
+            ReworkFact {
+                rework_at: 6_101,
+                reason: "too-late".to_string(),
+            },
+            3_600,
+        ),
+        Err(DomainError::ReworkOutsideWindow {
+            merged_at: 2_500,
+            rework_at: 6_101,
+            window_secs: 3_600,
+        })
+    );
+
+    // Rework right at the boundary (merged_at + window_secs) succeeds.
+    record_rework(
+        &mut unit,
+        ReworkFact {
+            rework_at: 6_100,
+            reason: "regression-fix".to_string(),
+        },
+        3_600,
+    )
+    .expect("rework within window accepted");
+    assert!(unit.judgement.rework.is_some());
+}
+
+#[test]
+fn attribution_ledger_methods_and_conservation() {
+    let id =
+        new_work_unit_id("ynishi/runcollect".to_string(), "pr#10".to_string()).expect("valid id");
+    let units = vec![new_work_unit(
+        id,
+        vec!["abc".to_string()],
+        1_000,
+        Some(2_000),
+        true,
+    )];
+
+    let mut ledger = new_attribution_ledger();
+    attribute_row(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "c1".to_string(),
+            account: "a".to_string(),
+            model: "m".to_string(),
+            tokens: 1_000,
+            cost_micros: 5_000,
+            explicit_work_unit: Some("pr#10".to_string()),
+            timestamp: 500,
+        },
+        &units,
+        600,
+    );
+    attribute_row(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "c2".to_string(),
+            account: "a".to_string(),
+            model: "m".to_string(),
+            tokens: 600,
+            cost_micros: 3_000,
+            explicit_work_unit: None,
+            timestamp: 1_500,
+        },
+        &units,
+        600,
+    );
+    attribute_row(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "c3".to_string(),
+            account: "a".to_string(),
+            model: "m".to_string(),
+            tokens: 400,
+            cost_micros: 2_000,
+            explicit_work_unit: None,
+            timestamp: 8_000,
+        },
+        &units,
+        600,
+    );
+
+    assert_eq!(ledger.rows.len(), 3);
+    assert_eq!(ledger.rows[0].method, AttributionMethod::ExplicitTag);
+    assert_eq!(ledger.rows[1].method, AttributionMethod::TimeWindowFallback);
+    assert_eq!(ledger.rows[2].method, AttributionMethod::Unallocated);
+    assert_eq!(ledger.allocated_tokens, 1_600);
+    assert_eq!(ledger.unallocated_tokens, 400);
+    assert_eq!(ledger.allocated_cost_micros, 8_000);
+    assert_eq!(ledger.unallocated_cost_micros, 2_000);
+    assert!(check_conservation(&ledger, 2_000, 10_000));
+}
+
+#[test]
+fn process_timeline_validation_and_ordering() {
+    assert_eq!(
+        new_process_event(
+            "ev-1".to_string(),
+            1_000,
+            ProcessEventKind::ModelChange,
+            "   ".to_string(),
+            "ynishi/runcollect".to_string(),
+        ),
+        Err(DomainError::EmptyField {
+            field: "title".to_string()
+        })
+    );
+
+    let e1 = new_process_event(
+        "ev-1".to_string(),
+        1_000,
+        ProcessEventKind::ModelChange,
+        "Upgrade model".to_string(),
+        "ynishi/runcollect".to_string(),
+    )
+    .expect("valid event");
+    let e2 = new_process_event(
+        "ev-2".to_string(),
+        2_000,
+        ProcessEventKind::JigChange,
+        "Enable arch-lint".to_string(),
+        "ynishi/runcollect".to_string(),
+    )
+    .expect("valid event");
+
+    let mut timeline = new_process_timeline();
+    append_process_event(&mut timeline, e2.clone()).expect("first event");
+    assert_eq!(
+        append_process_event(&mut timeline, e1.clone()),
+        Err(DomainError::TimestampRegression {
+            previous: 2_000,
+            actual: 1_000,
+        })
+    );
+
+    let sorted = build_process_timeline(vec![e2, e1]).expect("sorted timeline");
+    assert_eq!(sorted.events[0].id, "ev-1");
+    assert_eq!(sorted.events[1].id, "ev-2");
+}
+
+#[test]
+fn public_gate_rejects_leaks_and_disallowed_repos_and_publish_consumes_once() {
+    let allowed = vec!["ynishi/runcollect".to_string()];
+
+    let leak_home = PublicSnapshot {
+        repo: concat!("/", "home/", "alice/secret-repo").to_string(),
+        generated_at: 5_000,
+        work_unit_count: 1,
+        first_pass_count: 1,
+        rework_count: 0,
+        allocated_tokens: 100,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 500,
+        unallocated_cost_micros: 0,
+        event_count: 0,
+    };
+    assert_eq!(
+        clear_for_public(leak_home, &allowed),
+        Err(DomainError::LeakDetected {
+            field: "repo".to_string(),
+            pattern: "/home/".to_string(),
+        })
+    );
+
+    let leak_secret = PublicSnapshot {
+        repo: "ynishi/sk-12345".to_string(),
+        generated_at: 5_000,
+        work_unit_count: 1,
+        first_pass_count: 1,
+        rework_count: 0,
+        allocated_tokens: 100,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 500,
+        unallocated_cost_micros: 0,
+        event_count: 0,
+    };
+    assert_eq!(
+        clear_for_public(leak_secret, &allowed),
+        Err(DomainError::LeakDetected {
+            field: "repo".to_string(),
+            pattern: "sk-".to_string(),
+        })
+    );
+
+    let private_repo = PublicSnapshot {
+        repo: "ynishi/private-internal".to_string(),
+        generated_at: 5_000,
+        work_unit_count: 1,
+        first_pass_count: 1,
+        rework_count: 0,
+        allocated_tokens: 100,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 500,
+        unallocated_cost_micros: 0,
+        event_count: 0,
+    };
+    assert_eq!(
+        clear_for_public(private_repo, &allowed),
+        Err(DomainError::RepoNotAllowed {
+            repo: "ynishi/private-internal".to_string(),
+        })
+    );
+
+    let clock = FixedClock(7_777);
+    let ledger = new_attribution_ledger();
+    let timeline = new_process_timeline();
+
+    // Disallowed repo must not write anything to SnapshotSink.
+    let mut blocked_sink = MemorySnapshotSink {
+        written: Vec::new(),
+    };
+    let blocked = app::publish_snapshot(
+        "ynishi/private-internal".to_string(),
+        &[],
+        &ledger,
+        &timeline,
+        &allowed,
+        &clock,
+        &mut blocked_sink,
+    );
+    assert!(matches!(
+        blocked,
+        Err(AppError::Domain(DomainError::RepoNotAllowed { .. }))
+    ));
+    assert!(blocked_sink.written.is_empty());
+
+    // Allowed repo clears the gate and consumes ClearedSnapshot exactly once.
+    let mut ok_sink = MemorySnapshotSink {
+        written: Vec::new(),
+    };
+    let published = app::publish_snapshot(
+        "ynishi/runcollect".to_string(),
+        &[],
+        &ledger,
+        &timeline,
+        &allowed,
+        &clock,
+        &mut ok_sink,
+    )
+    .expect("allowed snapshot published");
+    assert_eq!(published.generated_at, 7_777);
+    assert_eq!(ok_sink.written.len(), 1);
+    assert_eq!(ok_sink.written[0], published);
+}
+
+#[test]
+fn app_use_cases_collect_export_record_event_and_diagnose() {
+    let id =
+        new_work_unit_id("ynishi/runcollect".to_string(), "pr#10".to_string()).expect("valid id");
+    let mut wu = new_work_unit(id, vec!["deadbeef".to_string()], 1_000, Some(2_000), true);
+    add_review_round(
+        &mut wu,
+        ReviewRound {
+            round: 1,
+            findings: 2,
+            fixed: true,
+        },
+    )
+    .expect("round 1");
+
+    let git = MockGitSource { units: vec![wu] };
+    let tokens = MockTokenSource;
+    let collected = app::collect(600, &git, &tokens).expect("collect succeeds");
+    assert_eq!(collected.work_units.len(), 1);
+    assert_eq!(collected.ledger.allocated_tokens, 2_000);
+    assert_eq!(collected.ledger.unallocated_tokens, 500);
+    assert!(check_conservation(&collected.ledger, 2_500, 7_500));
+
+    let exported = app::export_runchart(&collected.work_units, &collected.ledger);
+    assert_eq!(exported.trials.len(), 1);
+    assert_eq!(exported.trials[0].lead_time_secs, Some(1_000));
+    assert_eq!(exported.trials[0].allocated_tokens, 2_000);
+    assert_eq!(exported.trials[0].allocated_cost_micros, 6_000);
+    assert_eq!(exported.judgements.len(), 1);
+    assert!(exported.judgements[0].ci_first_pass);
+    assert_eq!(exported.judgements[0].review_round_count, 1);
+    assert_eq!(exported.judgements[0].total_findings, 2);
+    assert!(!exported.judgements[0].had_rework);
+
+    let report = app::diagnose(&collected.ledger);
+    assert_eq!(report.total_rows, 3);
+    assert_eq!(report.allocated_rows, 2);
+    assert_eq!(report.unallocated_rows, 1);
+    assert_eq!(report.total_tokens, 2_500);
+    assert_eq!(report.unallocated_tokens, 500);
+    assert_eq!(report.unallocated_token_bps, 2_000);
+    assert_eq!(report.total_cost_micros, 7_500);
+    assert!(report.conservation_ok);
+
+    let clock = FixedClock(9_000);
+    let mut store = MemoryEventStore { events: Vec::new() };
+    let recorded = app::record_event(
+        "ev-10".to_string(),
+        ProcessEventKind::ProcessChange,
+        "Adopt rsfx linear gate".to_string(),
+        "ynishi/runcollect".to_string(),
+        &clock,
+        &mut store,
+    )
+    .expect("event recorded");
+    assert_eq!(recorded.timestamp, 9_000);
+    assert_eq!(store.events.len(), 1);
+    assert_eq!(store.events[0], recorded);
+}

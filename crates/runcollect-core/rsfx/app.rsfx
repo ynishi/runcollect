@@ -5,8 +5,8 @@
 //! using [`crate::domain`] rules.
 //!
 //! What a use case needs from the outside world is a port: an `#[effect]` trait
-//! declared here (token ledger source, Git/GitHub metadata source, process
-//! event store, exporter). Adapters live in `infra` of the `runcollect` crate.
+//! declared here (`TokenSource`, `GitSource`, `EventStore`, `SnapshotSink`,
+//! `Clock`). Adapters live in `infra` of the `runcollect` crate.
 //!
 //! # Flow
 //!
@@ -14,7 +14,182 @@
 //! TokenSource ──┐
 //! GitSource ────┼──> collect (domain attribution & rework) ──> normalized records
 //! EventStore ───┘                                                    │
-//!                                                                    ├──> export (runchart trials/judgements)
-//!                                                                    ├──> snapshot (allowlist + leak check)
-//!                                                                    └──> doctor (unallocated diagnostics)
+//!                                                                    ├──> export_runchart
+//!                                                                    ├──> publish_snapshot (ClearedSnapshot)
+//!                                                                    └──> diagnose (DoctorReport)
 //! ```
+
+use std::fmt;
+
+use crate::domain::{
+    AttributionLedger, ClearedSnapshot, DoctorReport, DomainError, ProcessEvent, ProcessEventKind,
+    ProcessTimeline, PublicSnapshot, RunchartJudgement, RunchartTrial, UnattributedRow, WorkUnit,
+    attribute_row, build_doctor_report, build_public_snapshot, clear_for_public,
+    new_attribution_ledger, new_process_event, to_runchart_judgements, to_runchart_trials,
+};
+
+/// Typed errors returned by application ports and use cases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppError {
+    /// A pure domain invariant or gate check failed.
+    Domain(DomainError),
+    /// The token ledger source port failed.
+    TokenSource(String),
+    /// The Git/GitHub metadata source port failed.
+    GitSource(String),
+    /// The process event store port failed.
+    EventStore(String),
+    /// The public snapshot sink port failed.
+    SnapshotSink(String),
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AppError::Domain(e) => write!(f, "domain error: {e}"),
+            AppError::TokenSource(msg) => write!(f, "token source error: {msg}"),
+            AppError::GitSource(msg) => write!(f, "git source error: {msg}"),
+            AppError::EventStore(msg) => write!(f, "event store error: {msg}"),
+            AppError::SnapshotSink(msg) => write!(f, "snapshot sink error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<DomainError> for AppError {
+    fn from(err: DomainError) -> Self {
+        AppError::Domain(err)
+    }
+}
+
+// ============================================================================
+// External Ports (`#[effect]`)
+// ============================================================================
+
+/// Port for reading unattributed token ledger rows from an external source.
+#[effect]
+pub trait TokenSource {
+    /// Read all available unattributed token usage rows.
+    fn read_rows(&self) -> Result<Vec<UnattributedRow>, AppError>;
+}
+
+/// Port for reading work units from Git / GitHub metadata.
+#[effect]
+pub trait GitSource {
+    /// Read normalized work units for the target repository.
+    fn read_work_units(&self) -> Result<Vec<WorkUnit>, AppError>;
+}
+
+/// Port for reading and appending timestamped process events.
+#[effect]
+pub trait EventStore {
+    /// Read all previously recorded process events.
+    fn read_events(&self) -> Result<Vec<ProcessEvent>, AppError>;
+    /// Persist a newly recorded process event.
+    fn append_event(&mut self, event: ProcessEvent) -> Result<(), AppError>;
+}
+
+/// Port for writing a leak-checked [`ClearedSnapshot`] to an external sink.
+#[effect]
+pub trait SnapshotSink {
+    /// Consume and persist one [`ClearedSnapshot`].
+    fn write(&mut self, snapshot: ClearedSnapshot) -> Result<(), AppError>;
+}
+
+/// Port providing the current Unix timestamp in seconds.
+#[effect]
+pub trait Clock {
+    /// Return the current Unix timestamp in seconds.
+    fn now_unix(&self) -> u64;
+}
+
+// ============================================================================
+// Use Case Output DTOs
+// ============================================================================
+
+/// Result of running the [`collect`] use case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedFacts {
+    /// Work units fetched from [`GitSource`].
+    pub work_units: Vec<WorkUnit>,
+    /// Attribution ledger built by consuming every [`UnattributedRow`].
+    pub ledger: AttributionLedger,
+}
+
+/// Result of running the [`export_runchart`] use case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunchartExport {
+    /// Normalized trials for `runchart`.
+    pub trials: Vec<RunchartTrial>,
+    /// Primary-source judgements for `runchart`.
+    pub judgements: Vec<RunchartJudgement>,
+}
+
+// ============================================================================
+// Use Cases
+// ============================================================================
+
+/// Collect work units and token rows from ports and attribute every linear row.
+pub fn collect(fallback_window_secs: u64) -> Result<CollectedFacts, AppError>
+    with { TokenSource, GitSource }
+{
+    let work_units = GitSource::read_work_units()?;
+    let rows = TokenSource::read_rows()?;
+    let mut ledger = new_attribution_ledger();
+    for row in rows {
+        attribute_row(&mut ledger, row, &work_units, fallback_window_secs);
+    }
+    Ok(CollectedFacts { work_units, ledger })
+}
+
+/// Pure conversion of collected work units and ledger into `runchart` inputs.
+pub fn export_runchart(work_units: &[WorkUnit], ledger: &AttributionLedger) -> RunchartExport
+    with {}
+{
+    RunchartExport {
+        trials: to_runchart_trials(work_units, ledger),
+        judgements: to_runchart_judgements(work_units),
+    }
+}
+
+/// Build an allowlist-only [`PublicSnapshot`], verify it through
+/// [`clear_for_public`], and write the linear [`ClearedSnapshot`] exactly once.
+pub fn publish_snapshot(
+    repo: String,
+    work_units: &[WorkUnit],
+    ledger: &AttributionLedger,
+    timeline: &ProcessTimeline,
+    allowed_repos: &[String],
+) -> Result<PublicSnapshot, AppError>
+    with { Clock, mut SnapshotSink[1] }
+{
+    let now = Clock::now_unix();
+    let snapshot = build_public_snapshot(repo, now, work_units, ledger, timeline);
+    let summary = snapshot.clone();
+    let cleared = clear_for_public(snapshot, allowed_repos)?;
+    SnapshotSink::write(cleared)?;
+    Ok(summary)
+}
+
+/// Timestamp a new [`ProcessEvent`] via [`Clock`] and append it once via [`EventStore`].
+pub fn record_event(
+    id: String,
+    kind: ProcessEventKind,
+    title: String,
+    repo: String,
+) -> Result<ProcessEvent, AppError>
+    with { Clock, mut EventStore[1] }
+{
+    let now = Clock::now_unix();
+    let event = new_process_event(id, now, kind, title, repo)?;
+    EventStore::append_event(event.clone())?;
+    Ok(event)
+}
+
+/// Pure diagnostic summary of attribution coverage and cost conservation.
+pub fn diagnose(ledger: &AttributionLedger) -> DoctorReport
+    with {}
+{
+    build_doctor_report(ledger)
+}

@@ -1,9 +1,10 @@
 //! Pure domain types and rules for `runcollect`.
 //!
-//! Defines work units (`WorkUnit`), cost attribution (`CostAllocation`),
-//! primary-source judgement facts (`JudgementFact`), process events
-//! (`ProcessEvent`), and allowlist-only public snapshots (`PublicSnapshot`),
-//! together with attribution, rework detection, and conversion rules.
+//! Defines three domain aggregates (`WorkUnit`, `AttributionLedger`,
+//! `ProcessTimeline`), a linear public-release gate (`PublicSnapshot` ->
+//! `ClearedSnapshot`), typed domain errors (`DomainError`), `runchart`
+//! conversion DTOs (`RunchartTrial`, `RunchartJudgement`), and attribution
+//! diagnostics (`DoctorReport`).
 //!
 //! Pure: nothing here touches the file system, a process, the environment, the
 //! network, the clock or a random source. External inputs (ledger entries,
@@ -11,13 +12,1014 @@
 //!
 //! # Invariants
 //!
-//! - **Attribution transparency**: every cost entry is explicitly classified as
-//!   an explicit tag match (`ExplicitTag`), a time-window fallback
-//!   (`TimeWindowFallback`), or unallocated (`Unallocated`). Unallocated cost
-//!   is retained for diagnostics rather than silently dropped.
+//! - **Attribution transparency**: every `UnattributedRow` is a `#[linear]`
+//!   resource that must be consumed exactly once by `attribute_row`, classifying
+//!   it as `ExplicitTag`, `TimeWindowFallback`, or `Unallocated`. Token and
+//!   cost totals are conserved (`allocated + unallocated == input`).
 //! - **Primary-source judgements**: quality observations (first-pass CI status,
-//!   review rounds, post-merge rework within a configurable window) come from
-//!   primary sources without heuristic scoring.
+//!   1-based monotonic review rounds, post-merge rework within a configurable
+//!   window) come from primary sources without heuristic scoring.
 //! - **Public snapshot allowlist**: `PublicSnapshot` contains only allowlisted
 //!   structural fields and never holds free-form text (prompts, diffs, full
 //!   commit bodies), local paths, credentials, or personal identifiers.
+//!   `ClearedSnapshot` is a `#[linear]` token minted only by `clear_for_public`.
+
+use std::fmt;
+
+/// Typed errors returned by pure domain constructors and rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainError {
+    /// A required string field was empty or whitespace-only.
+    EmptyField {
+        /// Name of the field that failed validation.
+        field: String,
+    },
+    /// A review round number did not strictly follow the previous round.
+    InvalidReviewRound {
+        /// Expected 1-based round number.
+        expected: u32,
+        /// Actual round number supplied.
+        actual: u32,
+    },
+    /// Rework cannot be recorded before the work unit has been merged.
+    WorkUnitNotMerged,
+    /// Rework timestamp precedes the merge timestamp.
+    ReworkBeforeMerge {
+        /// Unix timestamp when the work unit was merged.
+        merged_at: u64,
+        /// Unix timestamp when rework occurred.
+        rework_at: u64,
+    },
+    /// Rework timestamp falls outside the configured post-merge window.
+    ReworkOutsideWindow {
+        /// Unix timestamp when the work unit was merged.
+        merged_at: u64,
+        /// Unix timestamp when rework occurred.
+        rework_at: u64,
+        /// Configured post-merge rework window in seconds.
+        window_secs: u64,
+    },
+    /// Snapshot repository is not present in the public repository allowlist.
+    RepoNotAllowed {
+        /// Repository identifier that was rejected.
+        repo: String,
+    },
+    /// A forbidden leak pattern was detected in a public snapshot field.
+    LeakDetected {
+        /// Name of the field that matched a leak pattern.
+        field: String,
+        /// Pattern label that triggered rejection.
+        pattern: String,
+    },
+    /// A timeline event timestamp was earlier than the latest recorded event.
+    TimestampRegression {
+        /// Latest existing event timestamp in the timeline.
+        previous: u64,
+        /// Timestamp of the event being appended.
+        actual: u64,
+    },
+}
+
+impl fmt::Display for DomainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DomainError::EmptyField { field } => write!(f, "field `{field}` must not be empty"),
+            DomainError::InvalidReviewRound { expected, actual } => {
+                write!(f, "expected review round {expected}, got {actual}")
+            }
+            DomainError::WorkUnitNotMerged => {
+                write!(f, "cannot record rework for an unmerged work unit")
+            }
+            DomainError::ReworkBeforeMerge {
+                merged_at,
+                rework_at,
+            } => write!(
+                f,
+                "rework timestamp {rework_at} precedes merge timestamp {merged_at}"
+            ),
+            DomainError::ReworkOutsideWindow {
+                merged_at,
+                rework_at,
+                window_secs,
+            } => write!(
+                f,
+                "rework timestamp {rework_at} exceeds merge {merged_at} + window {window_secs}s"
+            ),
+            DomainError::RepoNotAllowed { repo } => {
+                write!(f, "repository `{repo}` is not in the public allowlist")
+            }
+            DomainError::LeakDetected { field, pattern } => {
+                write!(f, "leak pattern `{pattern}` detected in field `{field}`")
+            }
+            DomainError::TimestampRegression { previous, actual } => write!(
+                f,
+                "process event timestamp {actual} is earlier than previous {previous}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DomainError {}
+
+// ============================================================================
+// Aggregate 1: WorkUnit
+// ============================================================================
+
+/// Unique identifier for a work unit within a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitId {
+    /// Repository slug (e.g. `owner/repo`).
+    pub repo: String,
+    /// Work-unit key (e.g. `pr#42` or `issue#17`).
+    pub key: String,
+}
+
+/// Construct a validated [`WorkUnitId`] whose `repo` and `key` are non-empty.
+pub fn new_work_unit_id(repo: String, key: String) -> Result<WorkUnitId, DomainError>
+    with {}
+{
+    if repo.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "repo".to_string(),
+        });
+    }
+    if key.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "key".to_string(),
+        });
+    }
+    Ok(WorkUnitId { repo, key })
+}
+
+/// Primary-source observation of a single code review round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewRound {
+    /// 1-based monotonic round number.
+    pub round: u32,
+    /// Number of review findings raised in this round.
+    pub findings: u32,
+    /// Whether all findings in this round were resolved.
+    pub fixed: bool,
+}
+
+/// Primary-source observation of post-merge rework.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReworkFact {
+    /// Unix timestamp (seconds) when the rework occurred.
+    pub rework_at: u64,
+    /// Short categorical reason for the rework.
+    pub reason: String,
+}
+
+/// Primary-source quality facts for a work unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgementFact {
+    /// Whether CI passed on the first attempt without reruns or fixups.
+    pub ci_first_pass: bool,
+    /// Ordered 1-based review rounds recorded for this work unit.
+    pub review_rounds: Vec<ReviewRound>,
+    /// Post-merge rework observed within the configured rework window, if any.
+    pub rework: Option<ReworkFact>,
+}
+
+/// Aggregate root representing a single unit of engineering work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnit {
+    /// Repository and key identifying this work unit.
+    pub id: WorkUnitId,
+    /// Commit hashes associated with this work unit.
+    pub commits: Vec<String>,
+    /// Unix timestamp (seconds) when work started.
+    pub started_at: u64,
+    /// Unix timestamp (seconds) when the work unit was merged, if merged.
+    pub merged_at: Option<u64>,
+    /// Primary-source quality judgement facts.
+    pub judgement: JudgementFact,
+}
+
+/// Construct a new [`WorkUnit`] with an empty review list and no rework.
+pub fn new_work_unit(
+    id: WorkUnitId,
+    commits: Vec<String>,
+    started_at: u64,
+    merged_at: Option<u64>,
+    ci_first_pass: bool,
+) -> WorkUnit
+    with {}
+{
+    WorkUnit {
+        id,
+        commits,
+        started_at,
+        merged_at,
+        judgement: JudgementFact {
+            ci_first_pass,
+            review_rounds: Vec::new(),
+            rework: None,
+        },
+    }
+}
+
+/// Compute elapsed lead time in seconds when `merged_at >= started_at`.
+pub fn lead_time_secs(unit: &WorkUnit) -> Option<u64>
+    with {}
+{
+    match unit.merged_at {
+        Some(merged) if merged >= unit.started_at => Some(merged - unit.started_at),
+        _ => None,
+    }
+}
+
+/// Pure lead-time difference with explicit contract bounds.
+pub fn compute_lead_time(started_at: u64, merged_at: u64) -> u64
+    with {}
+    requires merged_at >= started_at
+    ensures result == merged_at - started_at
+{
+    merged_at - started_at
+}
+
+/// Check whether `rework_at` lies within `[merged_at, merged_at + window_secs]`.
+pub fn is_within_rework_window(merged_at: u64, rework_at: u64, window_secs: u64) -> bool
+    with {}
+    requires merged_at <= u64::MAX - window_secs
+{
+    rework_at >= merged_at && rework_at <= merged_at + window_secs
+}
+
+/// Append a [`ReviewRound`] to a [`WorkUnit`], enforcing 1-based monotonic numbering.
+pub fn add_review_round(unit: &mut WorkUnit, round: ReviewRound) -> Result<(), DomainError>
+    with {}
+{
+    let expected = (unit.judgement.review_rounds.len() as u32) + 1;
+    if round.round != expected {
+        return Err(DomainError::InvalidReviewRound {
+            expected,
+            actual: round.round,
+        });
+    }
+    unit.judgement.review_rounds.push(round);
+    Ok(())
+}
+
+/// Record a [`ReworkFact`] on a merged [`WorkUnit`] if it falls within
+/// `merged_at <= rework_at <= merged_at + window_secs`.
+pub fn record_rework(
+    unit: &mut WorkUnit,
+    rework: ReworkFact,
+    window_secs: u64,
+) -> Result<(), DomainError>
+    with {}
+{
+    if rework.reason.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "reason".to_string(),
+        });
+    }
+    let merged_at = match unit.merged_at {
+        Some(ts) => ts,
+        None => return Err(DomainError::WorkUnitNotMerged),
+    };
+    if rework.rework_at < merged_at {
+        return Err(DomainError::ReworkBeforeMerge {
+            merged_at,
+            rework_at: rework.rework_at,
+        });
+    }
+    let deadline = merged_at.saturating_add(window_secs);
+    if rework.rework_at > deadline {
+        return Err(DomainError::ReworkOutsideWindow {
+            merged_at,
+            rework_at: rework.rework_at,
+            window_secs,
+        });
+    }
+    unit.judgement.rework = Some(rework);
+    Ok(())
+}
+
+// ============================================================================
+// Aggregate 2: AttributionLedger
+// ============================================================================
+
+/// Linear token-accounting input row that must be attributed exactly once.
+///
+/// Being `#[linear]` prevents silent dropping or double-counting at compile time.
+#[linear]
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnattributedRow {
+    /// Unique identifier for the model invocation.
+    pub call_id: String,
+    /// Account label that incurred the usage.
+    pub account: String,
+    /// Model identifier used for the call.
+    pub model: String,
+    /// Total tokens consumed by this call.
+    pub tokens: u64,
+    /// Cost of this call in micro-USD (1 USD = 1_000_000 micros).
+    pub cost_micros: u64,
+    /// Explicit work-unit key tag attached to the call, if present.
+    pub explicit_work_unit: Option<String>,
+    /// Unix timestamp (seconds) of the call.
+    pub timestamp: u64,
+}
+
+/// Method by which a token ledger row was attributed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttributionMethod {
+    /// Matched an explicit work-unit key carried by the row.
+    ExplicitTag,
+    /// Fell back to matching an active work-unit time window.
+    TimeWindowFallback,
+    /// Could not be matched to any work unit; retained for diagnostics.
+    Unallocated,
+}
+
+/// Token ledger row after classification into the attribution ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributedRow {
+    /// Unique identifier for the model invocation.
+    pub call_id: String,
+    /// Account label that incurred the usage.
+    pub account: String,
+    /// Model identifier used for the call.
+    pub model: String,
+    /// Total tokens consumed by this call.
+    pub tokens: u64,
+    /// Cost of this call in micro-USD.
+    pub cost_micros: u64,
+    /// Target work-unit key when allocated, or `None` when unallocated.
+    pub work_unit_key: Option<String>,
+    /// Classification method used for this row.
+    pub method: AttributionMethod,
+    /// Unix timestamp (seconds) of the call.
+    pub timestamp: u64,
+}
+
+/// Aggregate root holding all attributed and unallocated ledger rows with
+/// running totals for conservation checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionLedger {
+    /// All classified rows in processing order.
+    pub rows: Vec<AttributedRow>,
+    /// Sum of tokens across `ExplicitTag` and `TimeWindowFallback` rows.
+    pub allocated_tokens: u64,
+    /// Sum of tokens across `Unallocated` rows.
+    pub unallocated_tokens: u64,
+    /// Sum of cost (micro-USD) across allocated rows.
+    pub allocated_cost_micros: u64,
+    /// Sum of cost (micro-USD) across unallocated rows.
+    pub unallocated_cost_micros: u64,
+}
+
+/// Create an empty [`AttributionLedger`].
+pub fn new_attribution_ledger() -> AttributionLedger
+    with {}
+{
+    AttributionLedger {
+        rows: Vec::new(),
+        allocated_tokens: 0,
+        unallocated_tokens: 0,
+        allocated_cost_micros: 0,
+        unallocated_cost_micros: 0,
+    }
+}
+
+/// Consume one linear [`UnattributedRow`] and record it into `ledger`.
+///
+/// Resolution order:
+/// 1. `ExplicitTag` if `explicit_work_unit` matches a known work unit key.
+/// 2. `TimeWindowFallback` if `timestamp` falls within a work unit's
+///    `[started_at, merged_at.unwrap_or(started_at + fallback_window_secs)]`.
+/// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
+pub fn attribute_row(
+    ledger: &mut AttributionLedger,
+    row: UnattributedRow,
+    work_units: &[WorkUnit],
+    fallback_window_secs: u64,
+) with {} {
+    let UnattributedRow {
+        call_id,
+        account,
+        model,
+        tokens,
+        cost_micros,
+        explicit_work_unit,
+        timestamp,
+    } = row;
+
+    let mut matched_key: Option<String> = None;
+    let mut method = AttributionMethod::Unallocated;
+
+    if let Some(ref tag) = explicit_work_unit {
+        for wu in work_units {
+            if wu.id.key.as_str() == tag.as_str() {
+                matched_key = Some(wu.id.key.clone());
+                method = AttributionMethod::ExplicitTag;
+                break;
+            }
+        }
+    }
+
+    if matched_key.is_none() {
+        for wu in work_units {
+            let end = match wu.merged_at {
+                Some(m) => m,
+                None => wu.started_at.saturating_add(fallback_window_secs),
+            };
+            if timestamp >= wu.started_at && timestamp <= end {
+                matched_key = Some(wu.id.key.clone());
+                method = AttributionMethod::TimeWindowFallback;
+                break;
+            }
+        }
+    }
+
+    match method {
+        AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
+            ledger.allocated_tokens = ledger.allocated_tokens.saturating_add(tokens);
+            ledger.allocated_cost_micros = ledger.allocated_cost_micros.saturating_add(cost_micros);
+        }
+        AttributionMethod::Unallocated => {
+            ledger.unallocated_tokens = ledger.unallocated_tokens.saturating_add(tokens);
+            ledger.unallocated_cost_micros =
+                ledger.unallocated_cost_micros.saturating_add(cost_micros);
+        }
+    }
+
+    ledger.rows.push(AttributedRow {
+        call_id,
+        account,
+        model,
+        tokens,
+        cost_micros,
+        work_unit_key: matched_key,
+        method,
+        timestamp,
+    });
+}
+
+/// Verify that `allocated + unallocated` equals the expected input totals
+/// for both tokens and micro-USD cost.
+pub fn check_conservation(
+    ledger: &AttributionLedger,
+    expected_tokens: u64,
+    expected_cost_micros: u64,
+) -> bool
+    with {}
+{
+    let total_tokens = ledger
+        .allocated_tokens
+        .saturating_add(ledger.unallocated_tokens);
+    let total_cost = ledger
+        .allocated_cost_micros
+        .saturating_add(ledger.unallocated_cost_micros);
+
+    let mut row_alloc_tokens: u64 = 0;
+    let mut row_unalloc_tokens: u64 = 0;
+    let mut row_alloc_cost: u64 = 0;
+    let mut row_unalloc_cost: u64 = 0;
+    for r in &ledger.rows {
+        match r.method {
+            AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
+                row_alloc_tokens = row_alloc_tokens.saturating_add(r.tokens);
+                row_alloc_cost = row_alloc_cost.saturating_add(r.cost_micros);
+            }
+            AttributionMethod::Unallocated => {
+                row_unalloc_tokens = row_unalloc_tokens.saturating_add(r.tokens);
+                row_unalloc_cost = row_unalloc_cost.saturating_add(r.cost_micros);
+            }
+        }
+    }
+
+    total_tokens == expected_tokens
+        && total_cost == expected_cost_micros
+        && row_alloc_tokens == ledger.allocated_tokens
+        && row_unalloc_tokens == ledger.unallocated_tokens
+        && row_alloc_cost == ledger.allocated_cost_micros
+        && row_unalloc_cost == ledger.unallocated_cost_micros
+}
+
+/// Property test: attributing explicit, fallback, and unallocated rows
+/// always conserves total tokens and total micro-USD cost.
+#[property(cases = 200, seed = 42)]
+pub fn prop_attribution_conserves_totals(
+    t1: u64,
+    c1: u64,
+    t2: u64,
+    c2: u64,
+    t3: u64,
+    c3: u64,
+) -> bool
+    with {}
+    requires t1 <= 1_000_000_000
+    requires t2 <= 1_000_000_000
+    requires t3 <= 1_000_000_000
+    requires c1 <= 1_000_000_000
+    requires c2 <= 1_000_000_000
+    requires c3 <= 1_000_000_000
+    ensures result
+{
+    let wu = WorkUnit {
+        id: WorkUnitId {
+            repo: "org/repo".to_string(),
+            key: "pr#1".to_string(),
+        },
+        commits: Vec::new(),
+        started_at: 1000,
+        merged_at: Some(2000),
+        judgement: JudgementFact {
+            ci_first_pass: true,
+            review_rounds: Vec::new(),
+            rework: None,
+        },
+    };
+    let units = vec![wu];
+    let mut ledger = new_attribution_ledger();
+
+    let r1 = UnattributedRow {
+        call_id: "c1".to_string(),
+        account: "acct".to_string(),
+        model: "m1".to_string(),
+        tokens: t1,
+        cost_micros: c1,
+        explicit_work_unit: Some("pr#1".to_string()),
+        timestamp: 500,
+    };
+    let r2 = UnattributedRow {
+        call_id: "c2".to_string(),
+        account: "acct".to_string(),
+        model: "m1".to_string(),
+        tokens: t2,
+        cost_micros: c2,
+        explicit_work_unit: None,
+        timestamp: 1500,
+    };
+    let r3 = UnattributedRow {
+        call_id: "c3".to_string(),
+        account: "acct".to_string(),
+        model: "m1".to_string(),
+        tokens: t3,
+        cost_micros: c3,
+        explicit_work_unit: None,
+        timestamp: 9000,
+    };
+
+    attribute_row(&mut ledger, r1, &units, 3600);
+    attribute_row(&mut ledger, r2, &units, 3600);
+    attribute_row(&mut ledger, r3, &units, 3600);
+
+    check_conservation(&ledger, t1 + t2 + t3, c1 + c2 + c3)
+}
+
+/// Property test: rework window predicate matches `merged_at <= rework_at <= merged_at + window`.
+#[property(cases = 200, seed = 99)]
+pub fn prop_rework_window_bounds(merged_at: u64, offset: u64, window_secs: u64) -> bool
+    with {}
+    requires merged_at <= 1_000_000_000
+    requires offset <= 1_000_000_000
+    requires window_secs <= 1_000_000_000
+    ensures result
+{
+    let rework_at = merged_at + offset;
+    let within = is_within_rework_window(merged_at, rework_at, window_secs);
+    within == (offset <= window_secs)
+}
+
+// ============================================================================
+// Aggregate 3: ProcessTimeline
+// ============================================================================
+
+/// Category of a timestamped process event used as a split point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessEventKind {
+    /// Change of underlying LLM or model version.
+    ModelChange,
+    /// Change of harness, tooling, or jig configuration.
+    JigChange,
+    /// Change of engineering workflow or review process.
+    ProcessChange,
+}
+
+/// Timestamped record of a workflow, model, or tooling change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessEvent {
+    /// Unique event identifier.
+    pub id: String,
+    /// Unix timestamp (seconds) when the change took effect.
+    pub timestamp: u64,
+    /// Category of the process event.
+    pub kind: ProcessEventKind,
+    /// Short non-empty title describing the change.
+    pub title: String,
+    /// Repository slug to which this event applies.
+    pub repo: String,
+}
+
+/// Aggregate root storing [`ProcessEvent`] records in non-decreasing timestamp order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTimeline {
+    /// Events sorted by `timestamp` ascending.
+    pub events: Vec<ProcessEvent>,
+}
+
+/// Construct a validated [`ProcessEvent`] with non-empty `id`, `title`, and `repo`.
+pub fn new_process_event(
+    id: String,
+    timestamp: u64,
+    kind: ProcessEventKind,
+    title: String,
+    repo: String,
+) -> Result<ProcessEvent, DomainError>
+    with {}
+{
+    if id.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "id".to_string(),
+        });
+    }
+    if title.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "title".to_string(),
+        });
+    }
+    if repo.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "repo".to_string(),
+        });
+    }
+    Ok(ProcessEvent {
+        id,
+        timestamp,
+        kind,
+        title,
+        repo,
+    })
+}
+
+/// Create an empty [`ProcessTimeline`].
+pub fn new_process_timeline() -> ProcessTimeline
+    with {}
+{
+    ProcessTimeline { events: Vec::new() }
+}
+
+/// Append an event to [`ProcessTimeline`], enforcing non-empty title and
+/// non-decreasing timestamp order.
+pub fn append_process_event(
+    timeline: &mut ProcessTimeline,
+    event: ProcessEvent,
+) -> Result<(), DomainError>
+    with {}
+{
+    if event.title.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "title".to_string(),
+        });
+    }
+    if timeline
+        .events
+        .last()
+        .is_some_and(|last| event.timestamp < last.timestamp)
+    {
+        let previous = timeline.events.last().map_or(0, |last| last.timestamp);
+        return Err(DomainError::TimestampRegression {
+            previous,
+            actual: event.timestamp,
+        });
+    }
+    timeline.events.push(event);
+    Ok(())
+}
+
+/// Build a sorted [`ProcessTimeline`] from an arbitrary list of events,
+/// validating that every event has a non-empty title.
+pub fn build_process_timeline(mut events: Vec<ProcessEvent>) -> Result<ProcessTimeline, DomainError>
+    with {}
+{
+    for ev in &events {
+        if ev.title.trim().is_empty() {
+            return Err(DomainError::EmptyField {
+                field: "title".to_string(),
+            });
+        }
+    }
+    events.sort_by_key(|e| e.timestamp);
+    Ok(ProcessTimeline { events })
+}
+
+// ============================================================================
+// Public Snapshot Gate (Allowlist + Linear ClearedSnapshot)
+// ============================================================================
+
+/// Allowlist-only aggregate payload for public dashboards.
+///
+/// Structurally excludes prompts, diffs, commit bodies, local paths,
+/// credentials, and personal identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicSnapshot {
+    /// Public repository identifier (must appear in `allowed_repos`).
+    pub repo: String,
+    /// Unix timestamp (seconds) when the snapshot was generated.
+    pub generated_at: u64,
+    /// Total number of work units summarized.
+    pub work_unit_count: u64,
+    /// Number of work units whose CI passed on the first attempt.
+    pub first_pass_count: u64,
+    /// Number of work units with recorded post-merge rework.
+    pub rework_count: u64,
+    /// Total tokens attributed to work units.
+    pub allocated_tokens: u64,
+    /// Total tokens left unallocated.
+    pub unallocated_tokens: u64,
+    /// Total cost (micro-USD) attributed to work units.
+    pub allocated_cost_micros: u64,
+    /// Total cost (micro-USD) left unallocated.
+    pub unallocated_cost_micros: u64,
+    /// Number of process events included in the timeline.
+    pub event_count: u64,
+}
+
+/// Linear capability proof that a [`PublicSnapshot`] passed allowlist and
+/// leak-pattern verification and may be written to a `SnapshotSink` once.
+#[linear]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClearedSnapshot {
+    /// The verified allowlist-only snapshot payload.
+    pub snapshot: PublicSnapshot,
+}
+
+/// Consume a [`ClearedSnapshot`] to extract its verified [`PublicSnapshot`].
+pub fn into_public_snapshot(cleared: ClearedSnapshot) -> PublicSnapshot
+    with {}
+{
+    let ClearedSnapshot { snapshot } = cleared;
+    snapshot
+}
+
+/// Build a [`PublicSnapshot`] from normalized domain aggregates.
+pub fn build_public_snapshot(
+    repo: String,
+    generated_at: u64,
+    work_units: &[WorkUnit],
+    ledger: &AttributionLedger,
+    timeline: &ProcessTimeline,
+) -> PublicSnapshot
+    with {}
+{
+    let mut first_pass_count: u64 = 0;
+    let mut rework_count: u64 = 0;
+    for wu in work_units {
+        if wu.judgement.ci_first_pass {
+            first_pass_count += 1;
+        }
+        if wu.judgement.rework.is_some() {
+            rework_count += 1;
+        }
+    }
+    PublicSnapshot {
+        repo,
+        generated_at,
+        work_unit_count: work_units.len() as u64,
+        first_pass_count,
+        rework_count,
+        allocated_tokens: ledger.allocated_tokens,
+        unallocated_tokens: ledger.unallocated_tokens,
+        allocated_cost_micros: ledger.allocated_cost_micros,
+        unallocated_cost_micros: ledger.unallocated_cost_micros,
+        event_count: timeline.events.len() as u64,
+    }
+}
+
+/// Scan a string for forbidden home paths or secret token patterns.
+pub fn detect_leak_pattern(text: &str) -> Option<&'static str>
+    with {}
+{
+    if text.contains("/home/") {
+        return Some("/home/");
+    }
+    if text.contains("/Users/") {
+        return Some("/Users/");
+    }
+    if text.contains("sk-") {
+        return Some("sk-");
+    }
+    if text.contains("ghp_") {
+        return Some("ghp_");
+    }
+    if text.contains("AKIA") {
+        return Some("AKIA");
+    }
+    if text.contains("-----BEGIN") {
+        return Some("-----BEGIN");
+    }
+    if text.contains("token=") {
+        return Some("token=");
+    }
+    if text.contains("password=") {
+        return Some("password=");
+    }
+    None
+}
+
+/// Fail-closed gate that verifies `snapshot` against `allowed_repos` and
+/// forbidden leak patterns, minting a linear [`ClearedSnapshot`] only on pass.
+pub fn clear_for_public(
+    snapshot: PublicSnapshot,
+    allowed_repos: &[String],
+) -> Result<ClearedSnapshot, DomainError>
+    with {}
+{
+    if snapshot.repo.trim().is_empty() {
+        return Err(DomainError::EmptyField {
+            field: "repo".to_string(),
+        });
+    }
+    if let Some(pattern) = detect_leak_pattern(&snapshot.repo) {
+        return Err(DomainError::LeakDetected {
+            field: "repo".to_string(),
+            pattern: pattern.to_string(),
+        });
+    }
+    let mut allowed = false;
+    for candidate in allowed_repos {
+        if candidate.as_str() == snapshot.repo.as_str() {
+            allowed = true;
+            break;
+        }
+    }
+    if !allowed {
+        return Err(DomainError::RepoNotAllowed {
+            repo: snapshot.repo,
+        });
+    }
+    Ok(ClearedSnapshot { snapshot })
+}
+
+// ============================================================================
+// runchart Conversion DTOs
+// ============================================================================
+
+/// Normalized trial record for `runchart` statistical analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunchartTrial {
+    /// Repository slug.
+    pub repo: String,
+    /// Work-unit key.
+    pub work_unit_key: String,
+    /// Unix timestamp (seconds) when work started.
+    pub started_at: u64,
+    /// Unix timestamp (seconds) when work merged, if merged.
+    pub merged_at: Option<u64>,
+    /// Elapsed lead time in seconds, if merged.
+    pub lead_time_secs: Option<u64>,
+    /// Total tokens attributed to this work unit.
+    pub allocated_tokens: u64,
+    /// Total cost (micro-USD) attributed to this work unit.
+    pub allocated_cost_micros: u64,
+}
+
+/// Normalized primary-source judgement record for `runchart`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunchartJudgement {
+    /// Repository slug.
+    pub repo: String,
+    /// Work-unit key.
+    pub work_unit_key: String,
+    /// Whether CI passed on the first attempt.
+    pub ci_first_pass: bool,
+    /// Number of review rounds recorded.
+    pub review_round_count: u32,
+    /// Total review findings across all rounds.
+    pub total_findings: u32,
+    /// Whether post-merge rework was recorded.
+    pub had_rework: bool,
+}
+
+/// Pure conversion from [`WorkUnit`] slice and [`AttributionLedger`] into
+/// `runchart` trials.
+pub fn to_runchart_trials(
+    work_units: &[WorkUnit],
+    ledger: &AttributionLedger,
+) -> Vec<RunchartTrial>
+    with {}
+{
+    let mut trials = Vec::with_capacity(work_units.len());
+    for wu in work_units {
+        let mut tokens: u64 = 0;
+        let mut cost: u64 = 0;
+        for row in &ledger.rows {
+            if row.work_unit_key.as_deref() == Some(wu.id.key.as_str()) {
+                tokens = tokens.saturating_add(row.tokens);
+                cost = cost.saturating_add(row.cost_micros);
+            }
+        }
+        trials.push(RunchartTrial {
+            repo: wu.id.repo.clone(),
+            work_unit_key: wu.id.key.clone(),
+            started_at: wu.started_at,
+            merged_at: wu.merged_at,
+            lead_time_secs: lead_time_secs(wu),
+            allocated_tokens: tokens,
+            allocated_cost_micros: cost,
+        });
+    }
+    trials
+}
+
+/// Pure conversion from [`WorkUnit`] slice into `runchart` judgements.
+pub fn to_runchart_judgements(work_units: &[WorkUnit]) -> Vec<RunchartJudgement>
+    with {}
+{
+    let mut judgements = Vec::with_capacity(work_units.len());
+    for wu in work_units {
+        let mut total_findings: u32 = 0;
+        for rr in &wu.judgement.review_rounds {
+            total_findings = total_findings.saturating_add(rr.findings);
+        }
+        judgements.push(RunchartJudgement {
+            repo: wu.id.repo.clone(),
+            work_unit_key: wu.id.key.clone(),
+            ci_first_pass: wu.judgement.ci_first_pass,
+            review_round_count: wu.judgement.review_rounds.len() as u32,
+            total_findings,
+            had_rework: wu.judgement.rework.is_some(),
+        });
+    }
+    judgements
+}
+
+// ============================================================================
+// Attribution Diagnostics DTO
+// ============================================================================
+
+/// Diagnostic summary of attribution coverage and cost conservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    /// Total ledger rows processed.
+    pub total_rows: u64,
+    /// Number of rows attributed via explicit tag or time-window fallback.
+    pub allocated_rows: u64,
+    /// Number of rows that remained unallocated.
+    pub unallocated_rows: u64,
+    /// Total tokens across all rows.
+    pub total_tokens: u64,
+    /// Tokens attributed to work units.
+    pub allocated_tokens: u64,
+    /// Tokens left unallocated.
+    pub unallocated_tokens: u64,
+    /// Unallocated token share in basis points (`0..=10_000`, where `10_000` = 100%).
+    pub unallocated_token_bps: u64,
+    /// Total cost in micro-USD across all rows.
+    pub total_cost_micros: u64,
+    /// Cost in micro-USD attributed to work units.
+    pub allocated_cost_micros: u64,
+    /// Cost in micro-USD left unallocated.
+    pub unallocated_cost_micros: u64,
+    /// Whether running ledger totals match row-level sums.
+    pub conservation_ok: bool,
+}
+
+/// Compute a [`DoctorReport`] from an [`AttributionLedger`].
+pub fn build_doctor_report(ledger: &AttributionLedger) -> DoctorReport
+    with {}
+{
+    let mut allocated_rows: u64 = 0;
+    let mut unallocated_rows: u64 = 0;
+    for row in &ledger.rows {
+        match row.method {
+            AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
+                allocated_rows += 1;
+            }
+            AttributionMethod::Unallocated => {
+                unallocated_rows += 1;
+            }
+        }
+    }
+    let total_tokens = ledger
+        .allocated_tokens
+        .saturating_add(ledger.unallocated_tokens);
+    let total_cost_micros = ledger
+        .allocated_cost_micros
+        .saturating_add(ledger.unallocated_cost_micros);
+    let unallocated_token_bps = ledger
+        .unallocated_tokens
+        .saturating_mul(10_000)
+        .checked_div(total_tokens)
+        .unwrap_or(0);
+    let conservation_ok = check_conservation(ledger, total_tokens, total_cost_micros);
+
+    DoctorReport {
+        total_rows: ledger.rows.len() as u64,
+        allocated_rows,
+        unallocated_rows,
+        total_tokens,
+        allocated_tokens: ledger.allocated_tokens,
+        unallocated_tokens: ledger.unallocated_tokens,
+        unallocated_token_bps,
+        total_cost_micros,
+        allocated_cost_micros: ledger.allocated_cost_micros,
+        unallocated_cost_micros: ledger.unallocated_cost_micros,
+        conservation_ok,
+    }
+}
