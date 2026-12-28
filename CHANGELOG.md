@@ -7,3 +7,18 @@ and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+### Fixed
+
+- Tags written as objects, as `tokenprobe rows` writes them, are read instead of
+  dropped.
+- An `#issue:<n>` or `#pr:<n>` tag is no longer assumed to number work of the
+  repository being collected.
+
+### Changed
+
+- `#issue:<n>` and `#pr:<n>` need a `#repo:<owner/name>` tag on the same row.
+- A ledger is rejected when its `tokenprobe_rows` header has a version other
+  than 1 or appears twice, when it has a header and no `end` line or lines after
+  it, or when `tags` has another shape than an array of strings or tag objects.
+- Removed `JsonlTokenSource::with_repo`.
