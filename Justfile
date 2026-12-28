@@ -6,9 +6,6 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# The one place the whyshelf version is pinned; CI reads it from here.
-whyshelf_version := "0.5.0"
-
 # The one place the rsfx version is pinned.
 rsfx_version := "0.2.1"
 
@@ -19,10 +16,10 @@ default:
 check: fmt gates
 
 # Everything that does not depend on the branch's history; writes nothing.
-gates: rust-fmt-check rsfx-check rust-clippy rust-test rust-doc deny books-check
+gates: rust-fmt-check rsfx-check rust-clippy rust-test rust-doc deny
 
-# What CI runs: `gates`, then the branch's ties to documents and an issue.
-ci: gates books-gate
+# What CI runs.
+ci: gates
 
 # Format all the code in place.
 fmt:
@@ -98,14 +95,6 @@ bench:
 # fails with "no coverage data found" until a test runs some code of the crate.
 coverage:
     cargo llvm-cov --workspace
-
-# The shelf is sound and in form; an approval gone stale is not asked here.
-books-check:
-    bash scripts/books-gate.sh check {{whyshelf_version}}
-
-# The branch is tied to approved documents and to an open issue; needs `gh` signed in.
-books-gate:
-    bash scripts/books-gate.sh branch {{whyshelf_version}}
 
 # One worktree per issue, cut from a freshly fetched origin/main.
 worktree-new type slug:

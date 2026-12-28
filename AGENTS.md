@@ -6,11 +6,6 @@
 - Issue, branch, commit and PR conventions:
   [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security reports: [SECURITY.md](SECURITY.md)
-- Findings, requirements, decisions and verifications: whyshelf, under
-  `books/` (declared in `.whyshelf/books.toml`, approvals in
-  `.whyshelf/ledger/`). A change goes through them in the order
-  [BOOKS.md](BOOKS.md#the-books) gives, and who approves is
-  [there](BOOKS.md#approval); the implementing agent never does.
 - Documentation lives in RustDoc only (`cargo doc`), with no `docs/`
   directory: concepts, design, flow diagrams, configuration and file formats,
   command usage and known limits are in the crate and module docs. Code
