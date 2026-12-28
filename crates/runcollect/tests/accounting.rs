@@ -1,18 +1,16 @@
 //! From ledgers and kept facts to the accounts.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
 use runcollect::accounts::{Accounts, Measured, Reading, draw_up};
 use runcollect::app::{FactStore, book_of};
-use runcollect::entry::MoveBook;
+use runcollect::entry::{MoveBook, Place};
 use runcollect::fact::{Fact, Intake, PullEnd, Stream};
 use runcollect::infra::{JsonlFactStore, format_accounts_json, parse_items, read_ledgers};
 use runcollect::item::{ItemId, State};
 use runcollect::object::At;
-use runcollect::price::{ModelPrice, PriceTable};
 use runcollect::valuation::Charge;
 
 const DAY: u64 = 86_400;
@@ -20,7 +18,7 @@ const REPO: &str = "acme/demo";
 
 const ITEMS: &str = r#"[
   {"id": "pr", "name": "Pull request", "at": "2026-01-01T00:00:00Z",
-   "object": {"unit": "pull_request", "ties": ["commit", "pull_request", "issue"]}},
+   "object": {"unit": "pull_request", "ties": ["commit", "pull_request", "issue", "worktree", "branch"]}},
   {"id": "delivery", "name": "Delivery", "at": "2026-01-01T00:00:00Z",
    "outcome": {"of": "pr", "recognize": {"happened": "merged"},
                "settle": {"days_since": ["merged", 7]}, "reverse": {"happened": "reverted"},
@@ -42,9 +40,9 @@ const ITEMS: &str = r#"[
 /// Three calls: one names a branch commit by its short hash, one an issue, and
 /// one nothing. The tool call says it made that commit.
 const LEDGER: &str = r##"{"tokenprobe_rows":{"version":1}}
-{"row":"call","call":"a","session":"s","at":"1970-01-01T01:00:00Z","model":"m","reported_cost":3,"tokens":{"input":1000000},"account":{"path":["work","research"]},"tags":[{"tag":"#commit:abcdef1","from":[]}]}
-{"row":"call","call":"b","session":"s","at":"1970-01-01T02:00:00Z","model":"m","reported_cost":7,"tokens":{"input":3000000},"account":{"unlabelled":"not_covered"},"tags":[{"tag":"#repo:Acme/demo","from":[]},{"tag":"#issue:4","from":[]}]}
-{"row":"call","call":"c","session":"s","at":"1970-01-01T03:00:00Z","model":"m","reported_cost":2,"account":{"unlabelled":"not_covered"},"tags":[]}
+{"row":"call","call":"a","session":"s","at":"1970-01-01T01:00:00Z","model":"m","costs":{"reported":{"usd":"3"},"list":{"usd":"1"}},"tokens":{"input":1000000},"account":{"path":["work","research"]},"tags":[{"tag":"#commit:abcdef1","from":[]}]}
+{"row":"call","call":"b","session":"s","at":"1970-01-01T02:00:00Z","model":"m","costs":{"reported":{"usd":"7"},"list":{"usd":"3"}},"tokens":{"input":3000000},"account":{"unlabelled":"not_covered"},"tags":[{"tag":"#repo:Acme/demo","from":[]},{"tag":"#issue:4","from":[]}]}
+{"row":"call","call":"c","session":"s","at":"1970-01-01T03:00:00Z","model":"m","costs":{"reported":{"usd":"2"},"list":{"absent":"tokens_differ"}},"account":{"unlabelled":"not_covered"},"tags":[]}
 {"row":"tool_call","tool_call":"t","asked_by":"a","session":"s","made":[{"commit":"abcdef1","how":"new"}],"tags":[]}
 {"end":{"calls":3}}
 "##;
@@ -111,20 +109,12 @@ fn intakes(ledger: Vec<Fact>) -> Vec<Intake> {
     .collect()
 }
 
-/// The accounts of the ledger, valued by the item `valued`: $1 for a million
-/// tokens at list prices, and a fee of $100 for the month.
+/// The accounts of the ledger, valued by the item `valued`, with a fee of $100
+/// for the month.
 fn accounts(name: &str, valued: &str) -> Accounts {
     let ledger = directory(name).join("rows.jsonl");
     fs::write(&ledger, LEDGER).expect("a ledger");
     let book = book_of(intakes(read_ledgers(&[ledger]).expect("a readable ledger")));
-    let price = ModelPrice {
-        input: 1.0,
-        output: 1.0,
-        cache_read: 1.0,
-        cache_write: 1.0,
-        cache_write_1h: None,
-    };
-    let prices = PriceTable::new(None, HashMap::from([("m".to_owned(), price)])).expect("prices");
     let fee = Charge {
         from: At(0),
         until: At(30 * DAY),
@@ -135,7 +125,6 @@ fn accounts(name: &str, valued: &str) -> Accounts {
     let reading = Reading {
         by: &ItemId("delivery".to_owned()),
         valued: &ItemId(valued.to_owned()),
-        prices: Some(&prices),
         charges: &[fee],
         now: At(30 * DAY),
     };
@@ -164,6 +153,81 @@ fn one_piece_of_work_has_its_cost_by_what_is_asked() {
     assert_eq!(of("paid-apart"), (0, 0, 0, 100_000_000));
 }
 
+/// Two pull requests in turn have one branch name, and a session goes on naming
+/// the branch it was on before.
+#[test]
+fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
+    let pull = |number: u64, branch: &str, opened: u64, merged: Option<u64>| Fact::Pull {
+        repo: REPO.to_owned(),
+        number,
+        opened_at: At(opened * 3600),
+        updated_at: At(0),
+        branch: branch.to_owned(),
+        commits: Vec::new(),
+        closes: Vec::new(),
+        end: merged.map_or(PullEnd::Open, |hour| PullEnd::Merged {
+            at: At(hour * 3600),
+            commit: format!("{number}{number}{number}{number}"),
+        }),
+    };
+    let pulls = vec![
+        pull(1, "feat/login", 3, Some(4)),
+        pull(2, "fix/login", 7, Some(8)),
+        pull(3, "feat/other", 1, None),
+    ];
+    let call = |id: &str, hour: u64, site: &str| {
+        format!(
+            r##"{{"row":"call","call":"{id}","session":"s","at":"1970-01-01T{hour:02}:00:00Z","costs":{{"reported":{{"usd":"1"}}}},{site},"tags":[{{"tag":"#repo:{REPO}","from":[]}}]}}"##
+        )
+    };
+    let rows = [
+        call("first", 2, r#""worktree":"login","branch":"feat/other""#),
+        call("between", 6, r#""worktree":"login","branch":"feat/login""#),
+        call("after", 9, r#""worktree":"login","branch":null"#),
+        call("branch", 9, r#""worktree":null,"branch":"feat/other""#),
+        call("main", 9, r#""worktree":null,"branch":"main""#),
+    ];
+    let ledger = directory("sites").join("rows.jsonl");
+    fs::write(&ledger, rows.join("\n")).expect("a ledger");
+    let heard = |stream, facts| Intake {
+        stream,
+        heard_at: At(DAY),
+        facts,
+    };
+    let book = book_of(vec![
+        heard(Stream::Commits(REPO.to_owned()), Vec::new()),
+        heard(Stream::Pulls(REPO.to_owned()), pulls),
+        heard(Stream::Checks(REPO.to_owned()), Vec::new()),
+        heard(
+            Stream::Ledger,
+            read_ledgers(&[ledger]).expect("a readable ledger"),
+        ),
+    ]);
+    let reading = Reading {
+        by: &ItemId("delivery".to_owned()),
+        valued: &ItemId("as-reported".to_owned()),
+        charges: &[],
+        now: At(DAY),
+    };
+    let items = parse_items(ITEMS).expect("items that are registered");
+    let made = draw_up(&book, &items, &MoveBook::default(), &reading).expect("accounts");
+    let place = |id: &str| {
+        let entry = made
+            .entries
+            .iter()
+            .find(|entry| entry.call.0 == id)
+            .expect(id);
+        match &entry.place {
+            Place::On(object) => object.key.clone(),
+            other => format!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        ["first", "between", "after", "branch", "main"].map(place),
+        ["1", "2", "Outside(NoObject)", "3", "Outside(NoObject)"]
+    );
+}
+
 #[test]
 fn kept_facts_give_the_accounts_of_the_calls() {
     let dir = directory("accounts");
@@ -179,7 +243,6 @@ fn kept_facts_give_the_accounts_of_the_calls() {
     let reading = Reading {
         by: &ItemId("delivery".to_owned()),
         valued: &ItemId("as-reported".to_owned()),
-        prices: None,
         charges: &[],
         now: At(30 * DAY),
     };
@@ -249,6 +312,9 @@ fn an_intake_that_broke_off_is_not_read_and_not_built_on() {
 
 #[test]
 fn an_item_that_says_nothing_is_refused() {
-    let items = ITEMS.replace(r#"["commit", "pull_request", "issue"]"#, "[]");
+    let items = ITEMS.replace(
+        r#"["commit", "pull_request", "issue", "worktree", "branch"]"#,
+        "[]",
+    );
     assert!(parse_items(&items).is_err());
 }

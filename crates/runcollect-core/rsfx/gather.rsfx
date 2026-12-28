@@ -11,11 +11,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::entry::{Links, Mark, Voucher};
+use crate::entry::{Links, Mark, Span, Voucher};
 use crate::fact::{Fact, FactBook, PullEnd, Stream};
-use crate::item::{LineId, Tie, Valuation};
+use crate::item::{Tie, Valuation};
 use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
-use crate::price::PriceTable;
 use crate::valuation::{Charge, Priced, value};
 
 /// What the accounting reads.
@@ -36,17 +35,9 @@ pub struct Gathered {
 pub struct Terms<'a> {
     /// The valuation.
     pub by: &'a Valuation,
-    /// The list prices, which give the line [`LIST`].
-    pub prices: Option<&'a PriceTable>,
     /// What was charged for periods.
     pub charges: &'a [Charge],
 }
-
-/// The line of the amounts the source of a call reported.
-pub const REPORTED: &str = "reported";
-
-/// The line of the tokens of a call at list prices.
-pub const LIST: &str = "list";
 
 /// There are no facts yet to gather objects of this unit from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +64,7 @@ pub fn gather(
             == book.facts().filter(|fact| matches!(fact, Fact::Call { .. })).count()
     })
     ensures result.as_ref().map_or(true, |made| {
-        made.links.objects.values().flatten().all(|object| made.histories.contains_key(object))
+        made.links.objects.values().flat_map(BTreeMap::keys).all(|object| made.histories.contains_key(object))
     })
 {
     if unit != Unit::PullRequest {
@@ -121,7 +112,7 @@ fn commits_of_pulls(book: &FactBook) -> Commits<'_>
 fn vouchers(book: &FactBook, terms: &Terms<'_>) -> (Vec<Voucher>, u128)
     with {}
 {
-    let valued = value(&priced(book, terms.prices), terms.charges, terms.by);
+    let valued = value(&priced(book), terms.charges, terms.by);
     let mut costs = valued.costs.into_iter();
     let mut made: BTreeMap<&str, Vec<(At, &str)>> = BTreeMap::new();
     for fact in book.facts() {
@@ -157,34 +148,25 @@ fn vouchers(book: &FactBook, terms: &Terms<'_>) -> (Vec<Voucher>, u128)
 }
 
 /// The amounts of every call, line by line. One line never fills in for another.
-fn priced(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Priced>
+fn priced(book: &FactBook) -> Vec<Priced>
     with {}
 {
-    let mut calls = Vec::new();
-    for fact in book.facts() {
-        if let Fact::Call { at, model, tokens, written_cost, .. } = fact {
-            let price = prices.and_then(|table| table.lookup(model));
-            let list = tokens.as_ref().zip(price);
-            let list = list.and_then(|(tokens, price)| price.estimate_cost_micros(tokens));
-            let lines = [(REPORTED, *written_cost), (LIST, list)];
-            calls.push(Priced {
-                at: *at,
-                model: model.clone(),
-                lines: lines
-                    .into_iter()
-                    .filter_map(|(line, amount)| Some((LineId(line.to_string()), amount?)))
-                    .collect(),
-            });
-        }
-    }
-    calls
+    book.facts()
+        .filter_map(|fact| match fact {
+            Fact::Call { at, model, lines, .. } => {
+                Some(Priced { at: *at, model: model.clone(), lines: lines.clone() })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The objects the marks of the calls lead to.
 fn links(book: &FactBook, commits: &Commits<'_>, vouchers: &[Voucher]) -> Links
     with {}
 {
-    let mut objects: BTreeMap<Mark, BTreeSet<ObjectId>> = BTreeMap::new();
+    let mut objects = by_name(book);
+    let always = Span::default();
     for fact in book.facts() {
         if let Fact::Pull { repo, number, closes, .. } = fact {
             let id = pull_id(repo, *number);
@@ -193,9 +175,9 @@ fn links(book: &FactBook, commits: &Commits<'_>, vouchers: &[Voucher]) -> Links
                 repo: repo.clone(),
                 key: number.to_string(),
             };
-            objects.entry(by_number(Tie::PullRequest, *number)).or_default().insert(id.clone());
+            objects.entry(by_number(Tie::PullRequest, *number)).or_default().insert(id.clone(), always);
             for issue in closes {
-                objects.entry(by_number(Tie::Issue, *issue)).or_default().insert(id.clone());
+                objects.entry(by_number(Tie::Issue, *issue)).or_default().insert(id.clone(), always);
             }
         }
     }
@@ -210,16 +192,74 @@ fn links(book: &FactBook, commits: &Commits<'_>, vouchers: &[Voucher]) -> Links
         .collect();
     for mark in given {
         let from = by_hash.partition_point(|(hash, _)| *hash < mark.key.as_str());
-        let found: BTreeSet<ObjectId> = by_hash[from..]
+        let found: BTreeMap<ObjectId, Span> = by_hash[from..]
             .iter()
             .take_while(|(hash, _)| hash.starts_with(&mark.key))
-            .map(|(_, object)| (*object).clone())
+            .map(|(_, object)| ((*object).clone(), always))
             .collect();
         if !found.is_empty() {
             objects.insert(mark.clone(), found);
         }
     }
     Links { objects, heard_until: heard_of_all(book) }
+}
+
+/// The name of the worktree of a branch: what follows the last `/` of it.
+fn worktree_of(name: &str) -> &str
+    with {}
+    ensures !result.contains('/')
+    ensures name.rfind('/').map_or(0, |at| at + 1) + result.len() == name.len()
+{
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// A pull request that has a name: when it was opened, and when it ended.
+type Named = (ObjectId, At, Option<At>);
+
+/// When a name is that of each of the pull requests that have it: until that one
+/// ended, and from when the last one ended that had it before.
+///
+/// What was made before a pull request was opened is most often for it. So while
+/// two that have one name are not one after the other, the name leads to both.
+fn spans_of(named: &[Named]) -> BTreeMap<ObjectId, Span>
+    with {}
+    ensures named.iter().all(|(id, _, _)| result.contains_key(id))
+    ensures result.iter().all(|(id, span)| named.iter().any(|(of, opened, ended)| {
+        of == id && span.until == *ended && span.after.is_none_or(|after| after <= *opened)
+    }))
+    ensures result.values().all(|span| {
+        span.after.is_none_or(|after| named.iter().any(|(_, _, ended)| *ended == Some(after)))
+    })
+{
+    named
+        .iter()
+        .map(|(id, opened, until)| {
+            let before = named.iter().filter_map(|(_, _, ended)| *ended);
+            let after = before.filter(|ended| ended <= opened && Some(*ended) != *until).max();
+            (id.clone(), Span { after, until: *until })
+        })
+        .collect()
+}
+
+/// Where the names of branches and of their worktrees lead.
+fn by_name(book: &FactBook) -> BTreeMap<Mark, BTreeMap<ObjectId, Span>>
+    with {}
+{
+    let mut named: BTreeMap<Mark, Vec<Named>> = BTreeMap::new();
+    for fact in book.facts() {
+        if let Fact::Pull { repo, number, opened_at, branch, end, .. } = fact {
+            let ended = match end {
+                PullEnd::Open => None,
+                PullEnd::Merged { at, .. } | PullEnd::Closed { at } => Some(*at),
+            };
+            let names = [(Tie::Branch, branch.as_str()), (Tie::Worktree, worktree_of(branch))];
+            for (tie, name) in names.into_iter().filter(|(_, name)| !name.is_empty()) {
+                let mark = Mark { tie, repo: repo.clone(), key: name.to_string() };
+                named.entry(mark).or_default().push((pull_id(repo, *number), *opened_at, ended));
+            }
+        }
+    }
+    named.into_iter().map(|(mark, named)| (mark, spans_of(&named))).collect()
 }
 
 /// The moment up to which every repository was heard.

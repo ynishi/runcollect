@@ -1,9 +1,9 @@
 //! Management accounting from calls and events to figures, on one small example.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use runcollect_core::entry::{
-    Account, CallId, Entry, Links, Mark, MoveBook, Outside, Voucher, place,
+    Account, CallId, Entry, Links, Mark, MoveBook, Outside, Span, Voucher, place,
 };
 use runcollect_core::item::{
     Condition, Definition, ItemBook, ItemId, ItemRefused, ItemVersion, LossBasis, Measure,
@@ -65,7 +65,12 @@ fn outcome_by(kind: EventKind) -> OutcomeItem {
 fn entries() -> Vec<Entry> {
     let links = Links {
         objects: ["1", "2"]
-            .map(|key| (number(key), BTreeSet::from([pull_request(key)])))
+            .map(|key| {
+                (
+                    number(key),
+                    BTreeMap::from([(pull_request(key), Span::default())]),
+                )
+            })
             .into(),
         heard_until: At(10 * DAY),
     };

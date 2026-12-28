@@ -5,7 +5,7 @@
 //! ```json
 //! [
 //!   {"id": "pr", "name": "Pull request", "at": "2026-01-01T00:00:00Z",
-//!    "object": {"unit": "pull_request", "ties": ["commit", "pull_request", "issue", "next_commit"]}},
+//!    "object": {"unit": "pull_request", "ties": ["commit", "pull_request", "worktree", "branch"]}},
 //!   {"id": "delivery", "name": "Delivery", "at": "2026-01-01T00:00:00Z",
 //!    "outcome": {"of": "pr",
 //!                "recognize": {"happened": "merged"},
@@ -26,7 +26,9 @@
 //! ]
 //! ```
 //!
-//! The lines a valuation can read are `reported` and `list`.
+//! A tie is `commit`, `pull_request`, `issue`, `worktree`, `branch` or
+//! `next_commit`; the first that leads to an object decides. The lines a valuation
+//! can read are those the ledger has, such as `reported` and `list`.
 //!
 //! A condition is `{"happened": <event>}`, `{"days_since": [<event>, <days>]}`,
 //! `{"first_is": [<event>, [<other events>]]}`, `{"all": […]}`, `{"any": […]}` or

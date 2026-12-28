@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::entry::{Account, CallId, Mark};
+use crate::item::LineId;
 use crate::object::At;
 use crate::price::TokenCounts;
 
@@ -109,8 +110,8 @@ pub enum Fact {
         /// What came of it.
         end: PullEnd,
     },
-    /// A call. Its account and its marks can change, the rest is fixed. Tokens
-    /// that were not known can become known.
+    /// A call. Its account, its marks and its amounts can change, the rest is
+    /// fixed. Tokens that were not known can become known.
     Call {
         /// Its id.
         call: CallId,
@@ -122,8 +123,9 @@ pub enum Fact {
         model: String,
         /// Its tokens, when they are known.
         tokens: Option<TokenCounts>,
-        /// The cost in micro-USD its source gives, if it does.
-        written_cost: Option<u64>,
+        /// Its amounts in micro-USD, by the line its source gives them on. A line
+        /// that gives none is not there.
+        lines: BTreeMap<LineId, u64>,
         /// What it was used for, if that was said.
         account: Option<Account>,
         /// What it says of the work it was for.
@@ -196,20 +198,18 @@ impl Fact {
                 Fact::Pull { repo: repo_told, number: number_told, opened_at: opened_told, .. },
             ) => (repo, number, opened_at) == (repo_told, number_told, opened_told),
             (
-                Fact::Call { call, at, session, model, tokens, written_cost, .. },
+                Fact::Call { call, at, session, model, tokens, .. },
                 Fact::Call {
                     call: call_told,
                     at: at_told,
                     session: session_told,
                     model: model_told,
                     tokens: tokens_told,
-                    written_cost: cost_told,
                     ..
                 },
             ) => {
                 (call, at, session, model) == (call_told, at_told, session_told, model_told)
                     && (tokens.is_none() || tokens == tokens_told)
-                    && (written_cost.is_none() || written_cost == cost_told)
             }
             (Fact::SessionCommit { .. }, Fact::SessionCommit { .. }) => self.key() == told.key(),
             _ => self == told,

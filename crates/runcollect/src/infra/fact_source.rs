@@ -36,8 +36,8 @@ use serde_json::{Map, Value};
 
 use super::git_source::GitRepo;
 use super::token_source::{
-    each_row, is_call, parse_account, parse_call_id, parse_rfc3339_unix, parse_tags,
-    parse_timestamp, parse_token_counts, parse_written_cost, tag_value,
+    each_row, is_call, parse_account, parse_call_id, parse_cost_lines, parse_rfc3339_unix,
+    parse_tags, parse_timestamp, parse_token_counts, tag_value,
 };
 
 /// The most pull requests and runs asked for at once.
@@ -546,9 +546,13 @@ pub fn read_ledgers(paths: &[PathBuf]) -> Result<Vec<Fact>, AppError> {
                 session: session.to_string(),
                 model: text(obj, "model").unwrap_or_default().to_string(),
                 tokens: parse_token_counts(obj).map_err(wrong)?,
-                written_cost: parse_written_cost(obj).map_err(wrong)?,
+                lines: parse_cost_lines(obj).map_err(wrong)?,
                 account,
-                marks: marks_of(&parse_tags(obj, line_no, path)?),
+                marks: marks_of(
+                    &parse_tags(obj, line_no, path)?,
+                    text(obj, "worktree"),
+                    text(obj, "branch"),
+                ),
             };
             match calls.insert(call.clone(), fact) {
                 None => Ok(()),
@@ -613,9 +617,10 @@ fn commits_made(obj: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// What the tags say of the work the call was for. A number holds only beside
-/// the name of one repository.
-fn marks_of(tags: &[String]) -> Vec<Mark> {
+/// What the tags say of the work the call was for, and the names of the worktree
+/// and the branch it was made in. A number and a name hold only beside the name
+/// of one repository.
+fn marks_of(tags: &[String], worktree: Option<&str>, branch: Option<&str>) -> Vec<Mark> {
     let mut repos: Vec<String> = tags
         .iter()
         .filter_map(|tag| tag_value(tag, "#repo:"))
@@ -647,6 +652,16 @@ fn marks_of(tags: &[String]) -> Vec<Mark> {
             })
         })
         .collect();
+    if let [repo] = repos.as_slice() {
+        let names = [(Tie::Worktree, worktree), (Tie::Branch, branch)];
+        marks.extend(names.into_iter().filter_map(|(tie, name)| {
+            Some(Mark {
+                tie,
+                repo: repo.clone(),
+                key: name.filter(|name| !name.is_empty())?.to_string(),
+            })
+        }));
+    }
     marks.sort_unstable();
     marks
 }
@@ -679,17 +694,28 @@ mod tests {
     }
 
     #[test]
-    fn a_number_without_one_repository_is_no_mark() {
+    fn a_number_or_a_name_without_one_repository_is_no_mark() {
         let tags = |tags: &[&str]| tags.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(marks_of(&tags(&["#issue:5"])).is_empty());
-        assert!(marks_of(&tags(&["#issue:5", "#repo:a/b", "#repo:a/c"])).is_empty());
-        let marks = marks_of(&tags(&[
-            "#issue:5",
-            "#repo:A/b",
-            "#commit:ABCDEF1",
-            "#commit:HEAD",
-        ]));
-        let expected = [(Tie::Commit, "", "abcdef1"), (Tie::Issue, "a/b", "5")];
+        assert!(marks_of(&tags(&["#issue:5"]), Some("x"), Some("feat/x")).is_empty());
+        assert!(
+            marks_of(
+                &tags(&["#issue:5", "#repo:a/b", "#repo:a/c"]),
+                Some("x"),
+                None
+            )
+            .is_empty()
+        );
+        let marks = marks_of(
+            &tags(&["#issue:5", "#repo:A/b", "#commit:ABCDEF1", "#commit:HEAD"]),
+            Some("x"),
+            Some("feat/x"),
+        );
+        let expected = [
+            (Tie::Commit, "", "abcdef1"),
+            (Tie::Issue, "a/b", "5"),
+            (Tie::Worktree, "a/b", "x"),
+            (Tie::Branch, "a/b", "feat/x"),
+        ];
         let found: Vec<_> = marks
             .iter()
             .map(|mark| (mark.tie, mark.repo.as_str(), mark.key.as_str()))

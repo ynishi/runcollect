@@ -85,7 +85,7 @@ pub mod outcome;
 pub mod statement;
 
 #[allow_effects()]
-#[deps(object, entry, price)]
+#[deps(object, item, entry, price)]
 #[require_contracts]
 pub mod fact;
 
@@ -95,12 +95,12 @@ pub mod fact;
 pub mod valuation;
 
 #[allow_effects()]
-#[deps(object, item, entry, fact, price, valuation)]
+#[deps(object, item, entry, fact, valuation)]
 #[require_contracts]
 pub mod gather;
 
 #[allow_effects()]
-#[deps(object, item, entry, outcome, statement, fact, gather, price, valuation)]
+#[deps(object, item, entry, outcome, statement, fact, gather, valuation)]
 #[require_contracts]
 pub mod accounts;
 

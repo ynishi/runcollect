@@ -146,9 +146,6 @@ enum Commands {
         /// Optional path to a JSON file of what was charged for periods.
         #[arg(long)]
         charges: Option<PathBuf>,
-        /// Optional path to a JSON model price table, for the line `list`.
-        #[arg(long)]
-        prices: Option<PathBuf>,
         /// Unix time to draw them up as of; now if omitted.
         #[arg(long)]
         at: Option<u64>,
@@ -378,19 +375,16 @@ fn main() -> Result<()> {
             by,
             valued,
             charges,
-            prices,
             at,
         } => {
             let now = At(at.unwrap_or_else(|| SystemClock.now_unix()));
             let book = book_of(JsonlFactStore::new(&facts).read()?).as_of(now);
             let items = read_items(&items)?;
-            let prices = prices.as_deref().map(read_price_table).transpose()?;
             let moves = MoveBook::default();
             let charges = charges.as_deref().map(read_charges).transpose()?;
             let reading = Reading {
                 by: &ItemId(by),
                 valued: &ItemId(valued),
-                prices: prices.as_ref(),
                 charges: charges.as_deref().unwrap_or_default(),
                 now,
             };

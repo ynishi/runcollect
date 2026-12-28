@@ -38,13 +38,14 @@
 //! - An invalid price table: a price of a model is missing, is not a number of 0
 //!   or more, or has a name that is not known, or the version is empty.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use runcollect_core::app::{AppError, PricedRows, TokenSource};
 use runcollect_core::domain::{CommitHash, RepoName, UnattributedRow, WorkMarks};
+use runcollect_core::item::LineId;
 use runcollect_core::price::{ModelPrice, PriceTable, TokenCounts, row_cost_micros, usd_to_micros};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -495,6 +496,40 @@ pub(super) fn parse_written_cost(obj: &Map<String, Value>) -> Result<Option<u64>
         }
     }
     Ok(None)
+}
+
+/// The amounts of a row in micro-USD, by line: those of `costs`, as
+/// `{"<line>": {"usd": "0.0125"}}` or `{"<line>": {"absent": "<why>"}}`. A row
+/// of a ledger without `costs` has the written cost on the line `reported`, and
+/// no other. The error says what is wrong, without the line.
+pub(super) fn parse_cost_lines(obj: &Map<String, Value>) -> Result<BTreeMap<LineId, u64>, String> {
+    let costs = match obj.get("costs") {
+        None | Some(Value::Null) => {
+            let reported = parse_written_cost(obj)?;
+            return Ok(reported
+                .map(|micros| (LineId("reported".to_string()), micros))
+                .into_iter()
+                .collect());
+        }
+        Some(Value::Object(costs)) => costs,
+        Some(other) => return Err(format!("`costs` is not an object: {other}")),
+    };
+    let mut lines = BTreeMap::new();
+    for (line, cost) in costs {
+        let wrong =
+            || format!("the line `{line}` of `costs` is not an amount of 0 or more: {cost}");
+        let micros = match (cost.get("usd"), cost.get("absent")) {
+            (Some(usd), None) => usd
+                .as_str()
+                .and_then(|usd| usd.parse().ok())
+                .and_then(usd_to_micros)
+                .ok_or_else(wrong)?,
+            (None, Some(_)) => continue,
+            _ => return Err(wrong()),
+        };
+        lines.insert(LineId(line.clone()), micros);
+    }
+    Ok(lines)
 }
 
 /// The cost of a row ([`row_cost_micros`]). An amount too large to count is an

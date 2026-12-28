@@ -36,11 +36,32 @@ pub struct Mark {
     pub key: String,
 }
 
+/// The time in which a mark leads to an object. A name can be used again: of a
+/// branch, say, once its pull request has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    /// The last moment before it. `None` when it has no beginning.
+    pub after: Option<At>,
+    /// The last moment of it. `None` when it has no end.
+    pub until: Option<At>,
+}
+
+impl Span {
+    /// Whether the moment is in it.
+    pub fn holds(&self, at: At) -> bool
+        ensures *self != Span::default() || result
+        ensures !result || self.after.is_none_or(|after| after < at)
+        ensures !result || self.until.is_none_or(|until| at <= until)
+    {
+        self.after.is_none_or(|after| after < at) && self.until.is_none_or(|until| at <= until)
+    }
+}
+
 /// The objects each mark leads to, as far as was heard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Links {
-    /// The objects of each mark.
-    pub objects: BTreeMap<Mark, BTreeSet<ObjectId>>,
+    /// The objects of each mark, each with when it leads there.
+    pub objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>>,
     /// Up to when it was asked which objects there are.
     pub heard_until: At,
 }
@@ -286,8 +307,14 @@ impl MoveBook {
 // The place of a call
 // ============================================================================
 
-/// The objects that the marks of one tie lead to.
-fn objects_by(tie: Tie, marks: &[Mark], item: &ObjectItem, links: &Links) -> BTreeSet<ObjectId>
+/// The objects that the marks of one tie lead to at that moment.
+fn objects_by(
+    tie: Tie,
+    marks: &[Mark],
+    at: At,
+    item: &ObjectItem,
+    links: &Links,
+) -> BTreeSet<ObjectId>
     with {}
     ensures result.iter().all(|object| object.unit == item.unit)
 {
@@ -296,8 +323,8 @@ fn objects_by(tie: Tie, marks: &[Mark], item: &ObjectItem, links: &Links) -> BTr
         .filter(|mark| mark.tie == tie)
         .filter_map(|mark| links.objects.get(mark))
         .flatten()
-        .filter(|object| object.unit == item.unit)
-        .cloned()
+        .filter(|(object, span)| object.unit == item.unit && span.holds(at))
+        .map(|(object, _)| object.clone())
         .collect()
 }
 
@@ -306,21 +333,21 @@ fn objects_by(tie: Tie, marks: &[Mark], item: &ObjectItem, links: &Links) -> BTr
 fn place_by_marks(marks: &[Mark], at: At, item: &ObjectItem, links: &Links) -> (Place, Basis)
     with {}
     ensures (match (&result.0, item.ties.iter().find(|tie| {
-        !objects_by(**tie, marks, item, links).is_empty()
+        !objects_by(**tie, marks, at, item, links).is_empty()
     })) {
         (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,
         (_, None) => false,
         (Place::On(object), Some(first)) => result.1 == Basis::Tie(*first)
-            && objects_by(*first, marks, item, links) == BTreeSet::from([object.clone()]),
+            && objects_by(*first, marks, at, item, links) == BTreeSet::from([object.clone()]),
         (Place::Shared(objects), Some(first)) => result.1 == Basis::Tie(*first)
             && objects.len() > 1
-            && objects_by(*first, marks, item, links) == *objects,
+            && objects_by(*first, marks, at, item, links) == *objects,
     })
     ensures result.0 != Place::Outside(Outside::NoMark)
         || marks.iter().all(|mark| !item.ties.contains(&mark.tie))
 {
     for tie in &item.ties {
-        let mut objects = objects_by(*tie, marks, item, links);
+        let mut objects = objects_by(*tie, marks, at, item, links);
         if objects.len() > 1 {
             return (Place::Shared(objects), Basis::Tie(*tie));
         }

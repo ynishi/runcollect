@@ -6,6 +6,7 @@
 //! line without its end is one that broke off, and is not read. The next intake
 //! asks for what was in it again.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use runcollect_core::app::{AppError, FactStore};
 use runcollect_core::entry::{Account, CallId, Mark};
 use runcollect_core::fact::{Fact, Intake, PullEnd, Stream};
-use runcollect_core::item::Tie;
+use runcollect_core::item::{LineId, Tie};
 use runcollect_core::object::At;
 use runcollect_core::price::TokenCounts;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,8 @@ pub(super) enum TieDto {
     PullRequest,
     Issue,
     NextCommit,
+    Worktree,
+    Branch,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,7 +120,7 @@ enum FactDto {
         session: String,
         model: String,
         tokens: Option<TokensDto>,
-        written_cost: Option<u64>,
+        lines: BTreeMap<String, u64>,
         account: Option<String>,
         marks: Vec<MarkDto>,
     },
@@ -135,6 +138,8 @@ impl From<Tie> for TieDto {
             Tie::PullRequest => Self::PullRequest,
             Tie::Issue => Self::Issue,
             Tie::NextCommit => Self::NextCommit,
+            Tie::Worktree => Self::Worktree,
+            Tie::Branch => Self::Branch,
         }
     }
 }
@@ -146,6 +151,8 @@ impl From<TieDto> for Tie {
             TieDto::PullRequest => Self::PullRequest,
             TieDto::Issue => Self::Issue,
             TieDto::NextCommit => Self::NextCommit,
+            TieDto::Worktree => Self::Worktree,
+            TieDto::Branch => Self::Branch,
         }
     }
 }
@@ -222,7 +229,7 @@ impl From<&Fact> for FactDto {
                 session,
                 model,
                 tokens,
-                written_cost,
+                lines,
                 account,
                 marks,
             } => Self::Call {
@@ -237,7 +244,10 @@ impl From<&Fact> for FactDto {
                     cache_write: tokens.cache_write,
                     cache_write_1h: tokens.cache_write_1h,
                 }),
-                written_cost,
+                lines: lines
+                    .into_iter()
+                    .map(|(line, micros)| (line.0, micros))
+                    .collect(),
                 account: account.map(|account| account.0),
                 marks: marks
                     .into_iter()
@@ -333,7 +343,7 @@ impl From<FactDto> for Fact {
                 session,
                 model,
                 tokens,
-                written_cost,
+                lines,
                 account,
                 marks,
             } => Self::Call {
@@ -348,7 +358,10 @@ impl From<FactDto> for Fact {
                     cache_write: tokens.cache_write,
                     cache_write_1h: tokens.cache_write_1h,
                 }),
-                written_cost,
+                lines: lines
+                    .into_iter()
+                    .map(|(line, micros)| (LineId(line), micros))
+                    .collect(),
                 account: account.map(Account),
                 marks: marks
                     .into_iter()

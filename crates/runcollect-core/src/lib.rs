@@ -4021,6 +4021,10 @@ pub mod item {
         Issue,
         /// The next commit made in the session of the call.
         NextCommit,
+        /// The worktree the call was made in.
+        Worktree,
+        /// The branch the call was made on. A session can go on naming an older one.
+        Branch,
     }
 
     /// What one object is, and what ties a cost to it.
@@ -4467,11 +4471,55 @@ pub mod entry {
         pub key: String,
     }
 
+    /// The time in which a mark leads to an object. A name can be used again: of a
+    /// branch, say, once its pull request has ended.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Span {
+        /// The last moment before it. `None` when it has no beginning.
+        pub after: Option<At>,
+        /// The last moment of it. `None` when it has no end.
+        pub until: Option<At>,
+    }
+
+    impl Span {
+        /// Whether the moment is in it.
+        pub fn holds(&self, at: At) -> bool {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = at.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_holds(at);
+            #[cfg(debug_assertions)]
+            {
+                let at = __rsfx_kept0;
+                assert!(
+                    *self != Span::default() || result,
+                    "{}",
+                    "rsfx ensures failed: *self != Span::default() || result"
+                );
+                assert!(
+                    !result || self.after.is_none_or(|after| after < at),
+                    "{}",
+                    "rsfx ensures failed: !result || self.after.is_none_or(|after| after < at)"
+                );
+                assert!(
+                    !result || self.until.is_none_or(|until| at <= until),
+                    "{}",
+                    "rsfx ensures failed: !result || self.until.is_none_or(|until| at <= until)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_holds(&self, at: At) -> bool {
+            self.after.is_none_or(|after| after < at) && self.until.is_none_or(|until| at <= until)
+        }
+    }
+
     /// The objects each mark leads to, as far as was heard.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Links {
-        /// The objects of each mark.
-        pub objects: BTreeMap<Mark, BTreeSet<ObjectId>>,
+        /// The objects of each mark, each with when it leads there.
+        pub objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>>,
         /// Up to when it was asked which objects there are.
         pub heard_until: At,
     }
@@ -4849,15 +4897,16 @@ pub mod entry {
         }
     }
 
-    /// The objects that the marks of one tie lead to.
+    /// The objects that the marks of one tie lead to at that moment.
     fn objects_by(
         tie: Tie,
         marks: &[Mark],
+        at: At,
         item: &ObjectItem,
         links: &Links,
     ) -> BTreeSet<ObjectId> {
         #[allow(clippy::let_unit_value)]
-        let result = __rsfx_body_objects_by(tie, marks, item, links);
+        let result = __rsfx_body_objects_by(tie, marks, at, item, links);
         #[cfg(debug_assertions)]
         {
             assert!(
@@ -4872,6 +4921,7 @@ pub mod entry {
     fn __rsfx_body_objects_by(
         tie: Tie,
         marks: &[Mark],
+        at: At,
         item: &ObjectItem,
         links: &Links,
     ) -> BTreeSet<ObjectId> {
@@ -4880,38 +4930,41 @@ pub mod entry {
             .filter(|mark| mark.tie == tie)
             .filter_map(|mark| links.objects.get(mark))
             .flatten()
-            .filter(|object| object.unit == item.unit)
-            .cloned()
+            .filter(|(object, span)| object.unit == item.unit && span.holds(at))
+            .map(|(object, _)| object.clone())
             .collect()
     }
 
     /// Where the marks of a call lead, by the ties of the item in their order. The
     /// first tie that leads to an object decides.
     fn place_by_marks(marks: &[Mark], at: At, item: &ObjectItem, links: &Links) -> (Place, Basis) {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = at.clone();
         #[allow(clippy::let_unit_value)]
         let result = __rsfx_body_place_by_marks(marks, at, item, links);
         #[cfg(debug_assertions)]
         {
+            let at = __rsfx_kept1;
             assert!(
                 (match (
                     &result.0,
                     item.ties
                         .iter()
-                        .find(|tie| { !objects_by(**tie, marks, item, links).is_empty() })
+                        .find(|tie| { !objects_by(**tie, marks, at, item, links).is_empty() })
                 ) {
                     (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,
                     (_, None) => false,
                     (Place::On(object), Some(first)) =>
                         result.1 == Basis::Tie(*first)
-                            && objects_by(*first, marks, item, links)
+                            && objects_by(*first, marks, at, item, links)
                                 == BTreeSet::from([object.clone()]),
                     (Place::Shared(objects), Some(first)) =>
                         result.1 == Basis::Tie(*first)
                             && objects.len() > 1
-                            && objects_by(*first, marks, item, links) == *objects,
+                            && objects_by(*first, marks, at, item, links) == *objects,
                 }),
                 "{}",
-                "rsfx ensures failed: (match (&result.0, item.ties.iter().find(|tie| {\n        !objects_by(**tie, marks, item, links).is_empty()\n    })) {\n        (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,\n        (_, None) => false,\n        (Place::On(object), Some(first)) => result.1 == Basis::Tie(*first)\n            && objects_by(*first, marks, item, links) == BTreeSet::from([object.clone()]),\n        (Place::Shared(objects), Some(first)) => result.1 == Basis::Tie(*first)\n            && objects.len() > 1\n            && objects_by(*first, marks, item, links) == *objects,\n    })"
+                "rsfx ensures failed: (match (&result.0, item.ties.iter().find(|tie| {\n        !objects_by(**tie, marks, at, item, links).is_empty()\n    })) {\n        (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,\n        (_, None) => false,\n        (Place::On(object), Some(first)) => result.1 == Basis::Tie(*first)\n            && objects_by(*first, marks, at, item, links) == BTreeSet::from([object.clone()]),\n        (Place::Shared(objects), Some(first)) => result.1 == Basis::Tie(*first)\n            && objects.len() > 1\n            && objects_by(*first, marks, at, item, links) == *objects,\n    })"
             );
             assert!(
                 result.0 != Place::Outside(Outside::NoMark)
@@ -4930,7 +4983,7 @@ pub mod entry {
         links: &Links,
     ) -> (Place, Basis) {
         for tie in &item.ties {
-            let mut objects = objects_by(*tie, marks, item, links);
+            let mut objects = objects_by(*tie, marks, at, item, links);
             if objects.len() > 1 {
                 return (Place::Shared(objects), Basis::Tie(*tie));
             }
@@ -5658,6 +5711,8 @@ pub mod fact {
 
     use crate::entry::{Account, CallId, Mark};
 
+    use crate::item::LineId;
+
     use crate::object::At;
 
     use crate::price::TokenCounts;
@@ -5752,8 +5807,8 @@ pub mod fact {
             /// What came of it.
             end: PullEnd,
         },
-        /// A call. Its account and its marks can change, the rest is fixed. Tokens
-        /// that were not known can become known.
+        /// A call. Its account, its marks and its amounts can change, the rest is
+        /// fixed. Tokens that were not known can become known.
         Call {
             /// Its id.
             call: CallId,
@@ -5765,8 +5820,9 @@ pub mod fact {
             model: String,
             /// Its tokens, when they are known.
             tokens: Option<TokenCounts>,
-            /// The cost in micro-USD its source gives, if it does.
-            written_cost: Option<u64>,
+            /// Its amounts in micro-USD, by the line its source gives them on. A line
+            /// that gives none is not there.
+            lines: BTreeMap<LineId, u64>,
             /// What it was used for, if that was said.
             account: Option<Account>,
             /// What it says of the work it was for.
@@ -5887,7 +5943,6 @@ pub mod fact {
                         session,
                         model,
                         tokens,
-                        written_cost,
                         ..
                     },
                     Fact::Call {
@@ -5896,13 +5951,11 @@ pub mod fact {
                         session: session_told,
                         model: model_told,
                         tokens: tokens_told,
-                        written_cost: cost_told,
                         ..
                     },
                 ) => {
                     (call, at, session, model) == (call_told, at_told, session_told, model_told)
                         && (tokens.is_none() || tokens == tokens_told)
-                        && (written_cost.is_none() || written_cost == cost_told)
                 }
                 (Fact::SessionCommit { .. }, Fact::SessionCommit { .. }) => {
                     self.key() == told.key()
@@ -6469,15 +6522,13 @@ pub mod gather {
 
     use std::collections::{BTreeMap, BTreeSet};
 
-    use crate::entry::{Links, Mark, Voucher};
+    use crate::entry::{Links, Mark, Span, Voucher};
 
     use crate::fact::{Fact, FactBook, PullEnd, Stream};
 
-    use crate::item::{LineId, Tie, Valuation};
+    use crate::item::{Tie, Valuation};
 
     use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
-
-    use crate::price::PriceTable;
 
     use crate::valuation::{Charge, Priced, value};
 
@@ -6499,17 +6550,9 @@ pub mod gather {
     pub struct Terms<'a> {
         /// The valuation.
         pub by: &'a Valuation,
-        /// The list prices, which give the line [`LIST`].
-        pub prices: Option<&'a PriceTable>,
         /// What was charged for periods.
         pub charges: &'a [Charge],
     }
-
-    /// The line of the amounts the source of a call reported.
-    pub const REPORTED: &str = "reported";
-
-    /// The line of the tokens of a call at list prices.
-    pub const LIST: &str = "list";
 
     /// There are no facts yet to gather objects of this unit from.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6553,11 +6596,11 @@ pub mod gather {
                     made.links
                         .objects
                         .values()
-                        .flatten()
+                        .flat_map(BTreeMap::keys)
                         .all(|object| made.histories.contains_key(object))
                 }),
                 "{}",
-                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.links.objects.values().flatten().all(|object| made.histories.contains_key(object))\n    })"
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.links.objects.values().flat_map(BTreeMap::keys).all(|object| made.histories.contains_key(object))\n    })"
             );
         }
         result
@@ -6627,7 +6670,7 @@ pub mod gather {
 
     /// Every call with its marks, and the mark of the next commit of its session.
     fn vouchers(book: &FactBook, terms: &Terms<'_>) -> (Vec<Voucher>, u128) {
-        let valued = value(&priced(book, terms.prices), terms.charges, terms.by);
+        let valued = value(&priced(book), terms.charges, terms.by);
         let mut costs = valued.costs.into_iter();
         let mut made: BTreeMap<&str, Vec<(At, &str)>> = BTreeMap::new();
         for fact in book.facts() {
@@ -6676,37 +6719,25 @@ pub mod gather {
     }
 
     /// The amounts of every call, line by line. One line never fills in for another.
-    fn priced(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Priced> {
-        let mut calls = Vec::new();
-        for fact in book.facts() {
-            if let Fact::Call {
-                at,
-                model,
-                tokens,
-                written_cost,
-                ..
-            } = fact
-            {
-                let price = prices.and_then(|table| table.lookup(model));
-                let list = tokens.as_ref().zip(price);
-                let list = list.and_then(|(tokens, price)| price.estimate_cost_micros(tokens));
-                let lines = [(REPORTED, *written_cost), (LIST, list)];
-                calls.push(Priced {
+    fn priced(book: &FactBook) -> Vec<Priced> {
+        book.facts()
+            .filter_map(|fact| match fact {
+                Fact::Call {
+                    at, model, lines, ..
+                } => Some(Priced {
                     at: *at,
                     model: model.clone(),
-                    lines: lines
-                        .into_iter()
-                        .filter_map(|(line, amount)| Some((LineId(line.to_string()), amount?)))
-                        .collect(),
-                });
-            }
-        }
-        calls
+                    lines: lines.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The objects the marks of the calls lead to.
     fn links(book: &FactBook, commits: &Commits<'_>, vouchers: &[Voucher]) -> Links {
-        let mut objects: BTreeMap<Mark, BTreeSet<ObjectId>> = BTreeMap::new();
+        let mut objects = by_name(book);
+        let always = Span::default();
         for fact in book.facts() {
             if let Fact::Pull {
                 repo,
@@ -6724,12 +6755,12 @@ pub mod gather {
                 objects
                     .entry(by_number(Tie::PullRequest, *number))
                     .or_default()
-                    .insert(id.clone());
+                    .insert(id.clone(), always);
                 for issue in closes {
                     objects
                         .entry(by_number(Tie::Issue, *issue))
                         .or_default()
-                        .insert(id.clone());
+                        .insert(id.clone(), always);
                 }
             }
         }
@@ -6749,10 +6780,10 @@ pub mod gather {
             .collect();
         for mark in given {
             let from = by_hash.partition_point(|(hash, _)| *hash < mark.key.as_str());
-            let found: BTreeSet<ObjectId> = by_hash[from..]
+            let found: BTreeMap<ObjectId, Span> = by_hash[from..]
                 .iter()
                 .take_while(|(hash, _)| hash.starts_with(&mark.key))
-                .map(|(_, object)| (*object).clone())
+                .map(|(_, object)| ((*object).clone(), always))
                 .collect();
             if !found.is_empty() {
                 objects.insert(mark.clone(), found);
@@ -6762,6 +6793,131 @@ pub mod gather {
             objects,
             heard_until: heard_of_all(book),
         }
+    }
+
+    /// The name of the worktree of a branch: what follows the last `/` of it.
+    fn worktree_of(name: &str) -> &str {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_worktree_of(name);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                !result.contains('/'),
+                "{}",
+                "rsfx ensures failed: !result.contains('/')"
+            );
+            assert!(
+                name.rfind('/').map_or(0, |at| at + 1) + result.len() == name.len(),
+                "{}",
+                "rsfx ensures failed: name.rfind('/').map_or(0, |at| at + 1) + result.len() == name.len()"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_worktree_of(name: &str) -> &str {
+        name.rsplit('/').next().unwrap_or(name)
+    }
+
+    /// A pull request that has a name: when it was opened, and when it ended.
+    type Named = (ObjectId, At, Option<At>);
+
+    /// When a name is that of each of the pull requests that have it: until that one
+    /// ended, and from when the last one ended that had it before.
+    ///
+    /// What was made before a pull request was opened is most often for it. So while
+    /// two that have one name are not one after the other, the name leads to both.
+    fn spans_of(named: &[Named]) -> BTreeMap<ObjectId, Span> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_spans_of(named);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                named.iter().all(|(id, _, _)| result.contains_key(id)),
+                "{}",
+                "rsfx ensures failed: named.iter().all(|(id, _, _)| result.contains_key(id))"
+            );
+            assert!(
+                result
+                    .iter()
+                    .all(|(id, span)| named.iter().any(|(of, opened, ended)| {
+                        of == id
+                            && span.until == *ended
+                            && span.after.is_none_or(|after| after <= *opened)
+                    })),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(id, span)| named.iter().any(|(of, opened, ended)| {\n        of == id && span.until == *ended && span.after.is_none_or(|after| after <= *opened)\n    }))"
+            );
+            assert!(
+                result.values().all(|span| {
+                    span.after
+                        .is_none_or(|after| named.iter().any(|(_, _, ended)| *ended == Some(after)))
+                }),
+                "{}",
+                "rsfx ensures failed: result.values().all(|span| {\n        span.after.is_none_or(|after| named.iter().any(|(_, _, ended)| *ended == Some(after)))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_spans_of(named: &[Named]) -> BTreeMap<ObjectId, Span> {
+        named
+            .iter()
+            .map(|(id, opened, until)| {
+                let before = named.iter().filter_map(|(_, _, ended)| *ended);
+                let after = before
+                    .filter(|ended| ended <= opened && Some(*ended) != *until)
+                    .max();
+                (
+                    id.clone(),
+                    Span {
+                        after,
+                        until: *until,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Where the names of branches and of their worktrees lead.
+    fn by_name(book: &FactBook) -> BTreeMap<Mark, BTreeMap<ObjectId, Span>> {
+        let mut named: BTreeMap<Mark, Vec<Named>> = BTreeMap::new();
+        for fact in book.facts() {
+            if let Fact::Pull {
+                repo,
+                number,
+                opened_at,
+                branch,
+                end,
+                ..
+            } = fact
+            {
+                let ended = match end {
+                    PullEnd::Open => None,
+                    PullEnd::Merged { at, .. } | PullEnd::Closed { at } => Some(*at),
+                };
+                let names = [
+                    (Tie::Branch, branch.as_str()),
+                    (Tie::Worktree, worktree_of(branch)),
+                ];
+                for (tie, name) in names.into_iter().filter(|(_, name)| !name.is_empty()) {
+                    let mark = Mark {
+                        tie,
+                        repo: repo.clone(),
+                        key: name.to_string(),
+                    };
+                    named.entry(mark).or_default().push((
+                        pull_id(repo, *number),
+                        *opened_at,
+                        ended,
+                    ));
+                }
+            }
+        }
+        named
+            .into_iter()
+            .map(|(mark, named)| (mark, spans_of(&named)))
+            .collect()
     }
 
     /// The moment up to which every repository was heard.
@@ -6970,8 +7126,6 @@ pub mod accounts {
 
     use crate::outcome::{Outcome, judge, read};
 
-    use crate::price::PriceTable;
-
     use crate::statement::{Figure, NoOutcome, Statement, measure, state};
 
     use crate::valuation::Charge;
@@ -7038,8 +7192,6 @@ pub mod accounts {
         pub by: &'a ItemId,
         /// The valuation item.
         pub valued: &'a ItemId,
-        /// The list prices.
-        pub prices: Option<&'a PriceTable>,
         /// What was charged for periods.
         pub charges: &'a [Charge],
         /// The moment they are of.
@@ -7093,7 +7245,6 @@ pub mod accounts {
         let Reading {
             by,
             valued,
-            prices,
             charges,
             now,
         } = *reading;
@@ -7117,7 +7268,6 @@ pub mod accounts {
         };
         let terms = Terms {
             by: valuation,
-            prices,
             charges,
         };
         let Gathered {
@@ -8131,11 +8281,11 @@ pub mod accounting_properties {
     //! The arguments are small numbers, so that calls meet objects and events meet
     //! the windows of the items.
 
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use crate::entry::{
         Account, Actor, CallId, Entry, Links, Mark, Move, MoveBook, MoveDoes, MoveId, Outside,
-        Place, Voucher, place, total,
+        Place, Span, Voucher, place, total,
     };
 
     use crate::item::{
@@ -8191,13 +8341,19 @@ pub mod accounting_properties {
     /// Commits 0 to 5 lead to an object each, and 6 to two. The numbers lead to the
     /// object of that number.
     fn links() -> Links {
-        let mut objects: BTreeMap<Mark, BTreeSet<ObjectId>> = BTreeMap::new();
+        let to = |objects: &[u8]| -> BTreeMap<ObjectId, Span> {
+            objects
+                .iter()
+                .map(|n| (object(*n), Span::default()))
+                .collect()
+        };
+        let mut objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>> = BTreeMap::new();
         for n in 0..6 {
-            objects.insert(mark(Tie::Commit, n), BTreeSet::from([object(n)]));
+            objects.insert(mark(Tie::Commit, n), to(&[n]));
         }
-        objects.insert(mark(Tie::Commit, 6), BTreeSet::from([object(0), object(1)]));
+        objects.insert(mark(Tie::Commit, 6), to(&[0, 1]));
         for n in 0..3 {
-            objects.insert(mark(Tie::PullRequest, n), BTreeSet::from([object(n)]));
+            objects.insert(mark(Tie::PullRequest, n), to(&[n]));
         }
         Links {
             objects,

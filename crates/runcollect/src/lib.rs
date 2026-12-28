@@ -130,10 +130,18 @@
 //!
 //! - `intake` asks the outside and adds what is new to the file
 //!   ([`infra::fact_store`], [`infra::fact_source`]). Asking twice adds nothing.
-//! - `accounts` reads that file alone. The same facts, items, prices and time give
+//! - `accounts` reads that file alone. The same facts, items and time give
 //!   the same accounts ([`accounts`]).
 //! - What an object, an outcome and a measure are is in the items file
 //!   ([`infra::item_file`]), not in the code. Objects are pull requests so far.
+//! - What a call cost is on the lines its ledger gives (`costs` of `tokenprobe`),
+//!   each on a ground of its own. A valuation item says which one is read, and
+//!   nothing here works out a price.
+//! - The ties `worktree` and `branch` go by the name a call was made in: a
+//!   worktree is that of the branch that ends with its name after the last `/`. A
+//!   name leads to a pull request until that has ended, and from when the last one
+//!   ended that had it before. Give `worktree` first: a session can go on naming
+//!   the branch it was on before.
 //! - The tie `next_commit` holds only for sessions whose commits are all
 //!   recorded: where some are missing, calls go to a later one that is not theirs.
 //!

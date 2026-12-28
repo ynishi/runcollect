@@ -4,10 +4,10 @@
 //! The arguments are small numbers, so that calls meet objects and events meet
 //! the windows of the items.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::entry::{
-    Account, Actor, CallId, Entry, Links, Mark, Move, MoveBook, MoveDoes, MoveId, Outside, Place,
+    Account, Actor, CallId, Entry, Links, Mark, Move, MoveBook, MoveDoes, MoveId, Outside, Place, Span,
     Voucher, place, total,
 };
 use crate::item::{
@@ -58,13 +58,16 @@ fn delivery(days: u8) -> OutcomeItem
 fn links() -> Links
     with {}
 {
-    let mut objects: BTreeMap<Mark, BTreeSet<ObjectId>> = BTreeMap::new();
+    let to = |objects: &[u8]| -> BTreeMap<ObjectId, Span> {
+        objects.iter().map(|n| (object(*n), Span::default())).collect()
+    };
+    let mut objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>> = BTreeMap::new();
     for n in 0..6 {
-        objects.insert(mark(Tie::Commit, n), BTreeSet::from([object(n)]));
+        objects.insert(mark(Tie::Commit, n), to(&[n]));
     }
-    objects.insert(mark(Tie::Commit, 6), BTreeSet::from([object(0), object(1)]));
+    objects.insert(mark(Tie::Commit, 6), to(&[0, 1]));
     for n in 0..3 {
-        objects.insert(mark(Tie::PullRequest, n), BTreeSet::from([object(n)]));
+        objects.insert(mark(Tie::PullRequest, n), to(&[n]));
     }
     Links { objects, heard_until: At(100) }
 }

@@ -15,7 +15,6 @@ use crate::gather::{Gathered, NotGathered, Terms, gather};
 use crate::item::{Definition, ItemBook, ItemId, Measure};
 use crate::object::{At, ObjectId};
 use crate::outcome::{Outcome, judge, read};
-use crate::price::PriceTable;
 use crate::statement::{Figure, NoOutcome, Statement, measure, state};
 use crate::valuation::Charge;
 
@@ -81,8 +80,6 @@ pub struct Reading<'a> {
     pub by: &'a ItemId,
     /// The valuation item.
     pub valued: &'a ItemId,
-    /// The list prices.
-    pub prices: Option<&'a PriceTable>,
     /// What was charged for periods.
     pub charges: &'a [Charge],
     /// The moment they are of.
@@ -103,7 +100,7 @@ pub fn draw_up(
         made.outcomes.values().all(|outcome| outcome.as_of <= reading.now)
     })
 {
-    let Reading { by, valued, prices, charges, now } = *reading;
+    let Reading { by, valued, charges, now } = *reading;
     let used = |id: &ItemId| Used { id: id.clone(), version: items.versions(id).len() };
     let Some(Definition::Outcome(outcome)) = items.current(by).map(|item| &item.definition) else {
         return Err(NoAccounts::NoOutcomeItem(by.clone()));
@@ -117,7 +114,7 @@ pub fn draw_up(
     else {
         return Err(NoAccounts::NoValuationItem(valued.clone()));
     };
-    let terms = Terms { by: valuation, prices, charges };
+    let terms = Terms { by: valuation, charges };
     let Gathered { vouchers, links, histories, apart } =
         gather(book, object.unit, &terms).map_err(NoAccounts::NotGathered)?;
     let entries: Vec<Entry> = vouchers
