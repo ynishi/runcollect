@@ -1,132 +1,129 @@
 //! JSONL adapter implementing [`runcollect_core::app::TokenSource`].
+//!
+//! ```text
+//! ledger 1 ──┐
+//! ledger 2 ──┼──> one row per call ──> cost: written, or tokens × price, or none ──> UnattributedRow
+//! ...      ──┘    (a call twice is                       ▲
+//!                  an error)                       PriceTable
+//! ```
+//!
+//! # Cost of a row
+//!
+//! The first of these that the row or the price table gives:
+//!
+//! 1. `cost_micros`, whole micro-USD;
+//! 2. `cost_usd`, USD;
+//! 3. `reported_cost`, USD, a number or a string such as `"$0.0125"`;
+//! 4. the tokens of the row times the price of its model;
+//! 5. none.
+//!
+//! A cost of `0` is a cost, and the price table does not replace it. A field
+//! that is `null` is not written. [`runcollect_core::price`] decides which price
+//! holds for a model and what the tokens cost; where that is rounded is in the
+//! "Rounding" section of the crate doc.
+//!
+//! # Errors
+//!
+//! Each says the line and the file.
+//!
+//! - A cost or a number of tokens that is negative, not finite or not a number,
+//!   or a number of tokens that is not whole: correct the row, or write `null`
+//!   when it is not known. It is not read as "none", nor as 0.
+//! - `cache_write_split.one_hour` larger than `cache_write`: the first is a
+//!   part of the second.
+//! - An id of a call that is not a string. The row is not read as one with no
+//!   id, since the same call could then be counted twice.
+//! - A call that is in the ledgers twice: a ledger was given twice, or two
+//!   ledgers overlap. Counting it twice would be wrong, and so would choosing.
+//! - An invalid price table: a price of a model is missing, is not a number of 0
+//!   or more, or has a name that is not known, or the version is empty.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use runcollect_core::app::{AppError, TokenSource};
+use runcollect_core::app::{AppError, PricedRows, TokenSource};
 use runcollect_core::domain::{CommitHash, RepoName, UnattributedRow, WorkMarks};
+use runcollect_core::price::{ModelPrice, PriceTable, TokenCounts, row_cost_micros, usd_to_micros};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-/// Per-1M-token USD pricing rates for a single model.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
-pub struct ModelPrice {
-    /// USD per 1M input tokens.
-    #[serde(default)]
-    pub input: f64,
-    /// USD per 1M output tokens.
-    #[serde(default)]
-    pub output: f64,
-    /// USD per 1M cache-read tokens.
-    #[serde(default)]
-    pub cache_read: f64,
-    /// USD per 1M cache-write tokens.
-    #[serde(default)]
-    pub cache_write: f64,
+/// Serde representation of [`ModelPrice`]. A misspelt name of a price is an
+/// error, or else the other price would be used for it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelPriceDto {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+    cache_write_1h: Option<f64>,
 }
 
-impl ModelPrice {
-    /// Estimate integer micro-USD cost from token breakdown counts.
-    ///
-    /// Because rates are expressed in USD per 1M tokens, `tokens * rate`
-    /// directly yields micro-USD (`1 USD = 1_000_000 micros`).
-    pub fn estimate_cost_micros(
-        &self,
-        input: u64,
-        output: u64,
-        cache_read: u64,
-        cache_write: u64,
-    ) -> u64 {
-        let total = (input as f64) * self.input
-            + (output as f64) * self.output
-            + (cache_read as f64) * self.cache_read
-            + (cache_write as f64) * self.cache_write;
-        if total.is_finite() && total >= 0.0 {
-            total.round() as u64
-        } else {
-            0
+impl From<ModelPriceDto> for ModelPrice {
+    fn from(v: ModelPriceDto) -> Self {
+        Self {
+            input: v.input,
+            output: v.output,
+            cache_read: v.cache_read,
+            cache_write: v.cache_write,
+            cache_write_1h: v.cache_write_1h,
         }
     }
 }
 
-/// Lookup table mapping model identifiers to per-1M-token USD prices.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PriceTable {
-    models: HashMap<String, ModelPrice>,
+/// Parse a JSON price table: either
+/// `{"version": "<version>", "models": {"<model>": {...}}}`, where
+/// `version` is optional, or the map of models alone, which has no version.
+///
+/// It is the first when `models` is an object, and what is wrong in it is
+/// then an error. A model needs `input`, `output`, `cache_read` and
+/// `cache_write`; `cache_write_1h` is optional. Any other field of a model is an
+/// error, and so is a version with nothing in it.
+///
+/// The prices of `<model>` also hold for `<model>` with a date at its end, `-`
+/// and 8 digits, and for no other name ([`PriceTable::key_of`]).
+pub fn parse_price_table(json: &str) -> Result<PriceTable, AppError> {
+    let invalid = |what: String| AppError::TokenSource(format!("invalid price table: {what}"));
+    let value: Value = serde_json::from_str(json).map_err(|err| invalid(err.to_string()))?;
+    let Some(obj) = value.as_object() else {
+        return Err(invalid("it is not a JSON object".to_string()));
+    };
+    let (version, entries) = match obj.get("models") {
+        Some(Value::Object(entries)) => {
+            let version = match obj.get("version") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(version)) => Some(version.clone()),
+                Some(other) => {
+                    return Err(invalid(format!("`version` is not a string: {other}")));
+                }
+            };
+            (version, entries)
+        }
+        _ => (None, obj),
+    };
+    let mut models = HashMap::with_capacity(entries.len());
+    for (model, entry) in entries {
+        let price = ModelPriceDto::deserialize(entry)
+            .map_err(|err| invalid(format!("model `{model}`: {err}")))?;
+        models.insert(model.clone(), ModelPrice::from(price));
+    }
+    PriceTable::new(version, models).map_err(|err| invalid(err.to_string()))
 }
 
-impl PriceTable {
-    /// Create a [`PriceTable`] from an explicit map of model identifiers to rates.
-    pub fn new(models: HashMap<String, ModelPrice>) -> Self {
-        Self { models }
-    }
-
-    /// Parse a JSON price table accepting either
-    /// `{"models": {"<model>": {...}}}` or a top-level `{"<model>": {...}}` map.
-    pub fn from_json_str(json: &str) -> Result<Self, AppError> {
-        let value: Value = serde_json::from_str(json)
-            .map_err(|err| AppError::TokenSource(format!("invalid price table JSON: {err}")))?;
-        let Some(obj) = value.as_object() else {
-            return Err(AppError::TokenSource(
-                "price table JSON must be an object".to_string(),
-            ));
-        };
-        if let Some(models_val) = obj.get("models")
-            && models_val.is_object()
-            && let Ok(models) =
-                serde_json::from_value::<HashMap<String, ModelPrice>>(models_val.clone())
-        {
-            return Ok(Self { models });
-        }
-        let models =
-            serde_json::from_value::<HashMap<String, ModelPrice>>(value).map_err(|err| {
-                AppError::TokenSource(format!("invalid model entries in price table: {err}"))
-            })?;
-        Ok(Self { models })
-    }
-
-    /// Load a [`PriceTable`] from a JSON file on disk.
-    pub fn from_file(path: &Path) -> Result<Self, AppError> {
-        let raw = fs::read_to_string(path).map_err(|err| {
-            AppError::TokenSource(format!(
-                "failed to read price table {}: {err}",
-                path.display()
-            ))
-        })?;
-        Self::from_json_str(&raw)
-    }
-
-    /// Look up pricing for `model`, trying exact match first and falling back
-    /// to the longest matching prefix key for versioned model identifiers.
-    pub fn lookup(&self, model: &str) -> Option<&ModelPrice> {
-        if let Some(price) = self.models.get(model) {
-            return Some(price);
-        }
-        self.models
-            .iter()
-            .filter(|(key, _)| !key.is_empty() && model.starts_with(key.as_str()))
-            .max_by_key(|(key, _)| key.len())
-            .map(|(_, price)| price)
-    }
-
-    /// Estimate micro-USD cost for `model` and token breakdown, returning `None`
-    /// when `model` is not found in the table.
-    pub fn estimate_cost_micros(
-        &self,
-        model: &str,
-        input: u64,
-        output: u64,
-        cache_read: u64,
-        cache_write: u64,
-    ) -> Option<u64> {
-        self.lookup(model)
-            .map(|price| price.estimate_cost_micros(input, output, cache_read, cache_write))
-    }
+/// Load a price table ([`parse_price_table`]) from a JSON file on disk.
+pub fn read_price_table(path: &Path) -> Result<PriceTable, AppError> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        AppError::TokenSource(format!(
+            "failed to read price table {}: {err}",
+            path.display()
+        ))
+    })?;
+    parse_price_table(&raw)
 }
 
-/// Reads `tokenprobe`-style JSONL ledger entries into linear [`UnattributedRow`]s.
+/// Reads `tokenprobe`-style JSONL ledgers into linear [`UnattributedRow`]s.
 ///
 /// Supports both the native `tokenprobe rows` JSONL schema (including header
 /// lines, `"row": "call"` filtering, structured `account` / `tokens` objects,
@@ -135,7 +132,12 @@ impl PriceTable {
 ///
 /// A `tokenprobe_rows` header must say `version` 1 and be the only one in the
 /// file. A file with a header must also stop at its `end` line, without which
-/// not every row arrived. A file with no header is read as it is.
+/// not every row arrived. A file with no header is read as it is, and a field
+/// `end` in it means nothing.
+///
+/// A call is identified by `call_id`, `call` or `id`, a string, and the same one
+/// twice is an error, in one ledger or over several. A row with none of them is
+/// identified by its ledger and line.
 ///
 /// An element of `tags` is a string, or an object with a string `tag`. The tags
 /// `#commit:<hash>`, `#repo:<owner/name>`, `#issue:<n>` and `#pr:<n>`, and the
@@ -143,23 +145,27 @@ impl PriceTable {
 /// for. The key is tried first, then the commits, then `#issue` and `#pr`,
 /// which count only when the row names exactly one repository. A row that no
 /// mark places is placed by time, only among the work of the repositories its
-/// `#repo` tags name, if it has any.
+/// `#repo` tags name.
 /// [`attribute_row_with_lookback`](runcollect_core::domain::attribute_row_with_lookback)
 /// states the full order.
 #[derive(Debug, Clone)]
 pub struct JsonlTokenSource {
-    path: Option<PathBuf>,
+    paths: Vec<PathBuf>,
     prices: Option<PriceTable>,
 }
 
 impl JsonlTokenSource {
-    /// Create a token source reading from `path`, or returning no rows when `None`.
-    pub fn new(path: Option<PathBuf>) -> Self {
-        Self { path, prices: None }
+    /// Create a token source reading the ledgers `paths` in this order. With
+    /// none, it has no rows.
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            prices: None,
+        }
     }
 
-    /// Configure an optional [`PriceTable`] used as a fallback to estimate
-    /// micro-USD cost when a ledger row reports no cost (`0`).
+    /// Configure a [`PriceTable`] that gives the cost of the rows in which none
+    /// is written.
     pub fn with_prices(mut self, prices: PriceTable) -> Self {
         self.prices = Some(prices);
         self
@@ -344,18 +350,20 @@ fn work_marks(tags: &[String]) -> WorkMarks {
     marks
 }
 
-fn parse_call_id(obj: &Map<String, Value>, line_no: usize) -> String {
+/// The id of the call, or `None` when the row has none. The error says what is
+/// wrong, without the line.
+fn parse_call_id(obj: &Map<String, Value>) -> Result<Option<String>, String> {
     for key in ["call_id", "call", "id"] {
-        if let Some(id) = obj
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return id.to_string();
+        let id = match obj.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(id)) => id.trim(),
+            Some(other) => return Err(format!("`{key}` is not a string: {other}")),
+        };
+        if !id.is_empty() {
+            return Ok(Some(id.to_string()));
         }
     }
-    format!("row-{line_no}")
+    Ok(None)
 }
 
 fn parse_account(obj: &Map<String, Value>) -> String {
@@ -392,96 +400,120 @@ fn parse_account(obj: &Map<String, Value>) -> String {
     }
 }
 
-struct TokenBreakdown {
-    total: u64,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
+/// The number of tokens in the field `name`, or `None` when it is absent or
+/// `null`.
+fn parse_count(fields: &Map<String, Value>, name: &str) -> Result<Option<u64>, String> {
+    match fields.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("`{name}` is not a number of tokens: {value}")),
+    }
 }
 
-fn parse_token_breakdown(obj: &Map<String, Value>) -> TokenBreakdown {
-    match obj.get("tokens") {
-        Some(Value::Number(n)) => {
-            let total = n.as_u64().unwrap_or(0);
-            TokenBreakdown {
-                total,
-                input: total,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-            }
-        }
-        Some(Value::Object(map)) => {
-            let input = map.get("input").and_then(Value::as_u64).unwrap_or(0);
-            let output = map.get("output").and_then(Value::as_u64).unwrap_or(0);
-            let cache_read = map.get("cache_read").and_then(Value::as_u64).unwrap_or(0);
-            let cache_write = map.get("cache_write").and_then(Value::as_u64).unwrap_or(0);
-            let total = input
-                .saturating_add(output)
-                .saturating_add(cache_read)
-                .saturating_add(cache_write);
-            TokenBreakdown {
-                total,
+/// The tokens of a row, or `None` when no field of it gives any: they are then
+/// not known, which is not 0. The error says what is wrong, without the line.
+fn parse_token_counts(obj: &Map<String, Value>) -> Result<Option<TokenCounts>, String> {
+    // The names of input, output, cache read and cache write.
+    let (fields, names) = match obj.get("tokens") {
+        None | Some(Value::Null) => (
+            obj,
+            [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+            ],
+        ),
+        Some(Value::Object(fields)) => (fields, ["input", "output", "cache_read", "cache_write"]),
+        Some(_) => {
+            return Ok(parse_count(obj, "tokens")?.map(|input| TokenCounts {
                 input,
-                output,
-                cache_read,
-                cache_write,
-            }
+                ..TokenCounts::default()
+            }));
         }
-        _ => {
-            let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let output = obj
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cache_read = obj
-                .get("cache_read_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let cache_write = obj
-                .get("cache_write_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let total = input
-                .saturating_add(output)
-                .saturating_add(cache_read)
-                .saturating_add(cache_write);
-            TokenBreakdown {
-                total,
-                input,
-                output,
-                cache_read,
-                cache_write,
-            }
-        }
+    };
+    let split = match fields.get("cache_write_split") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(split)) => parse_count(split, "one_hour")
+            .map_err(|what| format!("{what}, in `cache_write_split`"))?,
+        Some(other) => return Err(format!("`cache_write_split` is not an object: {other}")),
+    };
+    let [input, output, cache_read, cache_write] = [
+        parse_count(fields, names[0])?,
+        parse_count(fields, names[1])?,
+        parse_count(fields, names[2])?,
+        parse_count(fields, names[3])?,
+    ];
+    if [input, output, cache_read, cache_write, split]
+        .iter()
+        .all(Option::is_none)
+    {
+        return Ok(None);
     }
+    let counts = TokenCounts {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        cache_read: cache_read.unwrap_or(0),
+        cache_write: cache_write.unwrap_or(0),
+        cache_write_1h: split.unwrap_or(0),
+    };
+    if counts.cache_write_1h > counts.cache_write {
+        return Err(format!(
+            "`cache_write_split.one_hour` {} is larger than `cache_write` {}",
+            counts.cache_write_1h, counts.cache_write
+        ));
+    }
+    Ok(Some(counts))
 }
 
-fn usd_to_micros(usd: f64) -> u64 {
-    if usd.is_finite() && usd >= 0.0 {
-        (usd * 1_000_000.0).round() as u64
-    } else {
-        0
+/// The cost written in a row, or `None` when none is; the module doc has the
+/// order. The error says what is wrong, without the line.
+fn parse_written_cost(obj: &Map<String, Value>) -> Result<Option<u64>, String> {
+    let written = |name: &str| obj.get(name).filter(|value| !value.is_null());
+    if let Some(value) = written("cost_micros") {
+        return value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("`cost_micros` is not a whole number of 0 or more: {value}"));
     }
+    for name in ["cost_usd", "reported_cost"] {
+        if let Some(value) = written(name) {
+            let usd = match value {
+                Value::String(raw) => {
+                    let trimmed = raw.trim();
+                    let numeric = trimmed.strip_prefix('$').unwrap_or(trimmed).trim();
+                    numeric.parse::<f64>().ok()
+                }
+                other => other.as_f64(),
+            };
+            return usd
+                .and_then(usd_to_micros)
+                .map(Some)
+                .ok_or_else(|| format!("`{name}` is not an amount of 0 or more: {value}"));
+        }
+    }
+    Ok(None)
 }
 
-fn parse_cost_micros(obj: &Map<String, Value>) -> u64 {
-    if let Some(micros) = obj.get("cost_micros").and_then(Value::as_u64) {
-        return micros;
+/// The cost of a row ([`row_cost_micros`]). An amount too large to count is an
+/// error, not a row with no cost. The error says what is wrong, without the
+/// line.
+fn read_cost(
+    obj: &Map<String, Value>,
+    model: &str,
+    tokens: Option<&TokenCounts>,
+    prices: Option<&PriceTable>,
+) -> Result<Option<u64>, String> {
+    let price = prices.and_then(|table| table.lookup(model));
+    let cost = row_cost_micros(parse_written_cost(obj)?, tokens, price);
+    if cost.is_none() && tokens.is_some() && price.is_some() {
+        return Err(format!(
+            "the price of `{model}` gives no amount for the tokens"
+        ));
     }
-    if let Some(usd) = obj.get("cost_usd").and_then(Value::as_f64) {
-        return usd_to_micros(usd);
-    }
-    match obj.get("reported_cost") {
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            let numeric = trimmed.strip_prefix('$').unwrap_or(trimmed).trim();
-            numeric.parse::<f64>().map(usd_to_micros).unwrap_or(0)
-        }
-        Some(Value::Number(n)) => n.as_f64().map(usd_to_micros).unwrap_or(0),
-        _ => 0,
-    }
+    Ok(cost)
 }
 
 fn parse_timestamp(obj: &Map<String, Value>) -> Option<u64> {
@@ -498,16 +530,41 @@ fn parse_timestamp(obj: &Map<String, Value>) -> Option<u64> {
     None
 }
 
+/// The ledger, counted from 1, and the line a call was read from.
+type Place = (usize, usize);
+
 impl TokenSource for JsonlTokenSource {
-    fn read_rows(&self) -> Result<Vec<UnattributedRow>, AppError> {
-        let Some(ref path) = self.path else {
-            return Ok(Vec::new());
-        };
+    fn read_rows(&self) -> Result<PricedRows, AppError> {
+        let mut rows = Vec::new();
+        let mut places: HashMap<String, Place> = HashMap::new();
+        for (idx, path) in self.paths.iter().enumerate() {
+            self.read_ledger(idx + 1, path, &mut places, &mut rows)?;
+        }
+        Ok(PricedRows {
+            prices_version: self
+                .prices
+                .as_ref()
+                .and_then(PriceTable::version)
+                .map(ToString::to_string),
+            rows,
+        })
+    }
+}
+
+impl JsonlTokenSource {
+    /// Append the calls of the ledger `path` to `rows`. `places` has where each
+    /// call was read, over all the ledgers so far.
+    fn read_ledger(
+        &self,
+        ledger_no: usize,
+        path: &Path,
+        places: &mut HashMap<String, Place>,
+        rows: &mut Vec<UnattributedRow>,
+    ) -> Result<(), AppError> {
         let file = File::open(path).map_err(|err| {
             AppError::TokenSource(format!("failed to open {}: {err}", path.display()))
         })?;
         let reader = BufReader::new(file);
-        let mut rows = Vec::new();
         let mut frame = Frame::Plain;
 
         for (idx, line_res) in reader.lines().enumerate() {
@@ -569,10 +626,9 @@ impl TokenSource for JsonlTokenSource {
                 frame = Frame::Open;
                 continue;
             }
-            if obj.contains_key("end") {
-                if frame == Frame::Open {
-                    frame = Frame::Ended;
-                }
+            // Without a header there is no `end` line, and a row can have the field.
+            if frame == Frame::Open && obj.contains_key("end") {
+                frame = Frame::Ended;
                 continue;
             }
             // When `"row"` is present, ingest only `"call"` rows (skip `"tool_call"` etc.).
@@ -588,28 +644,19 @@ impl TokenSource for JsonlTokenSource {
                     path.display()
                 ))
             })?;
-            let call_id = parse_call_id(obj, line_no);
+            let on_line = |what: String| {
+                AppError::TokenSource(format!("{what} on line {line_no} of {}", path.display()))
+            };
             let account = parse_account(obj);
             let model = obj
                 .get("model")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let breakdown = parse_token_breakdown(obj);
-            let tokens = breakdown.total;
-            let mut cost_micros = parse_cost_micros(obj);
-            if cost_micros == 0
-                && let Some(ref prices) = self.prices
-                && let Some(estimated) = prices.estimate_cost_micros(
-                    &model,
-                    breakdown.input,
-                    breakdown.output,
-                    breakdown.cache_read,
-                    breakdown.cache_write,
-                )
-            {
-                cost_micros = estimated;
-            }
+            let counts = parse_token_counts(obj).map_err(on_line)?;
+            let tokens = counts.as_ref().map_or(0, TokenCounts::total);
+            let cost_micros =
+                read_cost(obj, &model, counts.as_ref(), self.prices.as_ref()).map_err(on_line)?;
 
             let tags = parse_tags(obj, line_no, path)?;
             let key = obj
@@ -620,6 +667,22 @@ impl TokenSource for JsonlTokenSource {
             let marks = WorkMarks {
                 key,
                 ..work_marks(&tags)
+            };
+
+            let call_id = match parse_call_id(obj).map_err(on_line)? {
+                Some(call_id) => {
+                    if let Some((first_ledger, first_line)) =
+                        places.insert(call_id.clone(), (ledger_no, line_no))
+                    {
+                        return Err(AppError::TokenSource(format!(
+                            "call `{call_id}` is in the ledgers twice: line {first_line} of \
+                             ledger {first_ledger} and line {line_no} of ledger {ledger_no} ({})",
+                            path.display()
+                        )));
+                    }
+                    call_id
+                }
+                None => format!("row-{ledger_no}-{line_no}"),
             };
 
             rows.push(UnattributedRow {
@@ -639,6 +702,6 @@ impl TokenSource for JsonlTokenSource {
                 path.display()
             )));
         }
-        Ok(rows)
+        Ok(())
     }
 }

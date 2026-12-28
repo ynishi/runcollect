@@ -1,0 +1,280 @@
+//! What the history of a repository says about its work: which commits are one
+//! work unit, whether their CI passed, and which work was reworked.
+//!
+//! ```text
+//! CiRun ────> ci_by_commit ──┐
+//! GitCommit ─────────────────┴──> build_work_units ──> WorkUnit
+//! ```
+//!
+//! Pure: the commits and the runs come in as values. Reading them from Git and
+//! GitHub, and what a conclusion of a run means, is up to the adapter.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::domain::{
+    DomainError, RepoName, ReworkFact, WorkUnit, ci_verdict, is_within_rework_window,
+    new_work_unit, new_work_unit_id, numbered_key, record_rework,
+};
+
+/// A commit of the history of a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommit {
+    /// Full commit hash.
+    pub hash: String,
+    /// Abbreviated commit hash.
+    pub short_hash: String,
+    /// Committer Unix timestamp in seconds.
+    pub timestamp: u64,
+    /// Commit subject line.
+    pub subject: String,
+    /// File paths modified by the commit.
+    pub files: Vec<String>,
+}
+
+/// A run of a CI workflow over a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiRun {
+    /// Full hash of the commit.
+    pub commit: String,
+    /// The workflow, by its number.
+    pub workflow: u64,
+    /// Whether it passed, or `None` when it says nothing about the code, as a
+    /// run that was cancelled or is not completed.
+    pub passed: Option<bool>,
+}
+
+/// Whether the run at `at` is an observation, and the newest one of its workflow
+/// over its commit.
+#[cfg(debug_assertions)]
+fn is_newest_observation(runs: &[CiRun], at: usize) -> bool
+    with {}
+{
+    let run = &runs[at];
+    let is_newer = |other: &CiRun| {
+        other.passed.is_some() && other.commit == run.commit && other.workflow == run.workflow
+    };
+    run.passed.is_some() && !runs[..at].iter().any(is_newer)
+}
+
+/// The CI result of each commit, from `runs` with the newest first.
+///
+/// Of each workflow the newest run that says something is taken, and
+/// [`ci_verdict`] puts the workflows of a commit together. A commit that no run
+/// says anything about is not in the map: it is never taken as a success.
+pub fn ci_by_commit(runs: &[CiRun]) -> HashMap<String, bool>
+    with {}
+    ensures runs.iter().all(|run| {
+        result.contains_key(&run.commit)
+            == runs.iter().any(|other| other.commit == run.commit && other.passed.is_some())
+    })
+    ensures result.keys().all(|commit| runs.iter().any(|run| run.commit == *commit))
+    ensures result.iter().all(|(commit, passed)| {
+        *passed
+            == (0..runs.len())
+                .filter(|at| runs[*at].commit == *commit && is_newest_observation(runs, *at))
+                .all(|at| runs[at].passed == Some(true))
+    })
+{
+    let mut seen: HashSet<(&str, u64)> = HashSet::new();
+    let mut observed: HashMap<&str, Vec<bool>> = HashMap::new();
+    for run in runs {
+        if let Some(passed) = run.passed
+            && seen.insert((run.commit.as_str(), run.workflow))
+        {
+            observed.entry(run.commit.as_str()).or_default().push(passed);
+        }
+    }
+    observed
+        .into_iter()
+        .filter_map(|(commit, results)| Some((commit.to_string(), ci_verdict(&results)?)))
+        .collect()
+}
+
+/// The first `#<n>` of a subject that does not follow a letter or a digit.
+fn issue_number(subject: &str) -> Option<&str>
+    with {}
+    ensures result.is_none_or(|number| {
+        !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && subject.contains(&format!("#{number}"))
+    })
+{
+    let bytes = subject.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'#' {
+            continue;
+        }
+        if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let start = idx + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > start {
+            return Some(&subject[start..end]);
+        }
+    }
+    None
+}
+
+/// Why a commit reworks earlier work, by its subject. `None` when the subject
+/// does not say that it does.
+fn rework_reason(subject: &str) -> Option<&'static str>
+    with {}
+{
+    let trimmed = subject.trim_start();
+    if trimmed.starts_with("revert") || trimmed.starts_with("Revert") {
+        Some("revert")
+    } else if trimmed.starts_with("fix:") || trimmed.starts_with("fix(") {
+        Some("fix")
+    } else {
+        None
+    }
+}
+
+/// What decides whether a later commit reworks a work unit.
+#[derive(Debug, Clone)]
+struct Finished {
+    /// The place in the log of the last commit of the unit.
+    last: usize,
+    /// When the unit was merged.
+    merged_at: u64,
+    /// The files its commits touched.
+    files: BTreeSet<String>,
+}
+
+/// Whether the commit `fix`, at the place `at` of the log, can rework the unit:
+/// the unit ended before it in the log, it is in the rework window of the unit,
+/// and both touch a file.
+///
+/// The place in the log is needed beside the time, since commits can have the
+/// same second.
+fn can_be_reworked(unit: &Finished, at: usize, fix: &GitCommit, rework_window_secs: u64) -> bool
+    with {}
+{
+    unit.last < at
+        && is_within_rework_window(unit.merged_at, fix.timestamp, rework_window_secs)
+        && fix.files.iter().any(|file| unit.files.contains(file))
+}
+
+/// The unit the commit `fix`, at the place `at` of the log, reworks: of those it
+/// can rework, the one that ended last in the log. Whether that one was already
+/// reworked does not matter: the commit is not for an older one then.
+fn rework_target(
+    units: &[Finished],
+    at: usize,
+    fix: &GitCommit,
+    rework_window_secs: u64,
+) -> Option<usize>
+    with {}
+    ensures result.is_none_or(|target| units[target].last < at)
+    ensures result.is_none_or(|target| can_be_reworked(&units[target], at, fix, rework_window_secs))
+    ensures units.iter().all(|unit| {
+        !can_be_reworked(unit, at, fix, rework_window_secs)
+            || result.is_some_and(|target| units[target].last >= unit.last)
+    })
+{
+    units
+        .iter()
+        .enumerate()
+        .filter(|(_, unit)| can_be_reworked(unit, at, fix, rework_window_secs))
+        .max_by_key(|(_, unit)| unit.last)
+        .map(|(idx, _)| idx)
+}
+
+/// Group `commits`, in the order of the log with the oldest first, into the work
+/// units of `repo`, with their CI results and their rework.
+///
+/// - Commits whose subjects have the same first `#<n>` are one unit, and a
+///   commit with none is a unit of its own. A unit starts at its earliest commit
+///   and is merged at its latest.
+/// - `ci_by_commit` has the observed CI results by full or abbreviated hash. The
+///   result of a unit is that of its commits that have one ([`ci_verdict`]).
+/// - A commit whose subject starts with `fix:`, `fix(`, `revert` or `Revert`
+///   reworks the unit that ended last before it in the log, of those that
+///   touched one of its files and were merged at most `rework_window_secs`
+///   before it. `rework_by_file_overlap` has every commit count, whatever its
+///   subject. The first rework of a unit is kept.
+pub fn build_work_units(
+    repo: &RepoName,
+    rework_window_secs: u64,
+    commits: &[GitCommit],
+    ci_by_commit: &HashMap<String, bool>,
+    rework_by_file_overlap: bool,
+) -> Result<Vec<WorkUnit>, DomainError>
+    with {}
+    ensures result.as_ref().map_or(true, |units| {
+        units.iter().map(|unit| unit.commits.len()).sum::<usize>() == commits.len()
+    })
+    ensures result.as_ref().map_or(true, |units| {
+        units.iter().all(|unit| unit.merged_at.is_some_and(|merged| unit.started_at <= merged))
+    })
+    ensures result.is_ok() || commits.iter().any(|commit| commit.short_hash.trim().is_empty())
+{
+    let mut units: Vec<WorkUnit> = Vec::new();
+    let mut finished: Vec<Finished> = Vec::new();
+    let mut results: Vec<Vec<bool>> = Vec::new();
+    let mut idx_of_key: HashMap<String, usize> = HashMap::new();
+
+    for (at, commit) in commits.iter().enumerate() {
+        let key = match issue_number(&commit.subject) {
+            Some(number) => numbered_key(repo, number),
+            None => commit.short_hash.clone(),
+        };
+        let ci = ci_by_commit
+            .get(&commit.hash)
+            .or_else(|| ci_by_commit.get(&commit.short_hash))
+            .copied();
+        if let Some(&idx) = idx_of_key.get(&key) {
+            let merged_at = finished[idx].merged_at.max(commit.timestamp);
+            units[idx].commits.push(commit.short_hash.clone());
+            units[idx].started_at = units[idx].started_at.min(commit.timestamp);
+            units[idx].merged_at = Some(merged_at);
+            finished[idx].last = at;
+            finished[idx].merged_at = merged_at;
+            finished[idx].files.extend(commit.files.iter().cloned());
+            results[idx].extend(ci);
+        } else {
+            units.push(new_work_unit(
+                new_work_unit_id(repo.clone(), key.clone())?,
+                vec![commit.short_hash.clone()],
+                commit.timestamp,
+                Some(commit.timestamp),
+                None,
+            ));
+            finished.push(Finished {
+                last: at,
+                merged_at: commit.timestamp,
+                files: commit.files.iter().cloned().collect(),
+            });
+            results.push(ci.into_iter().collect());
+            idx_of_key.insert(key, units.len() - 1);
+        }
+    }
+    for (unit, results) in units.iter_mut().zip(&results) {
+        unit.judgement.ci_first_pass = ci_verdict(results);
+    }
+
+    for (at, commit) in commits.iter().enumerate() {
+        let reason = match rework_reason(&commit.subject) {
+            Some(reason) => reason,
+            None if rework_by_file_overlap => "file-overlap",
+            None => continue,
+        };
+        if let Some(target) = rework_target(&finished, at, commit, rework_window_secs)
+            && units[target].judgement.rework.is_none()
+        {
+            record_rework(
+                &mut units[target],
+                ReworkFact {
+                    rework_at: commit.timestamp,
+                    reason: reason.to_string(),
+                },
+                rework_window_secs,
+            )?;
+        }
+    }
+    Ok(units)
+}
