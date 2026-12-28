@@ -1,21 +1,22 @@
 //! From ledgers and kept facts to the accounts.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-use runcollect::accounts::{Measured, draw_up};
+use runcollect::accounts::{Accounts, Measured, Reading, draw_up};
 use runcollect::app::{FactStore, book_of};
 use runcollect::entry::MoveBook;
 use runcollect::fact::{Fact, Intake, PullEnd, Stream};
 use runcollect::infra::{JsonlFactStore, format_accounts_json, parse_items, read_ledgers};
 use runcollect::item::{ItemId, State};
 use runcollect::object::At;
-use runcollect::price::PriceTable;
+use runcollect::price::{ModelPrice, PriceTable};
+use runcollect::valuation::Charge;
 
 const DAY: u64 = 86_400;
 const REPO: &str = "acme/demo";
-const NO_PRICES: Option<&PriceTable> = None;
 
 const ITEMS: &str = r#"[
   {"id": "pr", "name": "Pull request", "at": "2026-01-01T00:00:00Z",
@@ -27,14 +28,22 @@ const ITEMS: &str = r#"[
   {"id": "first", "name": "First checks", "at": "2026-01-01T00:00:00Z",
    "measure": {"of": "delivery", "verdict": {
      "judged": {"any": [{"happened": "checks_passed"}, {"happened": "checks_failed"}]},
-     "good": {"first_is": ["checks_passed", ["checks_failed"]]}}}}
+     "good": {"first_is": ["checks_passed", ["checks_failed"]]}}}},
+  {"id": "as-reported", "name": "As reported", "at": "2026-01-01T00:00:00Z",
+   "valuation": {"priced": "reported"}},
+  {"id": "performance", "name": "At list prices", "at": "2026-01-01T00:00:00Z",
+   "valuation": {"priced": "list"}},
+  {"id": "paid", "name": "The fee, given to the calls", "at": "2026-01-01T00:00:00Z",
+   "valuation": {"apportioned": "list"}},
+  {"id": "paid-apart", "name": "The fee in one sum", "at": "2026-01-01T00:00:00Z",
+   "valuation": "apart"}
 ]"#;
 
 /// Three calls: one names a branch commit by its short hash, one an issue, and
 /// one nothing. The tool call says it made that commit.
 const LEDGER: &str = r##"{"tokenprobe_rows":{"version":1}}
-{"row":"call","call":"a","session":"s","at":"1970-01-01T01:00:00Z","model":"m","reported_cost":3,"account":{"path":["work","research"]},"tags":[{"tag":"#commit:abcdef1","from":[]}]}
-{"row":"call","call":"b","session":"s","at":"1970-01-01T02:00:00Z","model":"m","reported_cost":7,"account":{"unlabelled":"not_covered"},"tags":[{"tag":"#repo:Acme/demo","from":[]},{"tag":"#issue:4","from":[]}]}
+{"row":"call","call":"a","session":"s","at":"1970-01-01T01:00:00Z","model":"m","reported_cost":3,"tokens":{"input":1000000},"account":{"path":["work","research"]},"tags":[{"tag":"#commit:abcdef1","from":[]}]}
+{"row":"call","call":"b","session":"s","at":"1970-01-01T02:00:00Z","model":"m","reported_cost":7,"tokens":{"input":3000000},"account":{"unlabelled":"not_covered"},"tags":[{"tag":"#repo:Acme/demo","from":[]},{"tag":"#issue:4","from":[]}]}
 {"row":"call","call":"c","session":"s","at":"1970-01-01T03:00:00Z","model":"m","reported_cost":2,"account":{"unlabelled":"not_covered"},"tags":[]}
 {"row":"tool_call","tool_call":"t","asked_by":"a","session":"s","made":[{"commit":"abcdef1","how":"new"}],"tags":[]}
 {"end":{"calls":3}}
@@ -102,6 +111,59 @@ fn intakes(ledger: Vec<Fact>) -> Vec<Intake> {
     .collect()
 }
 
+/// The accounts of the ledger, valued by the item `valued`: $1 for a million
+/// tokens at list prices, and a fee of $100 for the month.
+fn accounts(name: &str, valued: &str) -> Accounts {
+    let ledger = directory(name).join("rows.jsonl");
+    fs::write(&ledger, LEDGER).expect("a ledger");
+    let book = book_of(intakes(read_ledgers(&[ledger]).expect("a readable ledger")));
+    let price = ModelPrice {
+        input: 1.0,
+        output: 1.0,
+        cache_read: 1.0,
+        cache_write: 1.0,
+        cache_write_1h: None,
+    };
+    let prices = PriceTable::new(None, HashMap::from([("m".to_owned(), price)])).expect("prices");
+    let fee = Charge {
+        from: At(0),
+        until: At(30 * DAY),
+        models: Vec::new(),
+        micros: 100_000_000,
+    };
+    let items = parse_items(ITEMS).expect("items that are registered");
+    let reading = Reading {
+        by: &ItemId("delivery".to_owned()),
+        valued: &ItemId(valued.to_owned()),
+        prices: Some(&prices),
+        charges: &[fee],
+        now: At(30 * DAY),
+    };
+    draw_up(&book, &items, &MoveBook::default(), &reading).expect("accounts")
+}
+
+#[test]
+fn one_piece_of_work_has_its_cost_by_what_is_asked() {
+    let of = |valued: &str| {
+        let made = accounts(&format!("valued-{valued}"), valued);
+        let on_the_pull: u128 = made
+            .statement
+            .lines
+            .iter()
+            .map(|line| line.amount.micros)
+            .sum();
+        let total = made.statement.total;
+        (on_the_pull, total.micros, total.unpriced, made.apart)
+    };
+
+    assert_eq!(of("as-reported"), (10_000_000, 12_000_000, 0, 0));
+    // The call without tokens has no list price, and what was reported of it does
+    // not stand in for that.
+    assert_eq!(of("performance"), (4_000_000, 4_000_000, 1, 0));
+    assert_eq!(of("paid"), (100_000_000, 100_000_000, 1, 0));
+    assert_eq!(of("paid-apart"), (0, 0, 0, 100_000_000));
+}
+
 #[test]
 fn kept_facts_give_the_accounts_of_the_calls() {
     let dir = directory("accounts");
@@ -114,16 +176,14 @@ fn kept_facts_give_the_accounts_of_the_calls() {
 
     let book = book_of(store.read().expect("read again"));
     let items = parse_items(ITEMS).expect("items that are registered");
-    let delivery = ItemId("delivery".to_owned());
-    let accounts = draw_up(
-        &book,
-        &items,
-        &delivery,
-        &MoveBook::default(),
-        NO_PRICES,
-        At(30 * DAY),
-    )
-    .expect("accounts");
+    let reading = Reading {
+        by: &ItemId("delivery".to_owned()),
+        valued: &ItemId("as-reported".to_owned()),
+        prices: None,
+        charges: &[],
+        now: At(30 * DAY),
+    };
+    let accounts = draw_up(&book, &items, &MoveBook::default(), &reading).expect("accounts");
 
     let lines: Vec<_> = accounts
         .statement

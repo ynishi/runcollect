@@ -8,6 +8,7 @@
 //! `runcollect-core` never sees raw I/O types or external error formats.
 
 pub mod accounts_view;
+pub mod charge_file;
 pub mod clock;
 pub mod dto;
 pub mod event_store;
@@ -19,6 +20,7 @@ pub mod snapshot_sink;
 pub mod token_source;
 
 pub use accounts_view::format_accounts_json;
+pub use charge_file::read_charges;
 pub use clock::{FixedClock, SystemClock};
 pub use dto::{
     AccountSummaryDto, BUNDLE_FILE_NAME, BUNDLE_VERSION, DoctorReportDto, InfraError,

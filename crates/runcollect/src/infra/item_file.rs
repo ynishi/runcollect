@@ -16,9 +16,17 @@
 //!   {"id": "cost", "name": "Cost of a delivery", "at": "2026-01-01T00:00:00Z",
 //!    "measure": {"of": "delivery",
 //!                "ratio": {"over": {"cost": ["recognized", "settled"]},
-//!                          "under": {"count": ["recognized", "settled"]}}}}
+//!                          "under": {"count": ["recognized", "settled"]}}}},
+//!   {"id": "performance", "name": "At list prices", "at": "2026-01-01T00:00:00Z",
+//!    "valuation": {"priced": "list"}},
+//!   {"id": "paid", "name": "The fee, given to the calls", "at": "2026-01-01T00:00:00Z",
+//!    "valuation": {"apportioned": "list"}},
+//!   {"id": "paid-apart", "name": "The fee in one sum", "at": "2026-01-01T00:00:00Z",
+//!    "valuation": "apart"}
 //! ]
 //! ```
+//!
+//! The lines a valuation can read are `reported` and `list`.
 //!
 //! A condition is `{"happened": <event>}`, `{"days_since": [<event>, <days>]}`,
 //! `{"first_is": [<event>, [<other events>]]}`, `{"all": […]}`, `{"any": […]}` or
@@ -30,8 +38,8 @@ use std::path::Path;
 
 use runcollect_core::app::AppError;
 use runcollect_core::item::{
-    Condition, Definition, ItemBook, ItemId, ItemVersion, LossBasis, Measure, MeasureItem,
-    ObjectItem, OutcomeItem, Quantity, State, Sum,
+    Condition, Definition, ItemBook, ItemId, ItemVersion, LineId, LossBasis, Measure, MeasureItem,
+    ObjectItem, OutcomeItem, Quantity, State, Sum, Valuation,
 };
 use runcollect_core::object::{At, EventKind, Unit};
 use serde::{Deserialize, Serialize};
@@ -51,6 +59,25 @@ struct EntryDto {
     object: Option<ObjectDto>,
     outcome: Option<OutcomeDto>,
     measure: Option<MeasureDto>,
+    valuation: Option<ValuationDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ValuationDto {
+    Priced(String),
+    Apportioned(String),
+    Apart,
+}
+
+impl From<ValuationDto> for Valuation {
+    fn from(valuation: ValuationDto) -> Self {
+        match valuation {
+            ValuationDto::Priced(line) => Self::Priced(LineId(line)),
+            ValuationDto::Apportioned(line) => Self::Apportioned(LineId(line)),
+            ValuationDto::Apart => Self::Apart,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -281,25 +308,26 @@ pub fn parse_items(json: &str) -> Result<ItemBook, AppError> {
     for entry in entries {
         let id = ItemId(entry.id);
         let wrong = |what: String| AppError::FactStore(format!("item `{}`: {what}", id.0));
-        let definition = match (entry.object, entry.outcome, entry.measure) {
-            (None, None, None) if entry.retired => {
+        let definition = match (entry.object, entry.outcome, entry.measure, entry.valuation) {
+            (None, None, None, None) if entry.retired => {
                 book.retire(&id)
                     .map_err(|why| wrong(format!("not retired: {why:?}")))?;
                 continue;
             }
-            (Some(object), None, None) => Definition::Object(ObjectItem {
+            (Some(object), None, None, None) => Definition::Object(ObjectItem {
                 unit: object.unit.into(),
                 ties: object.ties.into_iter().map(Into::into).collect(),
             }),
-            (None, Some(outcome), None) => Definition::Outcome(outcome.into()),
-            (None, None, Some(measure)) => Definition::Measure(
+            (None, Some(outcome), None, None) => Definition::Outcome(outcome.into()),
+            (None, None, None, Some(valuation)) => Definition::Valuation(valuation.into()),
+            (None, None, Some(measure), None) => Definition::Measure(
                 measure
                     .into_item()
                     .ok_or_else(|| wrong("give one of `ratio` and `verdict`".to_string()))?,
             ),
             _ => {
                 return Err(wrong(
-                    "give one of `object`, `outcome` and `measure`, or `retired` alone".to_string(),
+                    "give one of `object`, `outcome`, `measure` and `valuation`, or `retired` alone".to_string(),
                 ));
             }
         };

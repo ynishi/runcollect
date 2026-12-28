@@ -55,7 +55,8 @@ pub struct Voucher {
     pub at: At,
     /// What it was used for, if that was said.
     pub account: Option<Account>,
-    /// Its cost in micro-USD. `None` when nothing gives it, which is not `0`.
+    /// Its cost in micro-USD by the valuation in use. `None` when that gives
+    /// none, which is not `0`.
     pub cost_micros: Option<u64>,
     /// What it says of the work it was for.
     pub marks: Vec<Mark>,

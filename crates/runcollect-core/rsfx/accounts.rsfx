@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 
 use crate::entry::{Entry, MoveBook, place};
 use crate::fact::FactBook;
-use crate::gather::{Gathered, NotGathered, gather};
+use crate::gather::{Gathered, NotGathered, Terms, gather};
 use crate::item::{Definition, ItemBook, ItemId, Measure};
 use crate::object::{At, ObjectId};
 use crate::outcome::{Outcome, judge, read};
 use crate::price::PriceTable;
 use crate::statement::{Figure, NoOutcome, Statement, measure, state};
+use crate::valuation::Charge;
 
 /// What a measure item gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,11 @@ pub struct Accounts {
     pub object: Used,
     /// The outcome item.
     pub outcome: Used,
+    /// The valuation item: what a call was taken to cost.
+    pub valuation: Used,
+    /// What was charged and is on no call, in micro-USD. It is not in the
+    /// statement.
+    pub apart: u128,
     /// Every call with its place.
     pub entries: Vec<Entry>,
     /// What came of every object.
@@ -60,28 +66,44 @@ pub enum NoAccounts {
     NoOutcomeItem(ItemId),
     /// The object item it is of is not in use.
     NoObjectItem(ItemId),
+    /// There is no valuation item with this id in use.
+    NoValuationItem(ItemId),
     /// Objects of this unit cannot be gathered yet.
     NotGathered(NotGathered),
     /// A call is on an object with no outcome.
     NoOutcome(NoOutcome),
 }
 
-/// Draw up the accounts by the outcome item `by`, as of `now`.
+/// What the accounts are read with.
+#[derive(Debug, Clone)]
+pub struct Reading<'a> {
+    /// The outcome item.
+    pub by: &'a ItemId,
+    /// The valuation item.
+    pub valued: &'a ItemId,
+    /// The list prices.
+    pub prices: Option<&'a PriceTable>,
+    /// What was charged for periods.
+    pub charges: &'a [Charge],
+    /// The moment they are of.
+    pub now: At,
+}
+
+/// Draw up the accounts.
 pub fn draw_up(
     book: &FactBook,
     items: &ItemBook,
-    by: &ItemId,
     moves: &MoveBook,
-    prices: Option<&PriceTable>,
-    now: At,
+    reading: &Reading<'_>,
 ) -> Result<Accounts, NoAccounts>
     with {}
     ensures result.as_ref().map_or(true, |made| made.statement.balances())
-    ensures result.as_ref().map_or(true, |made| made.outcome.id == *by)
+    ensures result.as_ref().map_or(true, |made| made.outcome.id == *reading.by)
     ensures result.as_ref().map_or(true, |made| {
-        made.outcomes.values().all(|outcome| outcome.as_of <= now)
+        made.outcomes.values().all(|outcome| outcome.as_of <= reading.now)
     })
 {
+    let Reading { by, valued, prices, charges, now } = *reading;
     let used = |id: &ItemId| Used { id: id.clone(), version: items.versions(id).len() };
     let Some(Definition::Outcome(outcome)) = items.current(by).map(|item| &item.definition) else {
         return Err(NoAccounts::NoOutcomeItem(by.clone()));
@@ -90,8 +112,14 @@ pub fn draw_up(
     else {
         return Err(NoAccounts::NoObjectItem(outcome.of.clone()));
     };
-    let Gathered { vouchers, links, histories } =
-        gather(book, object.unit, prices).map_err(NoAccounts::NotGathered)?;
+    let Some(Definition::Valuation(valuation)) =
+        items.current(valued).map(|item| &item.definition)
+    else {
+        return Err(NoAccounts::NoValuationItem(valued.clone()));
+    };
+    let terms = Terms { by: valuation, prices, charges };
+    let Gathered { vouchers, links, histories, apart } =
+        gather(book, object.unit, &terms).map_err(NoAccounts::NotGathered)?;
     let entries: Vec<Entry> = vouchers
         .into_iter()
         .map(|voucher| place(voucher, object, &links, moves))
@@ -124,6 +152,8 @@ pub fn draw_up(
     Ok(Accounts {
         object: used(&outcome.of),
         outcome: used(by),
+        valuation: used(valued),
+        apart,
         entries,
         outcomes,
         statement,

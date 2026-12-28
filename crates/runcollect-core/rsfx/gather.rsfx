@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::entry::{Links, Mark, Voucher};
 use crate::fact::{Fact, FactBook, PullEnd, Stream};
-use crate::item::Tie;
+use crate::item::{LineId, Tie, Valuation};
 use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
-use crate::price::{PriceTable, row_cost_micros};
+use crate::price::PriceTable;
+use crate::valuation::{Charge, Priced, value};
 
 /// What the accounting reads.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,7 +27,26 @@ pub struct Gathered {
     pub links: Links,
     /// What happened to every object.
     pub histories: Histories,
+    /// What was charged and is on no call, in micro-USD.
+    pub apart: u128,
 }
+
+/// How the calls are valued: the valuation, and what it reads beside the facts.
+#[derive(Debug, Clone)]
+pub struct Terms<'a> {
+    /// The valuation.
+    pub by: &'a Valuation,
+    /// The list prices, which give the line [`LIST`].
+    pub prices: Option<&'a PriceTable>,
+    /// What was charged for periods.
+    pub charges: &'a [Charge],
+}
+
+/// The line of the amounts the source of a call reported.
+pub const REPORTED: &str = "reported";
+
+/// The line of the tokens of a call at list prices.
+pub const LIST: &str = "list";
 
 /// There are no facts yet to gather objects of this unit from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,12 +60,11 @@ struct Commits<'a> {
     at: BTreeMap<(&'a str, &'a str), At>,
 }
 
-/// Gather the objects of `unit`. A call for which neither its source nor the
-/// `prices` give a cost has none.
+/// Gather the objects of `unit`, with the calls valued by `terms`.
 pub fn gather(
     book: &FactBook,
     unit: Unit,
-    prices: Option<&PriceTable>,
+    terms: &Terms<'_>,
 ) -> Result<Gathered, NotGathered>
     with {}
     ensures result.is_ok() == (unit == Unit::PullRequest)
@@ -61,10 +80,10 @@ pub fn gather(
         return Err(NotGathered(unit));
     }
     let commits = commits_of_pulls(book);
-    let vouchers = vouchers(book, prices);
+    let (vouchers, apart) = vouchers(book, terms);
     let links = links(book, &commits, &vouchers);
     let histories = histories(book, &commits);
-    Ok(Gathered { vouchers, links, histories })
+    Ok(Gathered { vouchers, links, histories, apart })
 }
 
 fn pull_id(repo: &str, number: u64) -> ObjectId
@@ -99,9 +118,11 @@ fn commits_of_pulls(book: &FactBook) -> Commits<'_>
 }
 
 /// Every call with its marks, and the mark of the next commit of its session.
-fn vouchers(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Voucher>
+fn vouchers(book: &FactBook, terms: &Terms<'_>) -> (Vec<Voucher>, u128)
     with {}
 {
+    let valued = value(&priced(book, terms.prices), terms.charges, terms.by);
+    let mut costs = valued.costs.into_iter();
     let mut made: BTreeMap<&str, Vec<(At, &str)>> = BTreeMap::new();
     for fact in book.facts() {
         if let Fact::SessionCommit { session, commit, at } = fact {
@@ -113,8 +134,7 @@ fn vouchers(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Voucher>
     }
     let mut vouchers = Vec::new();
     for fact in book.facts() {
-        if let Fact::Call { call, at, session, model, tokens, written_cost, account, marks } = fact {
-            let price = prices.and_then(|table| table.lookup(model));
+        if let Fact::Call { call, at, session, account, marks, .. } = fact {
             let next = made.get(session.as_str()).and_then(|commits| {
                 commits.get(commits.partition_point(|(made_at, _)| made_at < at))
             });
@@ -128,12 +148,36 @@ fn vouchers(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Voucher>
                 call: call.clone(),
                 at: *at,
                 account: account.clone(),
-                cost_micros: row_cost_micros(*written_cost, tokens.as_ref(), price),
+                cost_micros: costs.next().flatten(),
                 marks,
             });
         }
     }
-    vouchers
+    (vouchers, valued.apart)
+}
+
+/// The amounts of every call, line by line. One line never fills in for another.
+fn priced(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Priced>
+    with {}
+{
+    let mut calls = Vec::new();
+    for fact in book.facts() {
+        if let Fact::Call { at, model, tokens, written_cost, .. } = fact {
+            let price = prices.and_then(|table| table.lookup(model));
+            let list = tokens.as_ref().zip(price);
+            let list = list.and_then(|(tokens, price)| price.estimate_cost_micros(tokens));
+            let lines = [(REPORTED, *written_cost), (LIST, list)];
+            calls.push(Priced {
+                at: *at,
+                model: model.clone(),
+                lines: lines
+                    .into_iter()
+                    .filter_map(|(line, amount)| Some((LineId(line.to_string()), amount?)))
+                    .collect(),
+            });
+        }
+    }
+    calls
 }
 
 /// The objects the marks of the calls lead to.

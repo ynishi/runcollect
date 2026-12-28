@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use runcollect::accounts::draw_up;
+use runcollect::accounts::{Reading, draw_up};
 use runcollect::app::{
     Clock, EventStore, FactStore, book_of, collect, diagnose, diagnose_repo, export_runchart,
     publish_snapshot, record_event, take_in,
@@ -27,8 +27,8 @@ use runcollect::infra::{
     DEFAULT_FALLBACK_WINDOW_SECS, DEFAULT_REWORK_WINDOW_DAYS, FileSnapshotSink, FixedClock,
     GitCliSource, GitRepo, JsonlEventStore, JsonlFactStore, JsonlTokenSource, OutsideSource,
     SystemClock, format_accounts_json, format_doctor_json, format_event_json,
-    format_overall_doctor_json, format_runchart_jsonl, read_bundle, read_items, read_price_table,
-    read_repo_list, write_bundle,
+    format_overall_doctor_json, format_runchart_jsonl, read_bundle, read_charges, read_items,
+    read_price_table, read_repo_list, write_bundle,
 };
 use runcollect::item::ItemId;
 use runcollect::object::At;
@@ -140,7 +140,13 @@ enum Commands {
         /// The id of the outcome item to read them by.
         #[arg(long)]
         by: String,
-        /// Optional path to a JSON model price table, for the calls with no cost.
+        /// The id of the valuation item: what a call is taken to cost.
+        #[arg(long)]
+        valued: String,
+        /// Optional path to a JSON file of what was charged for periods.
+        #[arg(long)]
+        charges: Option<PathBuf>,
+        /// Optional path to a JSON model price table, for the line `list`.
         #[arg(long)]
         prices: Option<PathBuf>,
         /// Unix time to draw them up as of; now if omitted.
@@ -370,6 +376,8 @@ fn main() -> Result<()> {
             facts,
             items,
             by,
+            valued,
+            charges,
             prices,
             at,
         } => {
@@ -378,7 +386,15 @@ fn main() -> Result<()> {
             let items = read_items(&items)?;
             let prices = prices.as_deref().map(read_price_table).transpose()?;
             let moves = MoveBook::default();
-            let accounts = draw_up(&book, &items, &ItemId(by), &moves, prices.as_ref(), now)
+            let charges = charges.as_deref().map(read_charges).transpose()?;
+            let reading = Reading {
+                by: &ItemId(by),
+                valued: &ItemId(valued),
+                prices: prices.as_ref(),
+                charges: charges.as_deref().unwrap_or_default(),
+                now,
+            };
+            let accounts = draw_up(&book, &items, &moves, &reading)
                 .map_err(|why| anyhow!("no accounts: {why:?}"))?;
             print!("{}", format_accounts_json(&accounts)?);
             Ok(())

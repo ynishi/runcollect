@@ -1,0 +1,139 @@
+//! What a call costs, by a registered valuation.
+//!
+//! ```text
+//! lines of a call (reported, list price, …) ──┐
+//!                                             ├──value──> cost of each call
+//! charges (a fee for a period) ───────────────┘           + what is settled apart
+//! ```
+//!
+//! A call can have an amount on several lines, each with its own basis. They are
+//! never mixed: a valuation reads one line, and a call with nothing on it has no
+//! cost there, whatever the other lines say.
+//!
+//! - [`Valuation::Priced`]: the amounts of a line as they are. With list prices it
+//!   says how the work did, whatever was paid.
+//! - [`Valuation::Apportioned`]: what was charged for a period, given to the calls
+//!   of that period by their amounts on a line. All of it adds up to the charges.
+//! - [`Valuation::Apart`]: a call costs nothing, and the charges are settled in one
+//!   sum beside the calls.
+
+use std::collections::BTreeMap;
+
+use crate::item::{LineId, Valuation};
+use crate::object::At;
+
+/// A call as it is valued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Priced {
+    /// When it was made.
+    pub at: At,
+    /// Its model.
+    pub model: String,
+    /// Its amounts in micro-USD, by line. A line that gives none is not there.
+    pub lines: BTreeMap<LineId, u64>,
+}
+
+/// What was charged for a period, whatever was used in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Charge {
+    /// The first moment it is for.
+    pub from: At,
+    /// The first moment it is no longer for.
+    pub until: At,
+    /// How the names of the models it is for begin. Empty for every model.
+    pub models: Vec<String>,
+    /// How much, in micro-USD.
+    pub micros: u64,
+}
+
+impl Charge {
+    /// Whether it is for this call.
+    pub fn covers(&self, call: &Priced) -> bool
+        ensures !result || (self.from <= call.at && call.at < self.until)
+    {
+        self.from <= call.at
+            && call.at < self.until
+            && (self.models.is_empty()
+                || self.models.iter().any(|model| call.model.starts_with(model.as_str())))
+    }
+}
+
+/// What the calls cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Valued {
+    /// The cost of each call in micro-USD, in their order. `None` where the
+    /// valuation gives none, which is not `0`.
+    pub costs: Vec<Option<u64>>,
+    /// What was charged and is on no call, in micro-USD.
+    pub apart: u128,
+}
+
+/// All the charges together.
+fn charged(charges: &[Charge]) -> u128
+    with {}
+{
+    charges.iter().map(|charge| u128::from(charge.micros)).sum()
+}
+
+/// `part / whole` of `micros`, down to a whole number.
+fn share(micros: u64, part: u128, whole: u128) -> u64
+    with {}
+    requires part <= whole && whole > 0
+    ensures result <= micros
+    ensures part != whole || result == micros
+{
+    // Make the parts small enough for the product.
+    let shift = 64_u32.saturating_sub(whole.leading_zeros());
+    let (part, whole) = (part >> shift, whole >> shift);
+    u64::try_from(u128::from(micros) * part / whole).unwrap_or(micros)
+}
+
+/// Say what each call costs.
+pub fn value(calls: &[Priced], charges: &[Charge], by: &Valuation) -> Valued
+    with {}
+    ensures result.costs.len() == calls.len()
+    ensures (match by {
+        Valuation::Priced(line) => result.apart == 0
+            && calls.iter().zip(&result.costs).all(|(call, cost)| call.lines.get(line) == cost.as_ref()),
+        Valuation::Apportioned(_) => charged(charges)
+            == result.apart + result.costs.iter().flatten().map(|cost| u128::from(*cost)).sum::<u128>(),
+        Valuation::Apart => result.apart == charged(charges)
+            && result.costs.iter().all(|cost| *cost == Some(0)),
+    })
+{
+    match by {
+        Valuation::Priced(line) => Valued {
+            costs: calls.iter().map(|call| call.lines.get(line).copied()).collect(),
+            apart: 0,
+        },
+        Valuation::Apart => Valued { costs: vec![Some(0); calls.len()], apart: charged(charges) },
+        Valuation::Apportioned(line) => {
+            let mut costs: Vec<Option<u64>> = vec![None; calls.len()];
+            let mut apart = 0_u128;
+            for charge in charges {
+                let weight = |call: &Priced| {
+                    call.lines.get(line).filter(|_| charge.covers(call)).copied().map(u128::from)
+                };
+                let whole: u128 = calls.iter().filter_map(|call| weight(call)).sum();
+                if whole == 0 {
+                    apart += u128::from(charge.micros);
+                    continue;
+                }
+                // Each gets what the running sum grew by, so nothing is lost to
+                // rounding.
+                let mut sum = 0_u128;
+                for (call, cost) in calls.iter().zip(&mut costs) {
+                    let Some(weight) = weight(call) else { continue };
+                    let before = share(charge.micros, sum, whole);
+                    sum += weight;
+                    let given = share(charge.micros, sum, whole) - before;
+                    match cost.unwrap_or(0).checked_add(given) {
+                        Some(all) => *cost = Some(all),
+                        None => apart += u128::from(given),
+                    }
+                }
+            }
+            Valued { costs, apart }
+        }
+    }
+}

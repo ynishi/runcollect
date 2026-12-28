@@ -21,6 +21,7 @@
 //!   - [`outcome`]: what the history of an object comes to.
 //!   - [`statement`]: the costs beside the outcomes, and the measures.
 //!   - [`fact`]: what was taken in from the outside, only added to.
+//!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
 //!   - [`accounts`]: all of it together.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
@@ -4121,6 +4122,22 @@ pub mod item {
         pub measure: Measure,
     }
 
+    /// The id of a line of amounts, such as `reported` or `list`.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct LineId(pub String);
+
+    /// What a call is taken to cost. Which one is right depends on what is asked, so
+    /// there can be several.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Valuation {
+        /// Its amount on this line.
+        Priced(LineId),
+        /// Its part of what was charged for the period, by the amounts of this line.
+        Apportioned(LineId),
+        /// Nothing: what was charged is settled apart from the calls.
+        Apart,
+    }
+
     /// The id of an item. It stays when the name or the definition changes.
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct ItemId(pub String);
@@ -4134,6 +4151,8 @@ pub mod item {
         Outcome(OutcomeItem),
         /// What is measured.
         Measure(MeasureItem),
+        /// What a call is taken to cost.
+        Valuation(Valuation),
     }
 
     /// One version of an item.
@@ -4343,7 +4362,14 @@ pub mod item {
             }
             match &version.definition {
                 Definition::Object(item) if item.ties.is_empty() => Err(ItemRefused::NoTie),
-                Definition::Object(_) => Ok(()),
+                Definition::Object(_) | Definition::Valuation(Valuation::Apart) => Ok(()),
+                Definition::Valuation(Valuation::Priced(line) | Valuation::Apportioned(line)) => {
+                    if line.0.trim().is_empty() {
+                        Err(ItemRefused::SaysNothing)
+                    } else {
+                        Ok(())
+                    }
+                }
                 Definition::Outcome(item) => {
                     let says = [&item.recognize, &item.settle, &item.reverse, &item.abandon];
                     if !says.iter().all(|condition| condition.is_well_formed()) {
@@ -4396,6 +4422,7 @@ pub mod item {
             (Definition::Object(_), Definition::Object(_))
                 | (Definition::Outcome(_), Definition::Outcome(_))
                 | (Definition::Measure(_), Definition::Measure(_))
+                | (Definition::Valuation(_), Definition::Valuation(_))
         )
     }
 }
@@ -4458,7 +4485,8 @@ pub mod entry {
         pub at: At,
         /// What it was used for, if that was said.
         pub account: Option<Account>,
-        /// Its cost in micro-USD. `None` when nothing gives it, which is not `0`.
+        /// Its cost in micro-USD by the valuation in use. `None` when that gives
+        /// none, which is not `0`.
         pub cost_micros: Option<u64>,
         /// What it says of the work it was for.
         pub marks: Vec<Mark>,
@@ -6215,6 +6243,218 @@ pub mod fact {
     }
 }
 
+pub mod valuation {
+    //! What a call costs, by a registered valuation.
+    //!
+    //! ```text
+    //! lines of a call (reported, list price, …) ──┐
+    //!                                             ├──value──> cost of each call
+    //! charges (a fee for a period) ───────────────┘           + what is settled apart
+    //! ```
+    //!
+    //! A call can have an amount on several lines, each with its own basis. They are
+    //! never mixed: a valuation reads one line, and a call with nothing on it has no
+    //! cost there, whatever the other lines say.
+    //!
+    //! - [`Valuation::Priced`]: the amounts of a line as they are. With list prices it
+    //!   says how the work did, whatever was paid.
+    //! - [`Valuation::Apportioned`]: what was charged for a period, given to the calls
+    //!   of that period by their amounts on a line. All of it adds up to the charges.
+    //! - [`Valuation::Apart`]: a call costs nothing, and the charges are settled in one
+    //!   sum beside the calls.
+
+    use std::collections::BTreeMap;
+
+    use crate::item::{LineId, Valuation};
+
+    use crate::object::At;
+
+    /// A call as it is valued.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Priced {
+        /// When it was made.
+        pub at: At,
+        /// Its model.
+        pub model: String,
+        /// Its amounts in micro-USD, by line. A line that gives none is not there.
+        pub lines: BTreeMap<LineId, u64>,
+    }
+
+    /// What was charged for a period, whatever was used in it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Charge {
+        /// The first moment it is for.
+        pub from: At,
+        /// The first moment it is no longer for.
+        pub until: At,
+        /// How the names of the models it is for begin. Empty for every model.
+        pub models: Vec<String>,
+        /// How much, in micro-USD.
+        pub micros: u64,
+    }
+
+    impl Charge {
+        /// Whether it is for this call.
+        pub fn covers(&self, call: &Priced) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_covers(call);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result || (self.from <= call.at && call.at < self.until),
+                    "{}",
+                    "rsfx ensures failed: !result || (self.from <= call.at && call.at < self.until)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_covers(&self, call: &Priced) -> bool {
+            self.from <= call.at
+                && call.at < self.until
+                && (self.models.is_empty()
+                    || self
+                        .models
+                        .iter()
+                        .any(|model| call.model.starts_with(model.as_str())))
+        }
+    }
+
+    /// What the calls cost.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Valued {
+        /// The cost of each call in micro-USD, in their order. `None` where the
+        /// valuation gives none, which is not `0`.
+        pub costs: Vec<Option<u64>>,
+        /// What was charged and is on no call, in micro-USD.
+        pub apart: u128,
+    }
+
+    /// All the charges together.
+    fn charged(charges: &[Charge]) -> u128 {
+        charges.iter().map(|charge| u128::from(charge.micros)).sum()
+    }
+
+    /// `part / whole` of `micros`, down to a whole number.
+    fn share(micros: u64, part: u128, whole: u128) -> u64 {
+        assert!(
+            part <= whole && whole > 0,
+            "{}",
+            "rsfx requires failed: part <= whole && whole > 0"
+        );
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_share(micros, part, whole);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result <= micros,
+                "{}",
+                "rsfx ensures failed: result <= micros"
+            );
+            assert!(
+                part != whole || result == micros,
+                "{}",
+                "rsfx ensures failed: part != whole || result == micros"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_share(micros: u64, part: u128, whole: u128) -> u64 {
+        // Make the parts small enough for the product.
+        let shift = 64_u32.saturating_sub(whole.leading_zeros());
+        let (part, whole) = (part >> shift, whole >> shift);
+        u64::try_from(u128::from(micros) * part / whole).unwrap_or(micros)
+    }
+
+    /// Say what each call costs.
+    pub fn value(calls: &[Priced], charges: &[Charge], by: &Valuation) -> Valued {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_value(calls, charges, by);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.costs.len() == calls.len(),
+                "{}",
+                "rsfx ensures failed: result.costs.len() == calls.len()"
+            );
+            assert!(
+                (match by {
+                    Valuation::Priced(line) =>
+                        result.apart == 0
+                            && calls
+                                .iter()
+                                .zip(&result.costs)
+                                .all(|(call, cost)| call.lines.get(line) == cost.as_ref()),
+                    Valuation::Apportioned(_) =>
+                        charged(charges)
+                            == result.apart
+                                + result
+                                    .costs
+                                    .iter()
+                                    .flatten()
+                                    .map(|cost| u128::from(*cost))
+                                    .sum::<u128>(),
+                    Valuation::Apart =>
+                        result.apart == charged(charges)
+                            && result.costs.iter().all(|cost| *cost == Some(0)),
+                }),
+                "{}",
+                "rsfx ensures failed: (match by {\n        Valuation::Priced(line) => result.apart == 0\n            && calls.iter().zip(&result.costs).all(|(call, cost)| call.lines.get(line) == cost.as_ref()),\n        Valuation::Apportioned(_) => charged(charges)\n            == result.apart + result.costs.iter().flatten().map(|cost| u128::from(*cost)).sum::<u128>(),\n        Valuation::Apart => result.apart == charged(charges)\n            && result.costs.iter().all(|cost| *cost == Some(0)),\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_value(calls: &[Priced], charges: &[Charge], by: &Valuation) -> Valued {
+        match by {
+            Valuation::Priced(line) => Valued {
+                costs: calls
+                    .iter()
+                    .map(|call| call.lines.get(line).copied())
+                    .collect(),
+                apart: 0,
+            },
+            Valuation::Apart => Valued {
+                costs: vec![Some(0); calls.len()],
+                apart: charged(charges),
+            },
+            Valuation::Apportioned(line) => {
+                let mut costs: Vec<Option<u64>> = vec![None; calls.len()];
+                let mut apart = 0_u128;
+                for charge in charges {
+                    let weight = |call: &Priced| {
+                        call.lines
+                            .get(line)
+                            .filter(|_| charge.covers(call))
+                            .copied()
+                            .map(u128::from)
+                    };
+                    let whole: u128 = calls.iter().filter_map(|call| weight(call)).sum();
+                    if whole == 0 {
+                        apart += u128::from(charge.micros);
+                        continue;
+                    }
+                    // Each gets what the running sum grew by, so nothing is lost to
+                    // rounding.
+                    let mut sum = 0_u128;
+                    for (call, cost) in calls.iter().zip(&mut costs) {
+                        let Some(weight) = weight(call) else { continue };
+                        let before = share(charge.micros, sum, whole);
+                        sum += weight;
+                        let given = share(charge.micros, sum, whole) - before;
+                        match cost.unwrap_or(0).checked_add(given) {
+                            Some(all) => *cost = Some(all),
+                            None => apart += u128::from(given),
+                        }
+                    }
+                }
+                Valued { costs, apart }
+            }
+        }
+    }
+}
+
 pub mod gather {
     //! From facts to what the accounting reads: the calls with their marks, the
     //! objects the marks lead to, and what happened to each object.
@@ -6233,11 +6473,13 @@ pub mod gather {
 
     use crate::fact::{Fact, FactBook, PullEnd, Stream};
 
-    use crate::item::Tie;
+    use crate::item::{LineId, Tie, Valuation};
 
     use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
 
-    use crate::price::{PriceTable, row_cost_micros};
+    use crate::price::PriceTable;
+
+    use crate::valuation::{Charge, Priced, value};
 
     /// What the accounting reads.
     #[derive(Debug, PartialEq, Eq)]
@@ -6248,7 +6490,26 @@ pub mod gather {
         pub links: Links,
         /// What happened to every object.
         pub histories: Histories,
+        /// What was charged and is on no call, in micro-USD.
+        pub apart: u128,
     }
+
+    /// How the calls are valued: the valuation, and what it reads beside the facts.
+    #[derive(Debug, Clone)]
+    pub struct Terms<'a> {
+        /// The valuation.
+        pub by: &'a Valuation,
+        /// The list prices, which give the line [`LIST`].
+        pub prices: Option<&'a PriceTable>,
+        /// What was charged for periods.
+        pub charges: &'a [Charge],
+    }
+
+    /// The line of the amounts the source of a call reported.
+    pub const REPORTED: &str = "reported";
+
+    /// The line of the tokens of a call at list prices.
+    pub const LIST: &str = "list";
 
     /// There are no facts yet to gather objects of this unit from.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6262,17 +6523,12 @@ pub mod gather {
         at: BTreeMap<(&'a str, &'a str), At>,
     }
 
-    /// Gather the objects of `unit`. A call for which neither its source nor the
-    /// `prices` give a cost has none.
-    pub fn gather(
-        book: &FactBook,
-        unit: Unit,
-        prices: Option<&PriceTable>,
-    ) -> Result<Gathered, NotGathered> {
+    /// Gather the objects of `unit`, with the calls valued by `terms`.
+    pub fn gather(book: &FactBook, unit: Unit, terms: &Terms<'_>) -> Result<Gathered, NotGathered> {
         #[cfg(debug_assertions)]
         let __rsfx_kept1 = unit.clone();
         #[allow(clippy::let_unit_value)]
-        let result = __rsfx_body_gather(book, unit, prices);
+        let result = __rsfx_body_gather(book, unit, terms);
         #[cfg(debug_assertions)]
         {
             let unit = __rsfx_kept1;
@@ -6310,19 +6566,20 @@ pub mod gather {
     fn __rsfx_body_gather(
         book: &FactBook,
         unit: Unit,
-        prices: Option<&PriceTable>,
+        terms: &Terms<'_>,
     ) -> Result<Gathered, NotGathered> {
         if unit != Unit::PullRequest {
             return Err(NotGathered(unit));
         }
         let commits = commits_of_pulls(book);
-        let vouchers = vouchers(book, prices);
+        let (vouchers, apart) = vouchers(book, terms);
         let links = links(book, &commits, &vouchers);
         let histories = histories(book, &commits);
         Ok(Gathered {
             vouchers,
             links,
             histories,
+            apart,
         })
     }
 
@@ -6369,7 +6626,9 @@ pub mod gather {
     }
 
     /// Every call with its marks, and the mark of the next commit of its session.
-    fn vouchers(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Voucher> {
+    fn vouchers(book: &FactBook, terms: &Terms<'_>) -> (Vec<Voucher>, u128) {
+        let valued = value(&priced(book, terms.prices), terms.charges, terms.by);
+        let mut costs = valued.costs.into_iter();
         let mut made: BTreeMap<&str, Vec<(At, &str)>> = BTreeMap::new();
         for fact in book.facts() {
             if let Fact::SessionCommit {
@@ -6390,14 +6649,11 @@ pub mod gather {
                 call,
                 at,
                 session,
-                model,
-                tokens,
-                written_cost,
                 account,
                 marks,
+                ..
             } = fact
             {
-                let price = prices.and_then(|table| table.lookup(model));
                 let next = made.get(session.as_str()).and_then(|commits| {
                     commits.get(commits.partition_point(|(made_at, _)| made_at < at))
                 });
@@ -6411,12 +6667,41 @@ pub mod gather {
                     call: call.clone(),
                     at: *at,
                     account: account.clone(),
-                    cost_micros: row_cost_micros(*written_cost, tokens.as_ref(), price),
+                    cost_micros: costs.next().flatten(),
                     marks,
                 });
             }
         }
-        vouchers
+        (vouchers, valued.apart)
+    }
+
+    /// The amounts of every call, line by line. One line never fills in for another.
+    fn priced(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Priced> {
+        let mut calls = Vec::new();
+        for fact in book.facts() {
+            if let Fact::Call {
+                at,
+                model,
+                tokens,
+                written_cost,
+                ..
+            } = fact
+            {
+                let price = prices.and_then(|table| table.lookup(model));
+                let list = tokens.as_ref().zip(price);
+                let list = list.and_then(|(tokens, price)| price.estimate_cost_micros(tokens));
+                let lines = [(REPORTED, *written_cost), (LIST, list)];
+                calls.push(Priced {
+                    at: *at,
+                    model: model.clone(),
+                    lines: lines
+                        .into_iter()
+                        .filter_map(|(line, amount)| Some((LineId(line.to_string()), amount?)))
+                        .collect(),
+                });
+            }
+        }
+        calls
     }
 
     /// The objects the marks of the calls lead to.
@@ -6677,7 +6962,7 @@ pub mod accounts {
 
     use crate::fact::FactBook;
 
-    use crate::gather::{Gathered, NotGathered, gather};
+    use crate::gather::{Gathered, NotGathered, Terms, gather};
 
     use crate::item::{Definition, ItemBook, ItemId, Measure};
 
@@ -6688,6 +6973,8 @@ pub mod accounts {
     use crate::price::PriceTable;
 
     use crate::statement::{Figure, NoOutcome, Statement, measure, state};
+
+    use crate::valuation::Charge;
 
     /// What a measure item gave.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6714,6 +7001,11 @@ pub mod accounts {
         pub object: Used,
         /// The outcome item.
         pub outcome: Used,
+        /// The valuation item: what a call was taken to cost.
+        pub valuation: Used,
+        /// What was charged and is on no call, in micro-USD. It is not in the
+        /// statement.
+        pub apart: u128,
         /// Every call with its place.
         pub entries: Vec<Entry>,
         /// What came of every object.
@@ -6731,28 +7023,40 @@ pub mod accounts {
         NoOutcomeItem(ItemId),
         /// The object item it is of is not in use.
         NoObjectItem(ItemId),
+        /// There is no valuation item with this id in use.
+        NoValuationItem(ItemId),
         /// Objects of this unit cannot be gathered yet.
         NotGathered(NotGathered),
         /// A call is on an object with no outcome.
         NoOutcome(NoOutcome),
     }
 
-    /// Draw up the accounts by the outcome item `by`, as of `now`.
+    /// What the accounts are read with.
+    #[derive(Debug, Clone)]
+    pub struct Reading<'a> {
+        /// The outcome item.
+        pub by: &'a ItemId,
+        /// The valuation item.
+        pub valued: &'a ItemId,
+        /// The list prices.
+        pub prices: Option<&'a PriceTable>,
+        /// What was charged for periods.
+        pub charges: &'a [Charge],
+        /// The moment they are of.
+        pub now: At,
+    }
+
+    /// Draw up the accounts.
     pub fn draw_up(
         book: &FactBook,
         items: &ItemBook,
-        by: &ItemId,
         moves: &MoveBook,
-        prices: Option<&PriceTable>,
-        now: At,
+        reading: &Reading<'_>,
     ) -> Result<Accounts, NoAccounts> {
-        #[cfg(debug_assertions)]
-        let __rsfx_kept1 = now.clone();
         #[allow(clippy::let_unit_value)]
-        let result = __rsfx_body_draw_up(book, items, by, moves, prices, now);
+        let result = __rsfx_body_draw_up(book, items, moves, reading);
         #[cfg(debug_assertions)]
         {
-            let now = __rsfx_kept1;
             assert!(
                 result
                     .as_ref()
@@ -6761,16 +7065,20 @@ pub mod accounts {
                 "rsfx ensures failed: result.as_ref().map_or(true, |made| made.statement.balances())"
             );
             assert!(
-                result.as_ref().map_or(true, |made| made.outcome.id == *by),
+                result
+                    .as_ref()
+                    .map_or(true, |made| made.outcome.id == *reading.by),
                 "{}",
-                "rsfx ensures failed: result.as_ref().map_or(true, |made| made.outcome.id == *by)"
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| made.outcome.id == *reading.by)"
             );
             assert!(
                 result.as_ref().map_or(true, |made| {
-                    made.outcomes.values().all(|outcome| outcome.as_of <= now)
+                    made.outcomes
+                        .values()
+                        .all(|outcome| outcome.as_of <= reading.now)
                 }),
                 "{}",
-                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.outcomes.values().all(|outcome| outcome.as_of <= now)\n    })"
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.outcomes.values().all(|outcome| outcome.as_of <= reading.now)\n    })"
             );
         }
         result
@@ -6779,11 +7087,16 @@ pub mod accounts {
     fn __rsfx_body_draw_up(
         book: &FactBook,
         items: &ItemBook,
-        by: &ItemId,
         moves: &MoveBook,
-        prices: Option<&PriceTable>,
-        now: At,
+        reading: &Reading<'_>,
     ) -> Result<Accounts, NoAccounts> {
+        let Reading {
+            by,
+            valued,
+            prices,
+            charges,
+            now,
+        } = *reading;
         let used = |id: &ItemId| Used {
             id: id.clone(),
             version: items.versions(id).len(),
@@ -6797,11 +7110,22 @@ pub mod accounts {
         else {
             return Err(NoAccounts::NoObjectItem(outcome.of.clone()));
         };
+        let Some(Definition::Valuation(valuation)) =
+            items.current(valued).map(|item| &item.definition)
+        else {
+            return Err(NoAccounts::NoValuationItem(valued.clone()));
+        };
+        let terms = Terms {
+            by: valuation,
+            prices,
+            charges,
+        };
         let Gathered {
             vouchers,
             links,
             histories,
-        } = gather(book, object.unit, prices).map_err(NoAccounts::NotGathered)?;
+            apart,
+        } = gather(book, object.unit, &terms).map_err(NoAccounts::NotGathered)?;
         let entries: Vec<Entry> = vouchers
             .into_iter()
             .map(|voucher| place(voucher, object, &links, moves))
@@ -6836,6 +7160,8 @@ pub mod accounts {
         Ok(Accounts {
             object: used(&outcome.of),
             outcome: used(by),
+            valuation: used(valued),
+            apart,
             entries,
             outcomes,
             statement,
@@ -7812,13 +8138,17 @@ pub mod accounting_properties {
         Place, Voucher, place, total,
     };
 
-    use crate::item::{Condition, ItemId, LossBasis, ObjectItem, OutcomeItem, State, Tie};
+    use crate::item::{
+        Condition, ItemId, LineId, LossBasis, ObjectItem, OutcomeItem, State, Tie, Valuation,
+    };
 
     use crate::object::{At, Event, EventKind, History, ObjectId, Unit};
 
     use crate::outcome::{Outcome, read};
 
     use crate::statement::state;
+
+    use crate::valuation::{Charge, Priced, value};
 
     const DAY: u64 = 86_400;
 
@@ -8174,5 +8504,90 @@ pub mod accounting_properties {
             && taken_back.is_ok()
             && placed(&calls, &moves) == before
             && moves.records().len() == 2
+    }
+
+    /// A charge for a few days, for one of two makers or for both.
+    #[derive(Debug, Clone)]
+    pub struct ChargeCase {
+        /// Its first day.
+        pub from: u8,
+        /// For how many days.
+        pub days: u8,
+        /// For which maker.
+        pub maker: Option<bool>,
+        /// How much.
+        pub micros: u16,
+    }
+
+    /// A fee given to the calls is given to those it is for, in full, and a call has
+    /// no part of it when it has nothing on the line that is read, whatever is on
+    /// another one.
+    pub fn prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(
+        calls: Vec<(u8, bool, Option<u8>)>,
+        charges: Vec<ChargeCase>,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result =
+            __rsfx_body_prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(calls, charges);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(
+        calls: Vec<(u8, bool, Option<u8>)>,
+        charges: Vec<ChargeCase>,
+    ) -> bool {
+        let line = |name: &str| LineId(name.to_string());
+        let maker = |is_one: bool| if is_one { "one-" } else { "two-" };
+        let calls: Vec<Priced> = calls
+            .iter()
+            .map(|(day, is_one, list)| {
+                let mut lines = BTreeMap::from([(line("reported"), 9)]);
+                lines.extend(list.map(|list| (line("list"), u64::from(list))));
+                let model = format!("{}m", maker(*is_one));
+                Priced {
+                    at: At(u64::from(day % 8)),
+                    model,
+                    lines,
+                }
+            })
+            .collect();
+        let charges: Vec<Charge> = charges
+            .iter()
+            .map(|case| Charge {
+                from: At(u64::from(case.from % 8)),
+                until: At(u64::from(case.from % 8) + u64::from(case.days % 4)),
+                models: case
+                    .maker
+                    .map(|is_one| maker(is_one).to_string())
+                    .into_iter()
+                    .collect(),
+                micros: u64::from(case.micros),
+            })
+            .collect();
+        let list = |call: &Priced| call.lines.get(&line("list")).copied();
+        let is_for = |charge: &Charge, call: &Priced| list(call).is_some() && charge.covers(call);
+        let made = value(&calls, &charges, &Valuation::Apportioned(line("list")));
+        let on_calls: u64 = made.costs.iter().flatten().sum();
+        let left: u64 = charges
+            .iter()
+            .filter(|charge| {
+                calls
+                    .iter()
+                    .filter(|call| is_for(charge, call))
+                    .filter_map(|call| list(call))
+                    .sum::<u64>()
+                    == 0
+            })
+            .map(|charge| charge.micros)
+            .sum();
+        let all: u64 = charges.iter().map(|charge| charge.micros).sum();
+        let only_those = calls.iter().zip(&made.costs).all(|(call, cost)| {
+            cost.unwrap_or(0) == 0 || charges.iter().any(|charge| is_for(charge, call))
+        });
+        on_calls + left == all && made.apart == u128::from(left) && only_those
     }
 }

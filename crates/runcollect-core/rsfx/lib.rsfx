@@ -19,6 +19,7 @@
 //!   - [`outcome`]: what the history of an object comes to.
 //!   - [`statement`]: the costs beside the outcomes, and the measures.
 //!   - [`fact`]: what was taken in from the outside, only added to.
+//!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
 //!   - [`accounts`]: all of it together.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
@@ -89,12 +90,17 @@ pub mod statement;
 pub mod fact;
 
 #[allow_effects()]
-#[deps(object, item, entry, fact, price)]
+#[deps(object, item)]
+#[require_contracts]
+pub mod valuation;
+
+#[allow_effects()]
+#[deps(object, item, entry, fact, price, valuation)]
 #[require_contracts]
 pub mod gather;
 
 #[allow_effects()]
-#[deps(object, item, entry, outcome, statement, fact, gather, price)]
+#[deps(object, item, entry, outcome, statement, fact, gather, price, valuation)]
 #[require_contracts]
 pub mod accounts;
 
@@ -111,5 +117,5 @@ pub mod properties;
 
 #[cfg(test)]
 #[allow_effects()]
-#[deps(object, item, entry, outcome, statement)]
+#[deps(object, item, entry, outcome, statement, valuation)]
 pub mod accounting_properties;

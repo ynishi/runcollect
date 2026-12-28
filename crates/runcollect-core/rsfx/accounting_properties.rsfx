@@ -10,10 +10,13 @@ use crate::entry::{
     Account, Actor, CallId, Entry, Links, Mark, Move, MoveBook, MoveDoes, MoveId, Outside, Place,
     Voucher, place, total,
 };
-use crate::item::{Condition, ItemId, LossBasis, ObjectItem, OutcomeItem, State, Tie};
+use crate::item::{
+    Condition, ItemId, LineId, LossBasis, ObjectItem, OutcomeItem, State, Tie, Valuation,
+};
 use crate::object::{At, Event, EventKind, History, ObjectId, Unit};
 use crate::outcome::{Outcome, read};
 use crate::statement::state;
+use crate::valuation::{Charge, Priced, value};
 
 const DAY: u64 = 86_400;
 
@@ -262,4 +265,67 @@ pub fn prop_a_move_taken_back_leaves_only_its_record(calls: Vec<CallCase>, which
         && taken_back.is_ok()
         && placed(&calls, &moves) == before
         && moves.records().len() == 2
+}
+
+/// A charge for a few days, for one of two makers or for both.
+#[derive(Debug, Clone)]
+pub struct ChargeCase {
+    /// Its first day.
+    pub from: u8,
+    /// For how many days.
+    pub days: u8,
+    /// For which maker.
+    pub maker: Option<bool>,
+    /// How much.
+    pub micros: u16,
+}
+
+/// A fee given to the calls is given to those it is for, in full, and a call has
+/// no part of it when it has nothing on the line that is read, whatever is on
+/// another one.
+#[property(cases = 2000, seed = 6)]
+pub fn prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(
+    calls: Vec<(u8, bool, Option<u8>)>,
+    charges: Vec<ChargeCase>,
+) -> bool
+    with {}
+    ensures result
+{
+    let line = |name: &str| LineId(name.to_string());
+    let maker = |is_one: bool| if is_one { "one-" } else { "two-" };
+    let calls: Vec<Priced> = calls
+        .iter()
+        .map(|(day, is_one, list)| {
+            let mut lines = BTreeMap::from([(line("reported"), 9)]);
+            lines.extend(list.map(|list| (line("list"), u64::from(list))));
+            let model = format!("{}m", maker(*is_one));
+            Priced { at: At(u64::from(day % 8)), model, lines }
+        })
+        .collect();
+    let charges: Vec<Charge> = charges
+        .iter()
+        .map(|case| Charge {
+            from: At(u64::from(case.from % 8)),
+            until: At(u64::from(case.from % 8) + u64::from(case.days % 4)),
+            models: case.maker.map(|is_one| maker(is_one).to_string()).into_iter().collect(),
+            micros: u64::from(case.micros),
+        })
+        .collect();
+    let list = |call: &Priced| call.lines.get(&line("list")).copied();
+    let is_for = |charge: &Charge, call: &Priced| list(call).is_some() && charge.covers(call);
+    let made = value(&calls, &charges, &Valuation::Apportioned(line("list")));
+    let on_calls: u64 = made.costs.iter().flatten().sum();
+    let left: u64 = charges
+        .iter()
+        .filter(|charge| {
+            calls.iter().filter(|call| is_for(charge, call)).filter_map(|call| list(call)).sum::<u64>()
+                == 0
+        })
+        .map(|charge| charge.micros)
+        .sum();
+    let all: u64 = charges.iter().map(|charge| charge.micros).sum();
+    let only_those = calls.iter().zip(&made.costs).all(|(call, cost)| {
+        cost.unwrap_or(0) == 0 || charges.iter().any(|charge| is_for(charge, call))
+    });
+    on_calls + left == all && made.apart == u128::from(left) && only_those
 }

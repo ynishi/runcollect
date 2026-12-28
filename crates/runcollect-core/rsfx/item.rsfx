@@ -219,6 +219,22 @@ pub struct MeasureItem {
     pub measure: Measure,
 }
 
+/// The id of a line of amounts, such as `reported` or `list`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LineId(pub String);
+
+/// What a call is taken to cost. Which one is right depends on what is asked, so
+/// there can be several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Valuation {
+    /// Its amount on this line.
+    Priced(LineId),
+    /// Its part of what was charged for the period, by the amounts of this line.
+    Apportioned(LineId),
+    /// Nothing: what was charged is settled apart from the calls.
+    Apart,
+}
+
 /// The id of an item. It stays when the name or the definition changes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ItemId(pub String);
@@ -232,6 +248,8 @@ pub enum Definition {
     Outcome(OutcomeItem),
     /// What is measured.
     Measure(MeasureItem),
+    /// What a call is taken to cost.
+    Valuation(Valuation),
 }
 
 /// One version of an item.
@@ -348,7 +366,10 @@ impl ItemBook {
         }
         match &version.definition {
             Definition::Object(item) if item.ties.is_empty() => Err(ItemRefused::NoTie),
-            Definition::Object(_) => Ok(()),
+            Definition::Object(_) | Definition::Valuation(Valuation::Apart) => Ok(()),
+            Definition::Valuation(Valuation::Priced(line) | Valuation::Apportioned(line)) => {
+                if line.0.trim().is_empty() { Err(ItemRefused::SaysNothing) } else { Ok(()) }
+            }
             Definition::Outcome(item) => {
                 let says = [&item.recognize, &item.settle, &item.reverse, &item.abandon];
                 if !says.iter().all(|condition| condition.is_well_formed()) {
@@ -390,5 +411,6 @@ fn same_kind(one: &Definition, other: &Definition) -> bool
         (Definition::Object(_), Definition::Object(_))
             | (Definition::Outcome(_), Definition::Outcome(_))
             | (Definition::Measure(_), Definition::Measure(_))
+            | (Definition::Valuation(_), Definition::Valuation(_))
     )
 }

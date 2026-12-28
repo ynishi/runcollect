@@ -2,6 +2,9 @@
 //!
 //! Amounts are whole micro-USD. An object is written as `<repository>#<number>`.
 //! `outside` and `shared` are what was used for no object and for several.
+//! `valuation` says what a call was taken to cost, and `apart_micros` is what was
+//! charged and is on no call: it is not in `total`. Amounts of two valuations are
+//! not to be added up.
 //! `as_of` is the moment an object was read of: nothing is known after it.
 
 use std::collections::BTreeMap;
@@ -21,6 +24,8 @@ struct AccountsDto {
     v: u32,
     object: UsedDto,
     outcome: UsedDto,
+    valuation: UsedDto,
+    apart_micros: u128,
     total: AmountDto,
     shared: AmountDto,
     outside: BTreeMap<&'static str, AmountDto>,
@@ -124,6 +129,8 @@ pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::E
         v: VERSION,
         object: (&accounts.object).into(),
         outcome: (&accounts.outcome).into(),
+        valuation: (&accounts.valuation).into(),
+        apart_micros: accounts.apart,
         total: statement.total.into(),
         shared: statement.shared.into(),
         outside: statement
