@@ -9,8 +9,8 @@ use runcollect::app::{
     publish_snapshot, record_event,
 };
 use runcollect::domain::{
-    AttributionMethod, DomainError, ProcessEventKind, WorkUnit, build_process_timeline,
-    new_work_unit, new_work_unit_id,
+    AttributionMethod, DomainError, ProcessEventKind, UnattributedRow, WorkUnit,
+    build_process_timeline, new_work_unit, new_work_unit_id,
 };
 use runcollect::infra::{
     CollectedBundle, FileSnapshotSink, FixedClock, GitCommit, JsonlEventStore, JsonlTokenSource,
@@ -67,7 +67,7 @@ fn token_source_none_returns_empty_and_pipeline_runs_end_to_end() {
     let snapshot_path = tmp.path().join("public.json");
 
     let ledger_jsonl = concat!(
-        r##"{"call_id":"c1","account":"acct-a","model":"m-1","tokens":1200,"cost_micros":3500,"tags":["#issue:42"],"timestamp":1050}"##,
+        r##"{"call_id":"c1","account":"acct-a","model":"m-1","tokens":1200,"cost_micros":3500,"tags":["#issue:42","#repo:acme/demo"],"timestamp":1050}"##,
         "\n",
         r##"{"id":"c2","account":"acct-a","model":"m-1","input_tokens":300,"output_tokens":200,"cost_usd":0.0025,"tags":["#commit:abc1234"],"timestamp":2050}"##,
         "\n",
@@ -102,7 +102,7 @@ fn token_source_none_returns_empty_and_pipeline_runs_end_to_end() {
     assert_eq!(empty_facts.ledger.rows.len(), 0);
 
     // Real JSONL token source attributes explicit tags, fallback window, and unallocated rows.
-    let token_source = JsonlTokenSource::new(Some(ledger_path)).with_repo("acme/demo");
+    let token_source = JsonlTokenSource::new(Some(ledger_path));
     let facts = collect(3600, &git_source, &token_source).expect("collect with ledger");
     assert_eq!(facts.ledger.rows.len(), 4);
     assert_eq!(facts.ledger.rows[0].method, AttributionMethod::ExplicitTag);
@@ -298,7 +298,7 @@ fn tokenprobe_rows_real_schema_and_rfc3339_roundtrip() {
     let ledger_path = tmp.path().join("rows.jsonl");
 
     let real_jsonl = concat!(
-        r#"{"tokenprobe_rows":1,"version":"0.2.0"}"#,
+        r#"{"tokenprobe_rows":{"version":1}}"#,
         "\n",
         r#"{"row":"tool_call","call":"tc-1","at":"2026-01-15T12:00:00Z"}"#,
         "\n",
@@ -308,10 +308,12 @@ fn tokenprobe_rows_real_schema_and_rfc3339_roundtrip() {
         "\n",
         r#"{"row":"call","call_id":"call-3","account":"direct-acct","model":"gemini-2.5","tokens":333,"reported_cost":"unknown","at":"2026-01-15T07:30:45-05:00"}"#,
         "\n",
+        r#"{"end":{}}"#,
+        "\n",
     );
     fs::write(&ledger_path, real_jsonl).expect("write real tokenprobe jsonl");
 
-    let source = JsonlTokenSource::new(Some(ledger_path)).with_repo("acme/demo");
+    let source = JsonlTokenSource::new(Some(ledger_path));
     let rows = source.read_rows().expect("read real schema rows");
     assert_eq!(rows.len(), 3);
 
@@ -422,9 +424,7 @@ fn token_source_prefers_account_path_and_applies_price_table_fallback() {
     let table_flat = PriceTable::from_file(&prices_flat_path).expect("load flat prices");
     assert_eq!(table_wrapped, table_flat);
 
-    let source = JsonlTokenSource::new(Some(ledger_path))
-        .with_repo("acme/demo")
-        .with_prices(table_wrapped);
+    let source = JsonlTokenSource::new(Some(ledger_path)).with_prices(table_wrapped);
     let rows = source.read_rows().expect("read rows with prices");
     assert_eq!(rows.len(), 3);
 
@@ -498,4 +498,143 @@ fn rework_by_file_overlap_detects_non_fix_followups_within_window() {
     // Unrelated file or commit outside window does not mark rework.
     assert!(overlap_units[1].judgement.rework.is_none());
     assert!(overlap_units[2].judgement.rework.is_none());
+}
+
+/// A unit of `acme/demo` whose time window holds none of the calls below.
+fn distant_unit(key: &str) -> WorkUnit {
+    new_work_unit(
+        new_work_unit_id("acme/demo".to_string(), key.to_string()).expect("valid id"),
+        vec!["1111111".to_string()],
+        1000,
+        Some(2000),
+        true,
+    )
+}
+
+fn read_ledger(lines: &[&str]) -> Result<Vec<UnattributedRow>, AppError> {
+    let tmp = TempDirGuard::new("ledger");
+    let ledger_path = tmp.path().join("rows.jsonl");
+    fs::write(&ledger_path, lines.join("\n")).expect("write ledger");
+    JsonlTokenSource::new(Some(ledger_path)).read_rows()
+}
+
+/// A call line; `tags_field` is empty or starts with a comma.
+fn call_line(tags_field: &str) -> String {
+    format!(r#"{{"row":"call","call":"c1","at":"2026-01-15T12:00:00Z"{tags_field}}}"#)
+}
+
+fn key_of(tags_field: &str) -> Option<String> {
+    let line = call_line(tags_field);
+    let mut rows = read_ledger(&[line.as_str()]).expect("read ledger");
+    assert_eq!(rows.len(), 1);
+    rows.remove(0).explicit_work_unit
+}
+
+/// The fixture is the output of tokenprobe 0.3.0 `rows` over made-up records.
+/// Do not edit it by hand; make it again.
+#[test]
+fn tokenprobe_rows_v1_output_is_attributed_by_its_tags() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenprobe-rows-v1.jsonl");
+    let git_source = StubGitSource {
+        units: vec![
+            distant_unit("abc1234"),
+            distant_unit("acme/demo#42"),
+            distant_unit("acme/demo#43"),
+        ],
+    };
+
+    let facts = collect(3600, &git_source, &JsonlTokenSource::new(Some(fixture)))
+        .expect("collect the fixture");
+
+    let attributed: Vec<(Option<&str>, &AttributionMethod)> = facts
+        .ledger
+        .rows
+        .iter()
+        .map(|row| (row.work_unit_key.as_deref(), &row.method))
+        .collect();
+    assert_eq!(
+        attributed,
+        [
+            (Some("abc1234"), &AttributionMethod::ExplicitTag),
+            (Some("acme/demo#42"), &AttributionMethod::ExplicitTag),
+            (Some("acme/demo#43"), &AttributionMethod::ExplicitTag),
+            // Only the first key, `def5678`, is tried.
+            (None, &AttributionMethod::Unallocated),
+            (None, &AttributionMethod::Unallocated),
+        ]
+    );
+}
+
+#[test]
+fn issue_number_of_another_repo_is_not_taken_for_the_collected_one() {
+    let tmp = TempDirGuard::new("other-repo");
+    let ledger_path = tmp.path().join("rows.jsonl");
+    let line = call_line(r##","tags":["#issue:42","#repo:other/x"]"##);
+    fs::write(&ledger_path, &line).expect("write ledger");
+    let source = JsonlTokenSource::new(Some(ledger_path));
+
+    let rows = source.read_rows().expect("read ledger");
+    assert_eq!(rows[0].explicit_work_unit.as_deref(), Some("other/x#42"));
+
+    let git_source = StubGitSource {
+        units: vec![distant_unit("acme/demo#42")],
+    };
+    let facts = collect(3600, &git_source, &source).expect("collect");
+    assert_eq!(facts.ledger.rows[0].method, AttributionMethod::Unallocated);
+}
+
+#[test]
+fn numbered_tags_make_a_key_only_with_exactly_one_repo() {
+    assert_eq!(key_of(r##","tags":["#issue:42"]"##), None);
+    assert_eq!(
+        key_of(r##","tags":["#issue:42","#commit:abc1234"]"##).as_deref(),
+        Some("abc1234")
+    );
+    assert_eq!(
+        key_of(r##","tags":["#issue:42","#repo:acme/demo","#repo:other/x"]"##),
+        None
+    );
+    assert_eq!(
+        key_of(r##","tags":["#issue:42","#repo:acme/demo","#repo:acme/demo"]"##).as_deref(),
+        Some("acme/demo#42")
+    );
+    assert_eq!(key_of(r#","tags":null"#), None);
+    assert_eq!(key_of(""), None);
+}
+
+#[test]
+fn ledger_of_an_unknown_or_incomplete_shape_is_an_error() {
+    let header = r#"{"tokenprobe_rows":{"version":1}}"#;
+    let end = r#"{"end":{}}"#;
+    let tags_string = call_line(r##","tags":"#commit:abc1234""##);
+    let element_number = call_line(r#","tags":[1]"#);
+    let element_without_tag = call_line(r#","tags":[{"from":[]}]"#);
+    let call = call_line("");
+    let cases: [(&[&str], &str); 10] = [
+        (
+            &[r#"{"tokenprobe_rows":{"version":2}}"#, end],
+            "found `version` 2",
+        ),
+        (&[r#"{"tokenprobe_rows":{}}"#, end], "found no `version`"),
+        (&[r#"{"tokenprobe_rows":1}"#, end], "found 1"),
+        (&[header, &call], "no `end` line"),
+        (
+            &[header, header, end],
+            "second `tokenprobe_rows` header on line 2",
+        ),
+        (&[header, end, &call], "line 3"),
+        (&[header, end, header, end], "line 3"),
+        (&[&call, &tags_string], "not an array on line 2"),
+        (&[&call, &element_number], "on line 2"),
+        (&[&call, &element_without_tag], "on line 2"),
+    ];
+    for (lines, said) in cases {
+        match read_ledger(lines) {
+            Err(AppError::TokenSource(message)) => {
+                assert!(message.contains(said), "{lines:?} said {message:?}");
+            }
+            other => panic!("{lines:?} gave {other:?}"),
+        }
+    }
 }

@@ -10,6 +10,8 @@ use runcollect_core::domain::UnattributedRow;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use super::git_source::numbered_key;
+
 /// Per-1M-token USD pricing rates for a single model.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
 pub struct ModelPrice {
@@ -132,31 +134,24 @@ impl PriceTable {
 /// lines, `"row": "call"` filtering, structured `account` / `tokens` objects,
 /// `reported_cost` strings, and RFC 3339 `at` timestamps) and the simplified
 /// flat JSONL schema.
+///
+/// A `tokenprobe_rows` header must say `version` 1 and be the only one in the
+/// file. A file with a header must also stop at its `end` line, without which
+/// not every row arrived. A file with no header is read as it is.
+///
+/// An element of `tags` is a string, or an object with a string `tag`.
+/// `#issue:<n>` and `#pr:<n>` name a work unit only when the same row has
+/// exactly one `#repo:<owner/name>`.
 #[derive(Debug, Clone)]
 pub struct JsonlTokenSource {
     path: Option<PathBuf>,
-    repo_prefix: Option<String>,
     prices: Option<PriceTable>,
 }
 
 impl JsonlTokenSource {
     /// Create a token source reading from `path`, or returning no rows when `None`.
     pub fn new(path: Option<PathBuf>) -> Self {
-        Self {
-            path,
-            repo_prefix: None,
-            prices: None,
-        }
-    }
-
-    /// Configure the repository slug used to normalize `#issue:<N>` and `#pr:<N>`
-    /// tags into `<repo>#<N>` work-unit keys.
-    pub fn with_repo(mut self, repo: impl Into<String>) -> Self {
-        let repo = repo.into();
-        if !repo.trim().is_empty() {
-            self.repo_prefix = Some(repo);
-        }
-        self
+        Self { path, prices: None }
     }
 
     /// Configure an optional [`PriceTable`] used as a fallback to estimate
@@ -274,34 +269,73 @@ pub fn parse_rfc3339_unix(input: &str) -> Option<u64> {
     u64::try_from(unix_secs).ok()
 }
 
-fn extract_work_unit_from_tags(tags: &[String], repo_prefix: Option<&str>) -> Option<String> {
-    for raw in tags {
-        let tag = raw.trim();
-        if let Some(num) = tag
-            .strip_prefix("#issue:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(match repo_prefix {
-                Some(repo) => format!("{repo}#{num}"),
-                None => format!("issue#{num}"),
-            });
+/// How far the output of `tokenprobe rows` has been read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    /// No header so far: plain lines, with nothing to say where they stop.
+    Plain,
+    /// After the header, before the `end` line.
+    Open,
+    /// After the `end` line.
+    Ended,
+}
+
+/// The tags of a row: each element of `tags` is a string, or an object with a
+/// string `tag`. A missing or null `tags` is no tag.
+fn parse_tags(
+    obj: &Map<String, Value>,
+    line_no: usize,
+    path: &Path,
+) -> Result<Vec<String>, AppError> {
+    let items = match obj.get("tags") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => {
+            return Err(AppError::TokenSource(format!(
+                "`tags` is not an array on line {line_no} of {}",
+                path.display()
+            )));
         }
-        if let Some(num) = tag
-            .strip_prefix("#pr:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .or_else(|| item.get("tag").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .ok_or_else(|| {
+                    AppError::TokenSource(format!(
+                        "an element of `tags` is neither a string nor an object with a string \
+                         `tag` on line {line_no} of {}",
+                        path.display()
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// The non-empty value of `tag` when it starts with `prefix`.
+fn tag_value<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
+    tag.trim()
+        .strip_prefix(prefix)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// The work-unit key of the first tag, in order, that makes one.
+fn extract_work_unit_from_tags(tags: &[String]) -> Option<String> {
+    let mut repos = tags.iter().filter_map(|tag| tag_value(tag, "#repo:"));
+    // A number belongs to a repository only when the row names exactly one.
+    let first_repo = repos.next();
+    let repo = first_repo.filter(|first| repos.all(|other| other == *first));
+
+    for tag in tags {
+        if let Some(num) = tag_value(tag, "#issue:").or_else(|| tag_value(tag, "#pr:"))
+            && let Some(repo) = repo
         {
-            return Some(match repo_prefix {
-                Some(repo) => format!("{repo}#{num}"),
-                None => format!("pr#{num}"),
-            });
+            return Some(numbered_key(repo, num));
         }
-        if let Some(sha) = tag
-            .strip_prefix("#commit:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(sha) = tag_value(tag, "#commit:") {
             return Some(sha.to_string());
         }
     }
@@ -472,6 +506,7 @@ impl TokenSource for JsonlTokenSource {
         })?;
         let reader = BufReader::new(file);
         let mut rows = Vec::new();
+        let mut frame = Frame::Plain;
 
         for (idx, line_res) in reader.lines().enumerate() {
             let line_no = idx + 1;
@@ -498,8 +533,44 @@ impl TokenSource for JsonlTokenSource {
                 )));
             };
 
-            // Skip `tokenprobe rows` header and footer lines.
-            if obj.contains_key("tokenprobe_rows") || obj.contains_key("end") {
+            // Lines after the end are of another output, which may be incomplete.
+            if frame == Frame::Ended {
+                return Err(AppError::TokenSource(format!(
+                    "line {line_no} of {} is after the `end` line",
+                    path.display()
+                )));
+            }
+            // The header and the `end` line of `tokenprobe rows` are not calls.
+            if let Some(header) = obj.get("tokenprobe_rows") {
+                let found = match header.as_object() {
+                    Some(fields) => match fields.get("version") {
+                        Some(version) if version.as_u64() == Some(1) => None,
+                        Some(version) => Some(format!("`version` {version}")),
+                        None => Some("no `version`".to_string()),
+                    },
+                    None => Some(header.to_string()),
+                };
+                if let Some(found) = found {
+                    return Err(AppError::TokenSource(format!(
+                        "unsupported `tokenprobe_rows` header on line {line_no} of {}: \
+                         expected `version` 1, found {found}",
+                        path.display()
+                    )));
+                }
+                // The first of two joined outputs has no `end` line.
+                if frame == Frame::Open {
+                    return Err(AppError::TokenSource(format!(
+                        "second `tokenprobe_rows` header on line {line_no} of {}",
+                        path.display()
+                    )));
+                }
+                frame = Frame::Open;
+                continue;
+            }
+            if obj.contains_key("end") {
+                if frame == Frame::Open {
+                    frame = Frame::Ended;
+                }
                 continue;
             }
             // When `"row"` is present, ingest only `"call"` rows (skip `"tool_call"` etc.).
@@ -538,22 +609,13 @@ impl TokenSource for JsonlTokenSource {
                 cost_micros = estimated;
             }
 
-            let tags: Vec<String> = obj
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let tags = parse_tags(obj, line_no, path)?;
             let explicit_work_unit = obj
                 .get("explicit_work_unit")
                 .and_then(Value::as_str)
                 .filter(|v| !v.trim().is_empty())
                 .map(ToString::to_string)
-                .or_else(|| extract_work_unit_from_tags(&tags, self.repo_prefix.as_deref()));
+                .or_else(|| extract_work_unit_from_tags(&tags));
 
             rows.push(UnattributedRow {
                 call_id,
@@ -566,6 +628,12 @@ impl TokenSource for JsonlTokenSource {
             });
         }
 
+        if frame == Frame::Open {
+            return Err(AppError::TokenSource(format!(
+                "{} has a `tokenprobe_rows` header but no `end` line: not every row arrived",
+                path.display()
+            )));
+        }
         Ok(rows)
     }
 }

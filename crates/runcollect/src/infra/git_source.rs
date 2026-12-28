@@ -180,6 +180,11 @@ fn extract_issue_number(subject: &str) -> Option<&str> {
     None
 }
 
+/// The work-unit key of issue or pull request `number` of `repo_name`.
+pub(crate) fn numbered_key(repo_name: &str, number: &str) -> String {
+    format!("{repo_name}#{number}")
+}
+
 fn rework_reason(subject: &str) -> Option<&'static str> {
     let trimmed = subject.trim_start();
     if trimmed.starts_with("revert") || trimmed.starts_with("Revert") {
@@ -300,7 +305,7 @@ pub fn build_work_units_with_options(
 
     for commit in commits {
         let key = match extract_issue_number(&commit.subject) {
-            Some(num) => format!("{repo_name}#{num}"),
+            Some(num) => numbered_key(repo_name, num),
             None => commit.short_hash.clone(),
         };
         commit_keys.push(key.clone());

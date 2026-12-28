@@ -43,6 +43,12 @@
 //! with port traits; `runcollect` re-exports both, implements the ports in
 //! [`infra`], and provides the CLI binary behind the `cli` feature.
 //!
+//! # Ledger input
+//!
+//! `collect` reads `tokenprobe rows` output of `version` 1 and needs its `end`
+//! line. An `#issue:<n>` or `#pr:<n>` tag needs a `#repo:<owner/name>` tag on
+//! the same row. [`infra::JsonlTokenSource`] states the full rules.
+//!
 //! # Command line
 //!
 //! The argument parser in `src/main.rs` is the source of truth for flags and
@@ -92,6 +98,18 @@
 //! - Does not define heuristic quality scores; judgements reflect primary
 //!   sources (CI, reviews, post-merge rework).
 //! - Does not execute or orchestrate coding agents.
+//! - A `#commit:<hash>` tag matches only when the hash is the short hash that
+//!   keys the work unit of a commit with no number in its subject.
+//! - A `#repo` name matches when it is spelled as `--repo-name` is (or, when
+//!   that is omitted, as the name taken from `origin`, or the directory name
+//!   when `origin` gives none).
+//! - When a row has several tags, only the first, in order, that makes a key is
+//!   tried. `tokenprobe rows` writes them in the order `#commit`, `#issue`,
+//!   `#pr`.
+//! - A row whose tag matches no work unit, or that has no tag, is attributed by
+//!   time, so calls made for another repository can be included.
+//! - A work unit is numbered by the first `#<n>` in the commit subject, an issue
+//!   or a pull request. The tag of the other one does not match it.
 #![warn(missing_docs)]
 
 pub mod infra;
