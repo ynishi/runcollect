@@ -1,0 +1,132 @@
+//! The whole of the accounting: from a book of facts and the registered items to
+//! a statement and its measures.
+//!
+//! ```text
+//! FactBook ──gather──> place ──┐
+//!                              ├──> state ──> measure
+//!             read outcomes ───┘
+//! ```
+
+use std::collections::BTreeMap;
+
+use crate::entry::{Entry, MoveBook, place};
+use crate::fact::FactBook;
+use crate::gather::{Gathered, NotGathered, gather};
+use crate::item::{Definition, ItemBook, ItemId, Measure};
+use crate::object::{At, ObjectId};
+use crate::outcome::{Outcome, judge, read};
+use crate::price::PriceTable;
+use crate::statement::{Figure, NoOutcome, Statement, measure, state};
+
+/// What a measure item gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Measured {
+    /// One quantity over another.
+    Ratio(Figure),
+    /// Good or bad of every object there was something to judge of.
+    Verdicts(BTreeMap<ObjectId, bool>),
+}
+
+/// An item that was used, and which version of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Used {
+    /// The item.
+    pub id: ItemId,
+    /// Its version, from 1.
+    pub version: usize,
+}
+
+/// The accounts by one outcome item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accounts {
+    /// The object item.
+    pub object: Used,
+    /// The outcome item.
+    pub outcome: Used,
+    /// Every call with its place.
+    pub entries: Vec<Entry>,
+    /// What came of every object.
+    pub outcomes: BTreeMap<ObjectId, Outcome>,
+    /// The costs beside the outcomes.
+    pub statement: Statement,
+    /// What each measure item of the outcome gave.
+    pub measures: Vec<(Used, Measured)>,
+}
+
+/// Why there are no accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoAccounts {
+    /// There is no outcome item with this id in use.
+    NoOutcomeItem(ItemId),
+    /// The object item it is of is not in use.
+    NoObjectItem(ItemId),
+    /// Objects of this unit cannot be gathered yet.
+    NotGathered(NotGathered),
+    /// A call is on an object with no outcome.
+    NoOutcome(NoOutcome),
+}
+
+/// Draw up the accounts by the outcome item `by`, as of `now`.
+pub fn draw_up(
+    book: &FactBook,
+    items: &ItemBook,
+    by: &ItemId,
+    moves: &MoveBook,
+    prices: Option<&PriceTable>,
+    now: At,
+) -> Result<Accounts, NoAccounts>
+    with {}
+    ensures result.as_ref().map_or(true, |made| made.statement.balances())
+    ensures result.as_ref().map_or(true, |made| made.outcome.id == *by)
+    ensures result.as_ref().map_or(true, |made| {
+        made.outcomes.values().all(|outcome| outcome.as_of <= now)
+    })
+{
+    let used = |id: &ItemId| Used { id: id.clone(), version: items.versions(id).len() };
+    let Some(Definition::Outcome(outcome)) = items.current(by).map(|item| &item.definition) else {
+        return Err(NoAccounts::NoOutcomeItem(by.clone()));
+    };
+    let Some(Definition::Object(object)) = items.current(&outcome.of).map(|item| &item.definition)
+    else {
+        return Err(NoAccounts::NoObjectItem(outcome.of.clone()));
+    };
+    let Gathered { vouchers, links, histories } =
+        gather(book, object.unit, prices).map_err(NoAccounts::NotGathered)?;
+    let entries: Vec<Entry> = vouchers
+        .into_iter()
+        .map(|voucher| place(voucher, object, &links, moves))
+        .collect();
+    let outcomes: BTreeMap<ObjectId, Outcome> = histories
+        .iter()
+        .map(|(id, history)| (id.clone(), read(history, outcome, now)))
+        .collect();
+    let statement = state(&entries, &outcomes).map_err(NoAccounts::NoOutcome)?;
+
+    let mut measures = Vec::new();
+    for (id, item) in items.in_use() {
+        let Definition::Measure(item) = &item.definition else { continue };
+        if item.of != *by {
+            continue;
+        }
+        let measured = match &item.measure {
+            Measure::Ratio { over, under } => Measured::Ratio(measure(&statement, over, under)),
+            Measure::Verdict { judged, good } => Measured::Verdicts(
+                histories
+                    .iter()
+                    .filter_map(|(id, history)| {
+                        judge(history, judged, good, now).map(|is_good| (id.clone(), is_good))
+                    })
+                    .collect(),
+            ),
+        };
+        measures.push((used(id), measured));
+    }
+    Ok(Accounts {
+        object: used(&outcome.of),
+        outcome: used(by),
+        entries,
+        outcomes,
+        statement,
+        measures,
+    })
+}

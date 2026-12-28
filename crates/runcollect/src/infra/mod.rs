@@ -7,13 +7,18 @@
 //! External formats and errors are translated at this boundary so that
 //! `runcollect-core` never sees raw I/O types or external error formats.
 
+pub mod accounts_view;
 pub mod clock;
 pub mod dto;
 pub mod event_store;
+pub mod fact_source;
+pub mod fact_store;
 pub mod git_source;
+pub mod item_file;
 pub mod snapshot_sink;
 pub mod token_source;
 
+pub use accounts_view::format_accounts_json;
 pub use clock::{FixedClock, SystemClock};
 pub use dto::{
     AccountSummaryDto, BUNDLE_FILE_NAME, BUNDLE_VERSION, DoctorReportDto, InfraError,
@@ -25,11 +30,14 @@ pub use dto::{
     format_unix_rfc3339, read_bundle, write_bundle,
 };
 pub use event_store::JsonlEventStore;
+pub use fact_source::{OutsideSource, read_ledgers};
+pub use fact_store::JsonlFactStore;
 pub use git_source::{
     DEFAULT_FALLBACK_WINDOW_SECS, DEFAULT_REWORK_WINDOW_DAYS, GitCliSource, GitRepo,
     build_work_units, build_work_units_with_ci, build_work_units_with_options, parse_gh_runs_json,
     parse_git_log, parse_remote_slug, read_repo_list,
 };
+pub use item_file::{parse_items, read_items};
 pub use snapshot_sink::FileSnapshotSink;
 pub use token_source::{JsonlTokenSource, parse_price_table, parse_rfc3339_unix, read_price_table};
 

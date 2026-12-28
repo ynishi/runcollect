@@ -27,6 +27,7 @@
 
 use std::fmt;
 
+use crate::fact::{FactBook, Intake, Taken};
 use crate::domain::{
     ClearedSnapshot, CollectedFacts, DoctorReport, DomainError, OverallReport, ProcessEvent,
     ProcessEventKind, ProcessTimeline, PublicSnapshot, RepoName, RepoView, RepoWork,
@@ -50,6 +51,8 @@ pub enum AppError {
     EventStore(String),
     /// The public snapshot sink port failed.
     SnapshotSink(String),
+    /// The store of the facts that were taken in failed.
+    FactStore(String),
 }
 
 impl fmt::Display for AppError {
@@ -60,6 +63,7 @@ impl fmt::Display for AppError {
             AppError::GitSource(msg) => write!(f, "git source error: {msg}"),
             AppError::EventStore(msg) => write!(f, "event store error: {msg}"),
             AppError::SnapshotSink(msg) => write!(f, "snapshot sink error: {msg}"),
+            AppError::FactStore(msg) => write!(f, "fact store error: {msg}"),
         }
     }
 }
@@ -99,6 +103,24 @@ pub trait TokenSource {
 pub trait GitSource {
     /// Read the normalized work units of each target repository.
     fn read_repos(&self) -> Result<Vec<RepoWork>, AppError>;
+}
+
+/// Port for asking the outside what is so.
+#[effect]
+pub trait FactSource {
+    /// Ask every stream once. `book` has what was heard before, so that what is
+    /// fixed and held need not be asked for again. An answer that breaks off is
+    /// an error, never a shorter answer.
+    fn ask(&self, book: &FactBook) -> Result<Vec<Intake>, AppError>;
+}
+
+/// Port for keeping what was taken in.
+#[effect]
+pub trait FactStore {
+    /// Every intake that was kept, in the order it was kept.
+    fn read(&self) -> Result<Vec<Intake>, AppError>;
+    /// Keep one more. It is kept whole or not at all.
+    fn append(&mut self, intake: &Intake) -> Result<(), AppError>;
 }
 
 /// Port for reading and appending timestamped process events.
@@ -232,4 +254,29 @@ pub fn diagnose_repo(view: &RepoView) -> DoctorReport
     with {}
 {
     build_doctor_report(view.ledger())
+}
+
+/// The book that `intakes` make, in their order.
+pub fn book_of(intakes: Vec<Intake>) -> FactBook
+    with {}
+{
+    let mut book = FactBook::default();
+    for intake in intakes {
+        book.take(intake);
+    }
+    book
+}
+
+/// Ask the outside, and keep what is new. Gives what came of each stream.
+pub fn take_in() -> Result<Vec<Taken>, AppError>
+    with { FactSource, mut FactStore }
+{
+    let mut book = book_of(FactStore::read()?);
+    let mut all = Vec::new();
+    for intake in FactSource::ask(&book)? {
+        let taken = book.take(intake);
+        FactStore::append(&taken.added)?;
+        all.push(taken);
+    }
+    Ok(all)
 }

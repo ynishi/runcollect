@@ -11,22 +11,27 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use runcollect::accounts::draw_up;
 use runcollect::app::{
-    Clock, EventStore, collect, diagnose, diagnose_repo, export_runchart, publish_snapshot,
-    record_event,
+    Clock, EventStore, FactStore, book_of, collect, diagnose, diagnose_repo, export_runchart,
+    publish_snapshot, record_event, take_in,
 };
 use runcollect::domain::{
     CollectedFacts, ProcessEventKind, RepoName, build_process_timeline, new_process_timeline,
     new_repo_name, select_repo,
 };
+use runcollect::entry::MoveBook;
 use runcollect::infra::{
     DEFAULT_FALLBACK_WINDOW_SECS, DEFAULT_REWORK_WINDOW_DAYS, FileSnapshotSink, FixedClock,
-    GitCliSource, GitRepo, JsonlEventStore, JsonlTokenSource, SystemClock, format_doctor_json,
-    format_event_json, format_overall_doctor_json, format_runchart_jsonl, read_bundle,
-    read_price_table, read_repo_list, write_bundle,
+    GitCliSource, GitRepo, JsonlEventStore, JsonlFactStore, JsonlTokenSource, OutsideSource,
+    SystemClock, format_accounts_json, format_doctor_json, format_event_json,
+    format_overall_doctor_json, format_runchart_jsonl, read_bundle, read_items, read_price_table,
+    read_repo_list, write_bundle,
 };
+use runcollect::item::ItemId;
+use runcollect::object::At;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -111,6 +116,36 @@ enum Commands {
     Event {
         #[command(subcommand)]
         command: EventCommands,
+    },
+    /// Take in what git, GitHub and the ledgers say, and keep it.
+    Intake {
+        /// Path to the JSON Lines file the facts are kept in.
+        #[arg(long)]
+        facts: PathBuf,
+        /// Path to a JSON list of repositories.
+        #[arg(long)]
+        repos: PathBuf,
+        /// Path to a `tokenprobe` JSONL ledger file; may be repeated.
+        #[arg(long = "ledger")]
+        ledgers: Vec<PathBuf>,
+    },
+    /// Draw up the accounts from the facts that were taken in, as JSON.
+    Accounts {
+        /// Path to the JSON Lines file the facts are kept in.
+        #[arg(long)]
+        facts: PathBuf,
+        /// Path to the JSON file of the management items.
+        #[arg(long)]
+        items: PathBuf,
+        /// The id of the outcome item to read them by.
+        #[arg(long)]
+        by: String,
+        /// Optional path to a JSON model price table, for the calls with no cost.
+        #[arg(long)]
+        prices: Option<PathBuf>,
+        /// Unix time to draw them up as of; now if omitted.
+        #[arg(long)]
+        at: Option<u64>,
     },
     /// Diagnose the attribution coverage of a bundle.
     Doctor {
@@ -307,6 +342,47 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Intake {
+            facts,
+            repos,
+            ledgers,
+        } => {
+            let repos = read_repo_list(&repos)?;
+            let source = OutsideSource::new(repos, ledgers, At(SystemClock.now_unix()));
+            let mut store = JsonlFactStore::new(&facts);
+            let taken = take_in(&source, &mut store).context("failed to take the facts in")?;
+            for of in taken {
+                eprintln!(
+                    "{:?}: {} new, {} changed, {} as before, {} in conflict",
+                    of.added.stream,
+                    of.new,
+                    of.versions,
+                    of.same,
+                    of.conflicts.len()
+                );
+                for conflict in of.conflicts {
+                    eprintln!("  conflict, not taken in: {conflict:?}");
+                }
+            }
+            Ok(())
+        }
+        Commands::Accounts {
+            facts,
+            items,
+            by,
+            prices,
+            at,
+        } => {
+            let now = At(at.unwrap_or_else(|| SystemClock.now_unix()));
+            let book = book_of(JsonlFactStore::new(&facts).read()?).as_of(now);
+            let items = read_items(&items)?;
+            let prices = prices.as_deref().map(read_price_table).transpose()?;
+            let moves = MoveBook::default();
+            let accounts = draw_up(&book, &items, &ItemId(by), &moves, prices.as_ref(), now)
+                .map_err(|why| anyhow!("no accounts: {why:?}"))?;
+            print!("{}", format_accounts_json(&accounts)?);
+            Ok(())
+        }
         Commands::Doctor {
             input_dir,
             repo_name,

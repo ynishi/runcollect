@@ -118,6 +118,25 @@
 //! - The cost of a `trials` entry is `null` when any of its rows has none, or it
 //!   has no row.
 //!
+//! # Management accounting
+//!
+//! Beside `collect`, which gives each row to a work unit, two commands keep facts
+//! and draw up accounts from them:
+//!
+//! ```text
+//! git, gh, ledgers ──intake──> facts.jsonl ──┐
+//! items.json (what counts, registered) ──────┴──accounts──> object × account × state
+//! ```
+//!
+//! - `intake` asks the outside and adds what is new to the file
+//!   ([`infra::fact_store`], [`infra::fact_source`]). Asking twice adds nothing.
+//! - `accounts` reads that file alone. The same facts, items, prices and time give
+//!   the same accounts ([`accounts`]).
+//! - What an object, an outcome and a measure are is in the items file
+//!   ([`infra::item_file`]), not in the code. Objects are pull requests so far.
+//! - The tie `next_commit` holds only for sessions whose commits are all
+//!   recorded: where some are missing, calls go to a later one that is not theirs.
+//!
 //! # Command line
 //!
 //! The argument parser in `src/main.rs` is the source of truth for flags and

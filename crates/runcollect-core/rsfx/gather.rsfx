@@ -1,0 +1,304 @@
+//! From facts to what the accounting reads: the calls with their marks, the
+//! objects the marks lead to, and what happened to each object.
+//!
+//! ```text
+//! FactBook ──┬──> vouchers   every call, priced, with its marks
+//!            ├──> links      mark ──> objects
+//!            └──> histories  object ──> events
+//! ```
+//!
+//! It says which fact is about which object, and nothing of what counts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::entry::{Links, Mark, Voucher};
+use crate::fact::{Fact, FactBook, PullEnd, Stream};
+use crate::item::Tie;
+use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
+use crate::price::{PriceTable, row_cost_micros};
+
+/// What the accounting reads.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gathered {
+    /// Every call.
+    pub vouchers: Vec<Voucher>,
+    /// Where marks lead.
+    pub links: Links,
+    /// What happened to every object.
+    pub histories: Histories,
+}
+
+/// There are no facts yet to gather objects of this unit from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotGathered(pub Unit);
+
+/// The commits of the objects, and what is known of each.
+struct Commits<'a> {
+    /// The object of a commit, by repository and full hash.
+    object: BTreeMap<(&'a str, &'a str), ObjectId>,
+    /// When a commit of the default branch was made.
+    at: BTreeMap<(&'a str, &'a str), At>,
+}
+
+/// Gather the objects of `unit`. A call for which neither its source nor the
+/// `prices` give a cost has none.
+pub fn gather(
+    book: &FactBook,
+    unit: Unit,
+    prices: Option<&PriceTable>,
+) -> Result<Gathered, NotGathered>
+    with {}
+    ensures result.is_ok() == (unit == Unit::PullRequest)
+    ensures result.as_ref().map_or(true, |made| {
+        made.vouchers.len()
+            == book.facts().filter(|fact| matches!(fact, Fact::Call { .. })).count()
+    })
+    ensures result.as_ref().map_or(true, |made| {
+        made.links.objects.values().flatten().all(|object| made.histories.contains_key(object))
+    })
+{
+    if unit != Unit::PullRequest {
+        return Err(NotGathered(unit));
+    }
+    let commits = commits_of_pulls(book);
+    let vouchers = vouchers(book, prices);
+    let links = links(book, &commits, &vouchers);
+    let histories = histories(book, &commits);
+    Ok(Gathered { vouchers, links, histories })
+}
+
+fn pull_id(repo: &str, number: u64) -> ObjectId
+    with {}
+{
+    ObjectId { repo: repo.to_string(), unit: Unit::PullRequest, key: number.to_string() }
+}
+
+/// The commits of every pull request, the one it was merged as included.
+fn commits_of_pulls(book: &FactBook) -> Commits<'_>
+    with {}
+{
+    let mut object = BTreeMap::new();
+    let mut at = BTreeMap::new();
+    for fact in book.facts() {
+        match fact {
+            Fact::Commit { repo, hash, at: made_at, .. } => {
+                at.insert((repo.as_str(), hash.as_str()), *made_at);
+            }
+            Fact::Pull { repo, number, commits, end, .. } => {
+                for hash in commits {
+                    object.insert((repo.as_str(), hash.as_str()), pull_id(repo, *number));
+                }
+                if let PullEnd::Merged { commit, .. } = end {
+                    object.insert((repo.as_str(), commit.as_str()), pull_id(repo, *number));
+                }
+            }
+            _ => {}
+        }
+    }
+    Commits { object, at }
+}
+
+/// Every call with its marks, and the mark of the next commit of its session.
+fn vouchers(book: &FactBook, prices: Option<&PriceTable>) -> Vec<Voucher>
+    with {}
+{
+    let mut made: BTreeMap<&str, Vec<(At, &str)>> = BTreeMap::new();
+    for fact in book.facts() {
+        if let Fact::SessionCommit { session, commit, at } = fact {
+            made.entry(session).or_default().push((*at, commit));
+        }
+    }
+    for commits in made.values_mut() {
+        commits.sort_unstable();
+    }
+    let mut vouchers = Vec::new();
+    for fact in book.facts() {
+        if let Fact::Call { call, at, session, model, tokens, written_cost, account, marks } = fact {
+            let price = prices.and_then(|table| table.lookup(model));
+            let next = made.get(session.as_str()).and_then(|commits| {
+                commits.get(commits.partition_point(|(made_at, _)| made_at < at))
+            });
+            let mut marks = marks.clone();
+            marks.extend(next.map(|(_, commit)| Mark {
+                tie: Tie::NextCommit,
+                repo: String::new(),
+                key: (*commit).to_string(),
+            }));
+            vouchers.push(Voucher {
+                call: call.clone(),
+                at: *at,
+                account: account.clone(),
+                cost_micros: row_cost_micros(*written_cost, tokens.as_ref(), price),
+                marks,
+            });
+        }
+    }
+    vouchers
+}
+
+/// The objects the marks of the calls lead to.
+fn links(book: &FactBook, commits: &Commits<'_>, vouchers: &[Voucher]) -> Links
+    with {}
+{
+    let mut objects: BTreeMap<Mark, BTreeSet<ObjectId>> = BTreeMap::new();
+    for fact in book.facts() {
+        if let Fact::Pull { repo, number, closes, .. } = fact {
+            let id = pull_id(repo, *number);
+            let by_number = |tie, number: u64| Mark {
+                tie,
+                repo: repo.clone(),
+                key: number.to_string(),
+            };
+            objects.entry(by_number(Tie::PullRequest, *number)).or_default().insert(id.clone());
+            for issue in closes {
+                objects.entry(by_number(Tie::Issue, *issue)).or_default().insert(id.clone());
+            }
+        }
+    }
+    // A mark most often gives a short hash: every commit that begins with it.
+    let mut by_hash: Vec<(&str, &ObjectId)> =
+        commits.object.iter().map(|((_, hash), object)| (*hash, object)).collect();
+    by_hash.sort_unstable();
+    let given: BTreeSet<&Mark> = vouchers
+        .iter()
+        .flat_map(|voucher| &voucher.marks)
+        .filter(|mark| matches!(mark.tie, Tie::Commit | Tie::NextCommit) && !mark.key.is_empty())
+        .collect();
+    for mark in given {
+        let from = by_hash.partition_point(|(hash, _)| *hash < mark.key.as_str());
+        let found: BTreeSet<ObjectId> = by_hash[from..]
+            .iter()
+            .take_while(|(hash, _)| hash.starts_with(&mark.key))
+            .map(|(_, object)| (*object).clone())
+            .collect();
+        if !found.is_empty() {
+            objects.insert(mark.clone(), found);
+        }
+    }
+    Links { objects, heard_until: heard_of_all(book) }
+}
+
+/// The moment up to which every repository was heard.
+fn heard_of_all(book: &FactBook) -> At
+    with {}
+{
+    let repos: BTreeSet<&str> = book
+        .facts()
+        .filter_map(|fact| match fact {
+            Fact::Pull { repo, .. } | Fact::Commit { repo, .. } => Some(repo.as_str()),
+            _ => None,
+        })
+        .collect();
+    repos.into_iter().map(|repo| heard_of(book, repo)).min().unwrap_or(At(0))
+}
+
+/// The moment up to which all of a repository was heard: the earliest of its
+/// streams, and the beginning when one was never asked.
+fn heard_of(book: &FactBook, repo: &str) -> At
+    with {}
+{
+    let repo = repo.to_string();
+    [Stream::Commits(repo.clone()), Stream::Pulls(repo.clone()), Stream::Checks(repo)]
+        .iter()
+        .map(|stream| book.heard_until(stream).unwrap_or(At(0)))
+        .min()
+        .unwrap_or(At(0))
+}
+
+/// The checks of a commit together: when the first of them began, and whether
+/// all that have a verdict passed. Only the first attempt of a run is looked at.
+type ChecksOfCommit = (At, bool);
+
+/// What happened to every pull request.
+fn histories(book: &FactBook, commits: &Commits<'_>) -> Histories
+    with {}
+{
+    let mut events: BTreeMap<ObjectId, Vec<Event>> = BTreeMap::new();
+    let mut lines: BTreeMap<ObjectId, u64> = BTreeMap::new();
+    let mut checks: BTreeMap<(&str, &str), BTreeMap<&str, ChecksOfCommit>> = BTreeMap::new();
+    let mut reverts: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for fact in book.facts() {
+        match fact {
+            Fact::Checked { repo, attempt: 1, branch, commit, at, passed, .. } => {
+                let of = checks.entry((repo, branch)).or_default();
+                let seen = of.entry(commit).or_insert((*at, *passed));
+                *seen = (seen.0.min(*at), seen.1 && *passed);
+            }
+            Fact::Reverted { repo, by, of } => {
+                reverts.insert((repo, by), of);
+            }
+            _ => {}
+        }
+    }
+    let object_of = |repo: &str, hash: &str| commits.object.get(&(repo, hash)).cloned();
+    let made_at = |repo: &str, hash: &str| commits.at.get(&(repo, hash)).copied();
+    let simple = |at: At, kind: EventKind| Event { at, kind, lines: 0, by: None };
+
+    for fact in book.facts() {
+        match fact {
+            Fact::Pull { repo, number, opened_at, branch, end, .. } => {
+                let of = events.entry(pull_id(repo, *number)).or_default();
+                of.push(simple(*opened_at, EventKind::Opened));
+                let ended_at = match end {
+                    PullEnd::Open => None,
+                    PullEnd::Merged { at, .. } => {
+                        of.push(simple(*at, EventKind::Merged));
+                        Some(*at)
+                    }
+                    PullEnd::Closed { at } => {
+                        of.push(simple(*at, EventKind::Closed));
+                        Some(*at)
+                    }
+                };
+                for (at, passed) in checks.get(&(repo, branch)).into_iter().flat_map(BTreeMap::values) {
+                    // A branch name can be used again after the pull request ended.
+                    if ended_at.is_none_or(|ended_at| *at <= ended_at) {
+                        let kind =
+                            if *passed { EventKind::ChecksPassed } else { EventKind::ChecksFailed };
+                        of.push(simple(*at, kind));
+                    }
+                }
+            }
+            Fact::Commit { repo, hash, lines_written, .. } => {
+                if let Some(object) = object_of(repo, hash) {
+                    let sum = lines.entry(object).or_default();
+                    *sum = sum.saturating_add(*lines_written);
+                }
+            }
+            Fact::LinesRemoved { repo, by, of, lines } => {
+                let cause = object_of(repo, by);
+                if let (Some(object), Some(at)) = (object_of(repo, of), made_at(repo, by))
+                    && cause.as_ref() != Some(&object)
+                {
+                    let removed =
+                        Event { at, kind: EventKind::LinesRemoved, lines: *lines, by: cause };
+                    events.entry(object).or_default().push(removed);
+                }
+            }
+            Fact::Reverted { repo, by, of } => {
+                let cause = object_of(repo, by);
+                let Some(at) = made_at(repo, by) else { continue };
+                if let Some(object) = object_of(repo, of) {
+                    let event = Event { at, kind: EventKind::Reverted, lines: 0, by: cause.clone() };
+                    events.entry(object).or_default().push(event);
+                }
+                // To take back what took something back is to put it in again.
+                if let Some(object) =
+                    reverts.get(&(repo.as_str(), of.as_str())).and_then(|first| object_of(repo, first))
+                {
+                    let event = Event { at, kind: EventKind::Restored, lines: 0, by: cause };
+                    events.entry(object).or_default().push(event);
+                }
+            }
+            Fact::Checked { .. } | Fact::Call { .. } | Fact::SessionCommit { .. } => {}
+        }
+    }
+    events
+        .into_iter()
+        .map(|(id, events)| {
+            let written = lines.get(&id).copied().unwrap_or(0);
+            let heard = heard_of(book, &id.repo);
+            (id, History::new(events, written, heard))
+        })
+        .collect()
+}

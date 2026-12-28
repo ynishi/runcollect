@@ -296,6 +296,13 @@ impl ItemBook {
             .and_then(|item| item.versions.last())
     }
 
+    /// The items in use with their current version, in the order of their ids.
+    pub fn in_use(&self) -> Vec<(&ItemId, &ItemVersion)>
+        ensures result.iter().all(|(id, version)| self.current(id) == Some(*version))
+    {
+        self.items.keys().filter_map(|id| Some((id, self.current(id)?))).collect()
+    }
+
     /// Register an item, or a new version of the one with that id. Gives the
     /// number of the version, from 1.
     pub fn register(&mut self, id: ItemId, version: ItemVersion) -> Result<usize, ItemRefused>
