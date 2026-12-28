@@ -77,25 +77,11 @@ format: it fails on code that was committed unformatted.
 What each recipe runs:
 
 - `just check` is green while working: it formats, then runs `gates`.
-- `just gates` writes nothing: `cargo fmt --check`, `just rsfx-check`, clippy with warnings denied,
-  the tests, the docs built with warnings denied, `cargo deny`, and
-  `just books-check`. `books-check` asks that the books are sound and in
-  form and that every finding's `issues` are each of the form `#<n>`. It does
-  not ask for approvals: an approved document is stale right after every edit
-  until a person approves it again, so a check on that would be red during
-  ordinary work. It does not fail on a file that no verification names yet; it
-  lists the file as a warning, and `just books-gate` is where a change to such a
-  file is stopped.
-- `just books-gate` is what a branch owes before a hand-over: it is tied to
-  approved documents and to an open issue ([BOOKS.md](BOOKS.md#the-books) says
-  how), and a changed file that no verification names stops it. It reads the
-  issues with `gh`, which must be installed and authenticated
-  (`gh auth status`); with no `gh` it fails and does not skip.
-- `just ci` is `gates`, then `books-gate`. It is what CI runs.
+- `just gates` writes nothing: `cargo fmt --check`, `just rsfx-check`, clippy
+  with warnings denied, the tests, the docs built with warnings denied, and
+  `cargo deny`.
+- `just ci` is `gates`. It is what CI runs.
 - `just pre-push` is `branch-check`, `commit-msg-check`, then `ci`.
-
-The whyshelf version is pinned once, as `whyshelf_version` in the `Justfile`;
-the recipes refuse any other version and CI installs that one.
 
 Report what was actually run; "I did not verify X" is a usable report, a green
 claim resting on a recipe nobody ran is not.
@@ -132,10 +118,8 @@ disagree the code wins, and after that the doc comment: a comment contradicting
 an issue is a finding about the issue. `just check` builds the docs with
 warnings denied, so a broken link fails it.
 
-The reasons are kept apart from it: what was found, what is required, what was
-decided and how it is checked are whyshelf documents under `books/`, declared
-in `.whyshelf/books.toml`. The rustdoc states the contract as it is; a book
-states why. [BOOKS.md](BOOKS.md#the-books) says how a change goes through them.
+Issues capture the problem, alternatives, and scope; rustdoc states the current
+contract, invariants, and rationale that outlive a single change.
 
 What goes where:
 
@@ -202,14 +186,8 @@ cost. This is where the reasoning lives.>
 Verified: <the recipes actually run, and their outcome>
 
 Refs #<issue>
-
-Whyshelf-Within: <doc>, <doc>
 ```
 
-- The `Whyshelf-Within` line names the documents the change is within. It is the
-  last paragraph of the message, alone, because git reads a trailer only there
-  and `books-gate` fails on a line git does not read. It is left out only where
-  [BOOKS.md](BOOKS.md#the-books) says no document is needed.
 - No AI attribution of any kind — no `Co-Authored-By`, no "Generated with", no
   `Signed-off-by`. `just commit-msg-check` looks for them.
 - What you write is committed formatted. When `cargo fmt --all` also changes
@@ -233,18 +211,13 @@ takes it.
 If you develop here with a coding agent, the loop that works is:
 
 ```text
-issue -> just worktree-new -> intake: write the documents
-      -> maintainer approves F, REQ, DEC
-      -> implement
-      -> name the files in V -> just check, whyshelf stale is empty
-      -> maintainer approves V
+issue -> just worktree-new
+      -> implement -> just check
       -> review locally
       -> commit
       -> git fetch origin -> just pre-push
       -> write the PR body to a file -> hand over push/PR
 ```
-
-The stages with the documents are described in [BOOKS.md](BOOKS.md#the-books).
 
 Review the change locally before it goes up, by a person or by an AI agent —
 whichever you have. Three questions are worth asking of every diff: does it do

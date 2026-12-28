@@ -24,8 +24,9 @@ use std::fmt;
 use crate::domain::{
     AttributionLedger, ClearedSnapshot, DoctorReport, DomainError, ProcessEvent, ProcessEventKind,
     ProcessTimeline, PublicSnapshot, RunchartJudgement, RunchartTrial, UnattributedRow, WorkUnit,
-    attribute_row, build_doctor_report, build_public_snapshot, clear_for_public,
-    new_attribution_ledger, new_process_event, to_runchart_judgements, to_runchart_trials,
+    attribute_row_with_lookback, build_doctor_report, build_public_snapshot, clear_for_public,
+    new_attribution_ledger, new_process_event, refine_work_unit_start_from_ledger,
+    to_runchart_judgements, to_runchart_trials,
 };
 
 /// Typed errors returned by application ports and use cases.
@@ -134,12 +135,19 @@ pub struct RunchartExport {
 pub fn collect(fallback_window_secs: u64) -> Result<CollectedFacts, AppError>
     with { TokenSource, GitSource }
 {
-    let work_units = GitSource::read_work_units()?;
+    let mut work_units = GitSource::read_work_units()?;
     let rows = TokenSource::read_rows()?;
     let mut ledger = new_attribution_ledger();
     for row in rows {
-        attribute_row(&mut ledger, row, &work_units, fallback_window_secs);
+        attribute_row_with_lookback(
+            &mut ledger,
+            row,
+            &work_units,
+            fallback_window_secs,
+            fallback_window_secs,
+        );
     }
+    refine_work_unit_start_from_ledger(&mut work_units, &ledger);
     Ok(CollectedFacts { work_units, ledger })
 }
 

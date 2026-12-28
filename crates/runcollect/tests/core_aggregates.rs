@@ -8,7 +8,7 @@ use runcollect::domain::{
     attribute_row_with_lookback, build_process_timeline, build_public_snapshot, check_conservation,
     clear_for_public, compute_lead_time, into_public_snapshot, lead_time_secs,
     new_attribution_ledger, new_process_event, new_process_timeline, new_work_unit,
-    new_work_unit_id, record_rework,
+    new_work_unit_id, record_rework, refine_work_unit_start_from_ledger,
 };
 
 struct FixedClock(u64);
@@ -720,4 +720,111 @@ fn app_use_cases_collect_export_record_event_and_diagnose() {
     assert_eq!(snap.trials[0].lead_time_secs, 1_000);
     assert_eq!(snap.trials[0].allocated_tokens, 1_000);
     assert_eq!(snap.trials[0].allocated_cost_micros, 3_000);
+}
+
+#[test]
+fn lookback_attributes_to_nearest_subsequent_commit_and_refines_lead_time() {
+    let id1 =
+        new_work_unit_id("ynishi/runcollect".to_string(), "c111111".to_string()).expect("valid id");
+    let id2 =
+        new_work_unit_id("ynishi/runcollect".to_string(), "c222222".to_string()).expect("valid id");
+    let id_multi =
+        new_work_unit_id("ynishi/runcollect".to_string(), "pr#99".to_string()).expect("valid id");
+
+    // Deliberately pass work units out of chronological order to verify nearest-end selection.
+    let mut units = vec![
+        new_work_unit(id2, vec!["c222222".to_string()], 5_000, Some(5_000), true),
+        new_work_unit(id1, vec!["c111111".to_string()], 2_000, Some(2_000), true),
+        new_work_unit(
+            id_multi,
+            vec!["m1".to_string(), "m2".to_string()],
+            8_000,
+            Some(9_000),
+            true,
+        ),
+    ];
+
+    let mut ledger = new_attribution_ledger();
+    // Call at 1_500 is before both c111111 (2_000) and c222222 (5_000); must pick nearest (c111111).
+    attribute_row_with_lookback(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "call-1".to_string(),
+            account: "work/feat".to_string(),
+            model: "m1".to_string(),
+            tokens: 100,
+            cost_micros: 300,
+            explicit_work_unit: None,
+            timestamp: 1_500,
+        },
+        &units,
+        14_400,
+        14_400,
+    );
+    // Call at 3_200 is between c111111 (2_000) and c222222 (5_000); must pick c222222.
+    attribute_row_with_lookback(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "call-2".to_string(),
+            account: "work/feat".to_string(),
+            model: "m1".to_string(),
+            tokens: 200,
+            cost_micros: 600,
+            explicit_work_unit: None,
+            timestamp: 3_200,
+        },
+        &units,
+        14_400,
+        14_400,
+    );
+    // Later call at 4_500 also belongs to c222222.
+    attribute_row_with_lookback(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "call-3".to_string(),
+            account: "work/feat".to_string(),
+            model: "m1".to_string(),
+            tokens: 150,
+            cost_micros: 450,
+            explicit_work_unit: None,
+            timestamp: 4_500,
+        },
+        &units,
+        14_400,
+        14_400,
+    );
+    // Explicit tag after merge on c111111 must not break merged_at >= started_at.
+    attribute_row_with_lookback(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "call-after".to_string(),
+            account: "work/feat".to_string(),
+            model: "m1".to_string(),
+            tokens: 50,
+            cost_micros: 150,
+            explicit_work_unit: Some("c111111".to_string()),
+            timestamp: 2_500,
+        },
+        &units,
+        14_400,
+        14_400,
+    );
+
+    assert_eq!(ledger.rows[0].work_unit_key.as_deref(), Some("c111111"));
+    assert_eq!(ledger.rows[1].work_unit_key.as_deref(), Some("c222222"));
+    assert_eq!(ledger.rows[2].work_unit_key.as_deref(), Some("c222222"));
+    assert_eq!(ledger.rows[3].work_unit_key.as_deref(), Some("c111111"));
+    assert!(check_conservation(&ledger, 500, 1_500));
+
+    refine_work_unit_start_from_ledger(&mut units, &ledger);
+
+    // c222222 refined to earliest attributed row (3_200) -> lead_time = 1_800.
+    assert_eq!(units[0].started_at, 3_200);
+    assert_eq!(lead_time_secs(&units[0]), Some(1_800));
+    // c111111 refined to 1_500 -> lead_time = 500.
+    assert_eq!(units[1].started_at, 1_500);
+    assert_eq!(lead_time_secs(&units[1]), Some(500));
+    // Multi-commit pr#99 untouched.
+    assert_eq!(units[2].started_at, 8_000);
+    assert_eq!(lead_time_secs(&units[2]), Some(1_000));
 }

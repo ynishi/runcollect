@@ -1,12 +1,130 @@
 //! JSONL adapter implementing [`runcollect_core::app::TokenSource`].
 
-use std::fs::File;
+use std::collections::HashMap;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use runcollect_core::app::{AppError, TokenSource};
 use runcollect_core::domain::UnattributedRow;
+use serde::Deserialize;
 use serde_json::{Map, Value};
+
+/// Per-1M-token USD pricing rates for a single model.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+pub struct ModelPrice {
+    /// USD per 1M input tokens.
+    #[serde(default)]
+    pub input: f64,
+    /// USD per 1M output tokens.
+    #[serde(default)]
+    pub output: f64,
+    /// USD per 1M cache-read tokens.
+    #[serde(default)]
+    pub cache_read: f64,
+    /// USD per 1M cache-write tokens.
+    #[serde(default)]
+    pub cache_write: f64,
+}
+
+impl ModelPrice {
+    /// Estimate integer micro-USD cost from token breakdown counts.
+    ///
+    /// Because rates are expressed in USD per 1M tokens, `tokens * rate`
+    /// directly yields micro-USD (`1 USD = 1_000_000 micros`).
+    pub fn estimate_cost_micros(
+        &self,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+    ) -> u64 {
+        let total = (input as f64) * self.input
+            + (output as f64) * self.output
+            + (cache_read as f64) * self.cache_read
+            + (cache_write as f64) * self.cache_write;
+        if total.is_finite() && total >= 0.0 {
+            total.round() as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Lookup table mapping model identifiers to per-1M-token USD prices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PriceTable {
+    models: HashMap<String, ModelPrice>,
+}
+
+impl PriceTable {
+    /// Create a [`PriceTable`] from an explicit map of model identifiers to rates.
+    pub fn new(models: HashMap<String, ModelPrice>) -> Self {
+        Self { models }
+    }
+
+    /// Parse a JSON price table accepting either
+    /// `{"models": {"<model>": {...}}}` or a top-level `{"<model>": {...}}` map.
+    pub fn from_json_str(json: &str) -> Result<Self, AppError> {
+        let value: Value = serde_json::from_str(json)
+            .map_err(|err| AppError::TokenSource(format!("invalid price table JSON: {err}")))?;
+        let Some(obj) = value.as_object() else {
+            return Err(AppError::TokenSource(
+                "price table JSON must be an object".to_string(),
+            ));
+        };
+        if let Some(models_val) = obj.get("models")
+            && models_val.is_object()
+            && let Ok(models) =
+                serde_json::from_value::<HashMap<String, ModelPrice>>(models_val.clone())
+        {
+            return Ok(Self { models });
+        }
+        let models =
+            serde_json::from_value::<HashMap<String, ModelPrice>>(value).map_err(|err| {
+                AppError::TokenSource(format!("invalid model entries in price table: {err}"))
+            })?;
+        Ok(Self { models })
+    }
+
+    /// Load a [`PriceTable`] from a JSON file on disk.
+    pub fn from_file(path: &Path) -> Result<Self, AppError> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            AppError::TokenSource(format!(
+                "failed to read price table {}: {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_json_str(&raw)
+    }
+
+    /// Look up pricing for `model`, trying exact match first and falling back
+    /// to the longest matching prefix key for versioned model identifiers.
+    pub fn lookup(&self, model: &str) -> Option<&ModelPrice> {
+        if let Some(price) = self.models.get(model) {
+            return Some(price);
+        }
+        self.models
+            .iter()
+            .filter(|(key, _)| !key.is_empty() && model.starts_with(key.as_str()))
+            .max_by_key(|(key, _)| key.len())
+            .map(|(_, price)| price)
+    }
+
+    /// Estimate micro-USD cost for `model` and token breakdown, returning `None`
+    /// when `model` is not found in the table.
+    pub fn estimate_cost_micros(
+        &self,
+        model: &str,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+    ) -> Option<u64> {
+        self.lookup(model)
+            .map(|price| price.estimate_cost_micros(input, output, cache_read, cache_write))
+    }
+}
 
 /// Reads `tokenprobe`-style JSONL ledger entries into linear [`UnattributedRow`]s.
 ///
@@ -18,6 +136,7 @@ use serde_json::{Map, Value};
 pub struct JsonlTokenSource {
     path: Option<PathBuf>,
     repo_prefix: Option<String>,
+    prices: Option<PriceTable>,
 }
 
 impl JsonlTokenSource {
@@ -26,6 +145,7 @@ impl JsonlTokenSource {
         Self {
             path,
             repo_prefix: None,
+            prices: None,
         }
     }
 
@@ -36,6 +156,13 @@ impl JsonlTokenSource {
         if !repo.trim().is_empty() {
             self.repo_prefix = Some(repo);
         }
+        self
+    }
+
+    /// Configure an optional [`PriceTable`] used as a fallback to estimate
+    /// micro-USD cost when a ledger row reports no cost (`0`).
+    pub fn with_prices(mut self, prices: PriceTable) -> Self {
+        self.prices = Some(prices);
         self
     }
 }
@@ -199,6 +326,17 @@ fn parse_account(obj: &Map<String, Value>) -> String {
     match obj.get("account") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Object(map)) => {
+            if let Some(arr) = map.get("path").and_then(Value::as_array) {
+                let segments: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !segments.is_empty() {
+                    return segments.join("/");
+                }
+            }
             if map.contains_key("unlabelled") {
                 return "unlabelled".to_string();
             }
@@ -218,27 +356,69 @@ fn parse_account(obj: &Map<String, Value>) -> String {
     }
 }
 
-fn parse_tokens(obj: &Map<String, Value>) -> u64 {
+struct TokenBreakdown {
+    total: u64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+fn parse_token_breakdown(obj: &Map<String, Value>) -> TokenBreakdown {
     match obj.get("tokens") {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::Object(map)) => {
-            let mut total: u64 = 0;
-            for key in ["input", "output", "cache_read", "cache_write"] {
-                if let Some(n) = map.get(key).and_then(Value::as_u64) {
-                    total = total.saturating_add(n);
-                }
+        Some(Value::Number(n)) => {
+            let total = n.as_u64().unwrap_or(0);
+            TokenBreakdown {
+                total,
+                input: total,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
             }
-            total
         }
-        _ => obj
-            .get("input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .saturating_add(
-                obj.get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            ),
+        Some(Value::Object(map)) => {
+            let input = map.get("input").and_then(Value::as_u64).unwrap_or(0);
+            let output = map.get("output").and_then(Value::as_u64).unwrap_or(0);
+            let cache_read = map.get("cache_read").and_then(Value::as_u64).unwrap_or(0);
+            let cache_write = map.get("cache_write").and_then(Value::as_u64).unwrap_or(0);
+            let total = input
+                .saturating_add(output)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
+            TokenBreakdown {
+                total,
+                input,
+                output,
+                cache_read,
+                cache_write,
+            }
+        }
+        _ => {
+            let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let output = obj
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = obj
+                .get("cache_read_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_write = obj
+                .get("cache_write_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = input
+                .saturating_add(output)
+                .saturating_add(cache_read)
+                .saturating_add(cache_write);
+            TokenBreakdown {
+                total,
+                input,
+                output,
+                cache_read,
+                cache_write,
+            }
+        }
     }
 }
 
@@ -342,8 +522,21 @@ impl TokenSource for JsonlTokenSource {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let tokens = parse_tokens(obj);
-            let cost_micros = parse_cost_micros(obj);
+            let breakdown = parse_token_breakdown(obj);
+            let tokens = breakdown.total;
+            let mut cost_micros = parse_cost_micros(obj);
+            if cost_micros == 0
+                && let Some(ref prices) = self.prices
+                && let Some(estimated) = prices.estimate_cost_micros(
+                    &model,
+                    breakdown.input,
+                    breakdown.output,
+                    breakdown.cache_read,
+                    breakdown.cache_write,
+                )
+            {
+                cost_micros = estimated;
+            }
 
             let tags: Vec<String> = obj
                 .get("tags")

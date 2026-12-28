@@ -410,8 +410,10 @@ pub mod domain {
     ///
     /// Resolution order:
     /// 1. `ExplicitTag` if `explicit_work_unit` matches a known work unit key.
-    /// 2. `TimeWindowFallback` if `timestamp` falls within a work unit's
-    ///    `[started_at - fallback_lookback_secs, merged_at.unwrap_or(started_at + fallback_window_secs)]`.
+    /// 2. `TimeWindowFallback` choosing the nearest subsequent work unit (smallest
+    ///    window `end >= timestamp`) whose
+    ///    `[started_at - fallback_lookback_secs, merged_at.unwrap_or(started_at + fallback_window_secs)]`
+    ///    contains `timestamp`.
     /// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
     pub fn attribute_row_with_lookback(
         ledger: &mut AttributionLedger,
@@ -444,6 +446,7 @@ pub mod domain {
         }
 
         if matched_key.is_none() {
+            let mut best_end: Option<u64> = None;
             for wu in work_units {
                 let end = match wu.merged_at {
                     Some(m) => m,
@@ -451,9 +454,20 @@ pub mod domain {
                 };
                 let start = wu.started_at.saturating_sub(fallback_lookback_secs);
                 if timestamp >= start && timestamp <= end {
-                    matched_key = Some(wu.id.key.clone());
-                    method = AttributionMethod::TimeWindowFallback;
-                    break;
+                    let mut update = false;
+                    match best_end {
+                        None => update = true,
+                        Some(prev_end) => {
+                            if end < prev_end {
+                                update = true;
+                            }
+                        }
+                    }
+                    if update {
+                        best_end = Some(end);
+                        matched_key = Some(wu.id.key.clone());
+                        method = AttributionMethod::TimeWindowFallback;
+                    }
                 }
             }
         }
@@ -523,6 +537,7 @@ pub mod domain {
         }
 
         if matched_key.is_none() {
+            let mut best_end: Option<u64> = None;
             for wu in work_units {
                 let (start, end) = match wu.merged_at {
                     Some(m) if m == wu.started_at => {
@@ -535,9 +550,20 @@ pub mod domain {
                     ),
                 };
                 if timestamp >= start && timestamp <= end {
-                    matched_key = Some(wu.id.key.clone());
-                    method = AttributionMethod::TimeWindowFallback;
-                    break;
+                    let mut update = false;
+                    match best_end {
+                        None => update = true,
+                        Some(prev_end) => {
+                            if end < prev_end {
+                                update = true;
+                            }
+                        }
+                    }
+                    if update {
+                        best_end = Some(end);
+                        matched_key = Some(wu.id.key.clone());
+                        method = AttributionMethod::TimeWindowFallback;
+                    }
                 }
             }
         }
@@ -565,6 +591,46 @@ pub mod domain {
             method,
             timestamp,
         });
+    }
+
+    /// Refine `started_at` for single-timestamp work units (`merged_at == Some(started_at)`)
+    /// using the earliest attributed ledger row timestamp (`<= merged_at`) for each work unit.
+    ///
+    /// Preserves the `merged_at >= started_at` invariant and leaves multi-commit or
+    /// unmerged work units untouched.
+    pub fn refine_work_unit_start_from_ledger(units: &mut [WorkUnit], ledger: &AttributionLedger) {
+        for wu in units.iter_mut() {
+            let merged_at = match wu.merged_at {
+                Some(m) => m,
+                None => continue,
+            };
+            if wu.started_at != merged_at {
+                continue;
+            }
+            let mut earliest: Option<u64> = None;
+            for row in &ledger.rows {
+                match row.method {
+                    AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {}
+                    AttributionMethod::Unallocated => continue,
+                }
+                if row.work_unit_key.as_deref() != Some(wu.id.key.as_str()) {
+                    continue;
+                }
+                if row.timestamp <= merged_at {
+                    match earliest {
+                        None => earliest = Some(row.timestamp),
+                        Some(prev) => {
+                            if row.timestamp < prev {
+                                earliest = Some(row.timestamp);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ts) = earliest {
+                wu.started_at = ts;
+            }
+        }
     }
 
     /// Verify that `allocated + unallocated` equals the expected input totals
@@ -1354,9 +1420,9 @@ pub mod app {
     use crate::domain::{
         AttributionLedger, ClearedSnapshot, DoctorReport, DomainError, ProcessEvent,
         ProcessEventKind, ProcessTimeline, PublicSnapshot, RunchartJudgement, RunchartTrial,
-        UnattributedRow, WorkUnit, attribute_row, build_doctor_report, build_public_snapshot,
-        clear_for_public, new_attribution_ledger, new_process_event, to_runchart_judgements,
-        to_runchart_trials,
+        UnattributedRow, WorkUnit, attribute_row_with_lookback, build_doctor_report,
+        build_public_snapshot, clear_for_public, new_attribution_ledger, new_process_event,
+        refine_work_unit_start_from_ledger, to_runchart_judgements, to_runchart_trials,
     };
 
     /// Typed errors returned by application ports and use cases.
@@ -1450,12 +1516,19 @@ pub mod app {
         __eff_GitSource: &dyn GitSource,
         __eff_TokenSource: &dyn TokenSource,
     ) -> Result<CollectedFacts, AppError> {
-        let work_units = __eff_GitSource.read_work_units()?;
+        let mut work_units = __eff_GitSource.read_work_units()?;
         let rows = __eff_TokenSource.read_rows()?;
         let mut ledger = new_attribution_ledger();
         for row in rows {
-            attribute_row(&mut ledger, row, &work_units, fallback_window_secs);
+            attribute_row_with_lookback(
+                &mut ledger,
+                row,
+                &work_units,
+                fallback_window_secs,
+                fallback_window_secs,
+            );
         }
+        refine_work_unit_start_from_ledger(&mut work_units, &ledger);
         Ok(CollectedFacts { work_units, ledger })
     }
 
