@@ -10,6 +10,14 @@
 //!     `RepoView`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`.
 //!   - [`work`]: the work units that a history and its CI runs give.
 //!   - [`price`]: the cost of a call.
+//! - Management accounting, not used by [`app`] yet: costs and events are
+//!   gathered on the same objects and read with registered items.
+//!   - [`object`]: what is counted, and what happened to it.
+//!   - [`item`]: what is an object, an outcome and a measure. Registered, not
+//!     written in the code.
+//!   - [`entry`]: every call, with its one place.
+//!   - [`outcome`]: what the history of an object comes to.
+//!   - [`statement`]: the costs beside the outcomes, and the measures.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -45,6 +53,33 @@ pub mod work;
 #[require_contracts]
 pub mod price;
 
+// Management accounting. The cost side (`entry`) and the outcome side
+// (`outcome`) do not know each other: they meet only in `statement`.
+#[allow_effects()]
+#[deps()]
+#[require_contracts]
+pub mod object;
+
+#[allow_effects()]
+#[deps(object)]
+#[require_contracts]
+pub mod item;
+
+#[allow_effects()]
+#[deps(object, item)]
+#[require_contracts]
+pub mod entry;
+
+#[allow_effects()]
+#[deps(object, item)]
+#[require_contracts]
+pub mod outcome;
+
+#[allow_effects()]
+#[deps(object, item, entry, outcome)]
+#[require_contracts]
+pub mod statement;
+
 #[allow_effects(TokenSource, GitSource, mut EventStore, mut SnapshotSink, Clock)]
 #[deps(domain)]
 pub mod app;
@@ -53,3 +88,8 @@ pub mod app;
 #[allow_effects(TokenSource, GitSource, Clock)]
 #[deps(domain, work, price, app)]
 pub mod properties;
+
+#[cfg(test)]
+#[allow_effects()]
+#[deps(object, item, entry, outcome, statement)]
+pub mod accounting_properties;

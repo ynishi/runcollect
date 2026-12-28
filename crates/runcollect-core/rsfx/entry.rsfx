@@ -1,0 +1,354 @@
+//! The cost side: every call is an entry, and has one place.
+//!
+//! ```text
+//! Voucher (a call, #[linear]) ──place──> Entry { place }
+//!   marks ──ties of the object item──> On(object) | Shared(objects) | Outside(why)
+//!   a move by hand, if one stands ───> before the marks
+//! ```
+//!
+//! A place is worked out again each time and kept nowhere, so a mark that comes
+//! late puts the call right. What a person moved is kept, as a [`Move`] in a
+//! [`MoveBook`], and is taken back by another record, never removed.
+//!
+//! Nothing here knows of outcomes.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::item::{ObjectItem, Tie};
+use crate::object::{At, ObjectId};
+
+/// The id of a call.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallId(pub String);
+
+/// What the money was used for, as the source of the call has it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Account(pub String);
+
+/// Something a call says of the work it was for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Mark {
+    /// What it can tie the call by.
+    pub tie: Tie,
+    /// The repository, by its id.
+    pub repo: String,
+    /// The number or the hash it gives.
+    pub key: String,
+}
+
+/// The objects each mark leads to, as far as was heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Links {
+    /// The objects of each mark.
+    pub objects: BTreeMap<Mark, BTreeSet<ObjectId>>,
+    /// Up to when it was asked which objects there are.
+    pub heard_until: At,
+}
+
+/// A call that has no place yet. It is given one exactly once.
+#[linear]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Voucher {
+    /// The call.
+    pub call: CallId,
+    /// When it was made.
+    pub at: At,
+    /// What it was used for, if that was said.
+    pub account: Option<Account>,
+    /// Its cost in micro-USD. `None` when nothing gives it, which is not `0`.
+    pub cost_micros: Option<u64>,
+    /// What it says of the work it was for.
+    pub marks: Vec<Mark>,
+}
+
+/// Why a call is on no object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Outside {
+    /// It has no mark that the item ties by.
+    NoMark,
+    /// Its marks lead to no object.
+    NoObject,
+    /// Its marks lead to no object that was heard of, and it is later than what
+    /// was heard.
+    NotHeard,
+    /// A person put it there.
+    ByHand,
+}
+
+/// Where a call is. Never split: a cost for several objects is shared by them,
+/// as nothing says how much was for which.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    /// On one object.
+    On(ObjectId),
+    /// For these objects together.
+    Shared(BTreeSet<ObjectId>),
+    /// On none.
+    Outside(Outside),
+}
+
+/// What a place rests on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Basis {
+    /// A mark of the call.
+    Tie(Tie),
+    /// A move by hand.
+    Hand(MoveId),
+    /// Nothing led anywhere.
+    Nothing,
+}
+
+/// A call with its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The call.
+    pub call: CallId,
+    /// When it was made.
+    pub at: At,
+    /// What it was used for, if that was said.
+    pub account: Option<Account>,
+    /// Its cost in micro-USD, or `None` when nothing gives it.
+    pub cost_micros: Option<u64>,
+    /// Where it is.
+    pub place: Place,
+    /// What that rests on.
+    pub basis: Basis,
+}
+
+/// Costs added up. A call without a cost is counted and not taken as `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Amount {
+    /// The known costs, in micro-USD.
+    pub micros: u128,
+    /// How many calls.
+    pub calls: u64,
+    /// How many of them have no cost.
+    pub unpriced: u64,
+}
+
+impl Amount {
+    /// The amount with one more call.
+    pub fn with(self, cost_micros: Option<u64>) -> Amount
+        requires self.calls < u64::MAX
+        requires self.unpriced <= self.calls
+        requires self.micros <= u128::from(u64::MAX) * u128::from(self.calls)
+        ensures result.calls == self.calls + 1
+        ensures result.unpriced == self.unpriced + u64::from(cost_micros.is_none())
+        ensures result.micros == self.micros + u128::from(cost_micros.unwrap_or(0))
+    {
+        Amount {
+            micros: self.micros + u128::from(cost_micros.unwrap_or(0)),
+            calls: self.calls + 1,
+            unpriced: self.unpriced + u64::from(cost_micros.is_none()),
+        }
+    }
+
+    /// Two amounts together.
+    pub fn plus(self, other: Amount) -> Amount
+        requires self.calls <= u64::MAX / 2 && other.calls <= u64::MAX / 2
+        requires self.unpriced <= self.calls && other.unpriced <= other.calls
+        requires self.micros <= u128::MAX / 2 && other.micros <= u128::MAX / 2
+        ensures result.micros == self.micros + other.micros
+        ensures result.calls == self.calls + other.calls
+        ensures result.unpriced == self.unpriced + other.unpriced
+    {
+        Amount {
+            micros: self.micros + other.micros,
+            calls: self.calls + other.calls,
+            unpriced: self.unpriced + other.unpriced,
+        }
+    }
+}
+
+/// The entries added up.
+pub fn total(entries: &[Entry]) -> Amount
+    with {}
+    ensures result.calls == entries.len() as u64
+{
+    entries.iter().fold(Amount::default(), |sum, entry| sum.with(entry.cost_micros))
+}
+
+// ============================================================================
+// Moves by hand
+// ============================================================================
+
+/// The id of a record of a [`MoveBook`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MoveId(pub String);
+
+/// Who did it: the id of a person or a tool.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Actor(pub String);
+
+/// What a record of a [`MoveBook`] does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveDoes {
+    /// Puts a call somewhere else.
+    Move {
+        /// The call.
+        call: CallId,
+        /// Where it was.
+        from: Place,
+        /// Where it goes.
+        to: Place,
+    },
+    /// Takes a move back.
+    Withdraw(MoveId),
+}
+
+/// A record of a correction by hand: what, why, who and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    /// Its id.
+    pub id: MoveId,
+    /// What it does.
+    pub does: MoveDoes,
+    /// Why.
+    pub reason: String,
+    /// Who did it.
+    pub by: Actor,
+    /// When it was done.
+    pub at: At,
+}
+
+/// Why a move was not recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveRefused {
+    /// It gives no reason.
+    NoReason,
+    /// The id is already in the book.
+    IdTaken,
+    /// It goes where the call already was.
+    GoesNowhere,
+    /// The move it takes back is not in the book, or was taken back.
+    NothingToWithdraw,
+}
+
+/// Every correction by hand, in the order they were made. Only added to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MoveBook {
+    records: Vec<Move>,
+}
+
+impl MoveBook {
+    /// The records, the first one first.
+    pub fn records(&self) -> &[Move]
+        ensures result.iter().all(|one| result.iter().filter(|old| old.id == one.id).count() == 1)
+        ensures result.iter().all(|one| !one.reason.trim().is_empty())
+    {
+        &self.records
+    }
+
+    /// Add a record.
+    pub fn record(&mut self, new: Move) -> Result<(), MoveRefused>
+        ensures result.is_err() || self.records().last() == Some(&new)
+        ensures result.is_err() || !new.reason.trim().is_empty()
+    {
+        if new.reason.trim().is_empty() {
+            return Err(MoveRefused::NoReason);
+        }
+        if self.records.iter().any(|old| old.id == new.id) {
+            return Err(MoveRefused::IdTaken);
+        }
+        match &new.does {
+            MoveDoes::Move { from, to, .. } if from == to => return Err(MoveRefused::GoesNowhere),
+            MoveDoes::Withdraw(id) if !self.stands(id) => {
+                return Err(MoveRefused::NothingToWithdraw);
+            }
+            MoveDoes::Move { .. } | MoveDoes::Withdraw(_) => {}
+        }
+        self.records.push(new);
+        Ok(())
+    }
+
+    /// Whether a move is in the book and was not taken back.
+    fn stands(&self, id: &MoveId) -> bool {
+        let is_move = |old: &Move| old.id == *id && matches!(old.does, MoveDoes::Move { .. });
+        let withdraws = |old: &Move| matches!(&old.does, MoveDoes::Withdraw(of) if of == id);
+        self.records.iter().any(is_move) && !self.records.iter().any(withdraws)
+    }
+
+    /// Where a person put a call: the last move of it that was not taken back.
+    pub fn standing(&self, of: &CallId) -> Option<(&MoveId, &Place)>
+        ensures result.is_none_or(|(id, _)| self.records().iter().any(|old| old.id == *id))
+    {
+        self.records.iter().rev().find_map(|record| match &record.does {
+            MoveDoes::Move { call, to, .. } if call == of && self.stands(&record.id) => {
+                Some((&record.id, to))
+            }
+            MoveDoes::Move { .. } | MoveDoes::Withdraw(_) => None,
+        })
+    }
+}
+
+// ============================================================================
+// The place of a call
+// ============================================================================
+
+/// The objects that the marks of one tie lead to.
+fn objects_by(tie: Tie, marks: &[Mark], item: &ObjectItem, links: &Links) -> BTreeSet<ObjectId>
+    with {}
+    ensures result.iter().all(|object| object.unit == item.unit)
+{
+    marks
+        .iter()
+        .filter(|mark| mark.tie == tie)
+        .filter_map(|mark| links.objects.get(mark))
+        .flatten()
+        .filter(|object| object.unit == item.unit)
+        .cloned()
+        .collect()
+}
+
+/// Where the marks of a call lead, by the ties of the item in their order. The
+/// first tie that leads to an object decides.
+fn place_by_marks(marks: &[Mark], at: At, item: &ObjectItem, links: &Links) -> (Place, Basis)
+    with {}
+    ensures (match (&result.0, item.ties.iter().find(|tie| {
+        !objects_by(**tie, marks, item, links).is_empty()
+    })) {
+        (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,
+        (_, None) => false,
+        (Place::On(object), Some(first)) => result.1 == Basis::Tie(*first)
+            && objects_by(*first, marks, item, links) == BTreeSet::from([object.clone()]),
+        (Place::Shared(objects), Some(first)) => result.1 == Basis::Tie(*first)
+            && objects.len() > 1
+            && objects_by(*first, marks, item, links) == *objects,
+    })
+    ensures result.0 != Place::Outside(Outside::NoMark)
+        || marks.iter().all(|mark| !item.ties.contains(&mark.tie))
+{
+    for tie in &item.ties {
+        let mut objects = objects_by(*tie, marks, item, links);
+        if objects.len() > 1 {
+            return (Place::Shared(objects), Basis::Tie(*tie));
+        }
+        if let Some(object) = objects.pop_first() {
+            return (Place::On(object), Basis::Tie(*tie));
+        }
+    }
+    let why = if marks.iter().all(|mark| !item.ties.contains(&mark.tie)) {
+        Outside::NoMark
+    } else if at > links.heard_until {
+        Outside::NotHeard
+    } else {
+        Outside::NoObject
+    };
+    (Place::Outside(why), Basis::Nothing)
+}
+
+/// Give a call its one place. What a person decided comes before its marks.
+pub fn place(voucher: Voucher, item: &ObjectItem, links: &Links, moves: &MoveBook) -> Entry
+    with {}
+    ensures (match moves.standing(&result.call) {
+        Some((id, to)) => result.place == *to && result.basis == Basis::Hand(id.clone()),
+        None => !matches!(result.basis, Basis::Hand(_)),
+    })
+{
+    let Voucher { call, at, account, cost_micros, marks } = voucher;
+    let (place, basis) = match moves.standing(&call) {
+        Some((id, to)) => (to.clone(), Basis::Hand(id.clone())),
+        None => place_by_marks(&marks, at, item, links),
+    };
+    Entry { call, at, account, cost_micros, place, basis }
+}

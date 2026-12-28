@@ -1,0 +1,180 @@
+//! What costs and outcomes are gathered on: an [`ObjectId`], and the
+//! [`History`] of what happened to it.
+//!
+//! ```text
+//! entry (cost) ──> object <── event (what happened)
+//! ```
+//!
+//! An [`Event`] says that something happened, never whether it was good. What it
+//! counts as is up to the registered items (`item`).
+
+use std::collections::BTreeMap;
+
+/// When something happened, in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct At(pub u64);
+
+/// What one object is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unit {
+    /// A pull request.
+    PullRequest,
+    /// An issue.
+    Issue,
+    /// A commit of the default branch.
+    Commit,
+    /// A release.
+    Release,
+}
+
+/// An object that costs and events are gathered on.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId {
+    /// The repository, by an id that does not change with its name.
+    pub repo: String,
+    /// What it is.
+    pub unit: Unit,
+    /// Which one: a number, a hash or a name.
+    pub key: String,
+}
+
+/// What happened, without what came with it. The words a condition is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EventKind {
+    /// It was opened.
+    Opened,
+    /// It was merged.
+    Merged,
+    /// It was closed, and not by a merge.
+    Closed,
+    /// It was opened again.
+    Reopened,
+    /// Its checks passed.
+    ChecksPassed,
+    /// Its checks failed.
+    ChecksFailed,
+    /// Its change was taken back.
+    Reverted,
+    /// Its change was put in again after it was taken back.
+    Restored,
+    /// Lines it had written were removed.
+    LinesRemoved,
+    /// It was released.
+    Released,
+}
+
+impl EventKind {
+    /// The event that undoes this one, if there is one.
+    pub fn undone_by(self) -> Option<EventKind>
+        ensures result != Some(self)
+    {
+        match self {
+            EventKind::Closed => Some(EventKind::Reopened),
+            EventKind::Reverted => Some(EventKind::Restored),
+            EventKind::Opened
+            | EventKind::Merged
+            | EventKind::Reopened
+            | EventKind::ChecksPassed
+            | EventKind::ChecksFailed
+            | EventKind::Restored
+            | EventKind::LinesRemoved
+            | EventKind::Released => None,
+        }
+    }
+}
+
+/// Something that happened to an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// When.
+    pub at: At,
+    /// What.
+    pub kind: EventKind,
+    /// How many lines, for [`EventKind::LinesRemoved`]. `0` for the others.
+    pub lines: u64,
+    /// The object whose work it was, when that is known.
+    pub by: Option<ObjectId>,
+}
+
+/// All that is known to have happened to an object, up to a moment.
+///
+/// Nothing is said of what came after [`History::heard_until`]: it was not
+/// asked for yet, which is not the same as nothing having happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct History {
+    events: Vec<Event>,
+    /// How many lines the object wrote.
+    pub lines_written: u64,
+    heard_until: At,
+}
+
+impl History {
+    /// The history of an object that wrote `lines_written` lines, of what
+    /// `happened`, in any order. What is later than `heard_until` is left out.
+    pub fn new(happened: Vec<Event>, lines_written: u64, heard_until: At) -> History
+        ensures result.events().windows(2).all(|two| two[0].at <= two[1].at)
+        ensures result.events().iter().all(|event| event.at <= heard_until)
+        ensures result.heard_until() == heard_until
+    {
+        let mut events = happened;
+        events.retain(|event| event.at <= heard_until);
+        events.sort_by_key(|event| event.at);
+        History { events, lines_written, heard_until }
+    }
+
+    /// The events, the earliest first.
+    pub fn events(&self) -> &[Event]
+        ensures result.windows(2).all(|two| two[0].at <= two[1].at)
+    {
+        &self.events
+    }
+
+    /// Up to when it was asked what happened.
+    pub fn heard_until(&self) -> At
+        ensures self.events.iter().all(|event| event.at <= result)
+    {
+        self.heard_until
+    }
+
+    /// The moment a reading at `now` is of: never later than what was heard.
+    pub fn readable_at(&self, now: At) -> At
+        ensures result <= now
+        ensures result <= self.heard_until()
+        ensures result == now || result == self.heard_until()
+    {
+        now.min(self.heard_until)
+    }
+
+    /// The events up to `now`.
+    pub fn until(&self, now: At) -> &[Event]
+        ensures result.iter().all(|event| event.at <= now)
+        ensures self.events()[result.len()..].iter().all(|event| event.at > now)
+    {
+        &self.events[..self.events.partition_point(|event| event.at <= now)]
+    }
+
+    /// Since when `kind` stands at `now`: it happened, and was not undone after
+    /// that. Of several times it happened since it was last undone, the first.
+    pub fn stands_since(&self, kind: EventKind, now: At) -> Option<At>
+        ensures result.is_none_or(|since| since <= now)
+        ensures result == self
+            .until(now)
+            .rsplit(|event| Some(event.kind) == kind.undone_by())
+            .next()
+            .and_then(|since_undone| since_undone.iter().find(|event| event.kind == kind))
+            .map(|event| event.at)
+    {
+        let mut since = None;
+        for event in self.until(now) {
+            if event.kind == kind {
+                since = since.or(Some(event.at));
+            } else if Some(event.kind) == kind.undone_by() {
+                since = None;
+            }
+        }
+        since
+    }
+}
+
+/// The histories of the objects that are read together.
+pub type Histories = BTreeMap<ObjectId, History>;
