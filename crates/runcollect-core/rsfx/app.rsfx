@@ -11,22 +11,30 @@
 //! # Flow
 //!
 //! ```text
-//! TokenSource ──┐
-//! GitSource ────┼──> collect (domain attribution & rework) ──> normalized records
-//! EventStore ───┘                                                    │
-//!                                                                    ├──> export_runchart
-//!                                                                    ├──> publish_snapshot (ClearedSnapshot)
-//!                                                                    └──> diagnose (DoctorReport)
+//! TokenSource (rows, prices) ──┐
+//! GitSource (every repository) ┼──> collect ──> CollectedFacts ──> diagnose (OverallReport)
+//! Clock (time of collection) ──┘                      │
+//!                                                select_repo
+//!                                                     │
+//!                                                  RepoView
+//!                                                     ├──> export_runchart
+//! EventStore ──> ProcessTimeline ─────────────────────┼──> publish_snapshot (ClearedSnapshot)
+//!                                                     └──> diagnose_repo (DoctorReport)
 //! ```
+//!
+//! What a repository's outputs are made of is a `RepoView`, so none of them can
+//! reach the facts of another repository.
 
 use std::fmt;
 
 use crate::domain::{
-    AttributionLedger, ClearedSnapshot, DoctorReport, DomainError, ProcessEvent, ProcessEventKind,
-    ProcessTimeline, PublicSnapshot, RunchartJudgement, RunchartTrial, UnattributedRow, WorkUnit,
-    attribute_row_with_lookback, build_doctor_report, build_public_snapshot, clear_for_public,
-    new_attribution_ledger, new_process_event, refine_work_unit_start_from_ledger,
-    to_runchart_judgements, to_runchart_trials,
+    ClearedSnapshot, CollectedFacts, DoctorReport, DomainError, OverallReport, ProcessEvent,
+    ProcessEventKind, ProcessTimeline, PublicSnapshot, RepoName, RepoView, RepoWork,
+    RunchartJudgement, RunchartTrial, UnattributedRow, attribute_row_with_lookback,
+    build_doctor_report, build_overall_report, build_public_snapshot, clear_for_public,
+    into_work_units, new_attribution_ledger, new_collected_facts, new_process_event,
+    refine_work_unit_start_from_ledger, settle_rework, to_runchart_judgements,
+    to_runchart_trials,
 };
 
 /// Typed errors returned by application ports and use cases.
@@ -68,18 +76,29 @@ impl From<DomainError> for AppError {
 // External Ports (`#[effect]`)
 // ============================================================================
 
+/// What a [`TokenSource`] read: the rows, with the version of the prices that
+/// gave them their costs.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PricedRows {
+    /// Version of the price table the rows were priced with, or `None` when
+    /// there is no table or it has no version.
+    pub prices_version: Option<String>,
+    /// The unattributed rows, each call once.
+    pub rows: Vec<UnattributedRow>,
+}
+
 /// Port for reading unattributed token ledger rows from an external source.
 #[effect]
 pub trait TokenSource {
-    /// Read all available unattributed token usage rows.
-    fn read_rows(&self) -> Result<Vec<UnattributedRow>, AppError>;
+    /// Read all available unattributed token usage rows, each call once.
+    fn read_rows(&self) -> Result<PricedRows, AppError>;
 }
 
 /// Port for reading work units from Git / GitHub metadata.
 #[effect]
 pub trait GitSource {
-    /// Read normalized work units for the target repository.
-    fn read_work_units(&self) -> Result<Vec<WorkUnit>, AppError>;
+    /// Read the normalized work units of each target repository.
+    fn read_repos(&self) -> Result<Vec<RepoWork>, AppError>;
 }
 
 /// Port for reading and appending timestamped process events.
@@ -109,15 +128,6 @@ pub trait Clock {
 // Use Case Output DTOs
 // ============================================================================
 
-/// Result of running the [`collect`] use case.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollectedFacts {
-    /// Work units fetched from [`GitSource`].
-    pub work_units: Vec<WorkUnit>,
-    /// Attribution ledger built by consuming every [`UnattributedRow`].
-    pub ledger: AttributionLedger,
-}
-
 /// Result of running the [`export_runchart`] use case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunchartExport {
@@ -131,49 +141,64 @@ pub struct RunchartExport {
 // Use Cases
 // ============================================================================
 
-/// Collect work units and token rows from ports and attribute every linear row.
-pub fn collect(fallback_window_secs: u64) -> Result<CollectedFacts, AppError>
-    with { TokenSource, GitSource }
+/// Collect the work of every repository and every token row from the ports, and
+/// give every linear row its one place over all the repositories.
+///
+/// The time is read once, and decides which rework windows had ended.
+/// `untagged_by_time` has rows that name no repository placed by time, which is
+/// only allowed when one repository is collected. [`new_collected_facts`] has
+/// what else is an error.
+pub fn collect(untagged_by_time: bool) -> Result<CollectedFacts, AppError>
+    with { Clock, TokenSource, GitSource }
 {
-    let mut work_units = GitSource::read_work_units()?;
-    let rows = TokenSource::read_rows()?;
+    let collected_at = Clock::now_unix();
+    let mut collected = GitSource::read_repos()?;
+    let repos: Vec<RepoName> = collected.iter().map(|work| work.repo().clone()).collect();
+    for work in &mut collected {
+        settle_rework(work, collected_at);
+    }
+    let PricedRows {
+        prices_version,
+        rows,
+    } = TokenSource::read_rows()?;
     let mut ledger = new_attribution_ledger();
     for row in rows {
-        attribute_row_with_lookback(
-            &mut ledger,
-            row,
-            &work_units,
-            fallback_window_secs,
-            fallback_window_secs,
-        );
+        attribute_row_with_lookback(&mut ledger, row, &collected, untagged_by_time);
     }
+    let mut work_units = into_work_units(collected);
     refine_work_unit_start_from_ledger(&mut work_units, &ledger);
-    Ok(CollectedFacts { work_units, ledger })
+    Ok(new_collected_facts(
+        collected_at,
+        prices_version,
+        repos,
+        untagged_by_time,
+        work_units,
+        ledger,
+    )?)
 }
 
-/// Pure conversion of collected work units and ledger into `runchart` inputs.
-pub fn export_runchart(work_units: &[WorkUnit], ledger: &AttributionLedger) -> RunchartExport
+/// Pure conversion of the view of one repository into `runchart` inputs.
+pub fn export_runchart(view: &RepoView) -> RunchartExport
     with {}
 {
     RunchartExport {
-        trials: to_runchart_trials(work_units, ledger),
-        judgements: to_runchart_judgements(work_units),
+        trials: to_runchart_trials(view),
+        judgements: to_runchart_judgements(view),
     }
 }
 
-/// Build an allowlist-only [`PublicSnapshot`], verify it through
-/// [`clear_for_public`], and write the linear [`ClearedSnapshot`] exactly once.
+/// Build an allowlist-only [`PublicSnapshot`] of one repository, verify it
+/// through [`clear_for_public`], and write the linear [`ClearedSnapshot`]
+/// exactly once.
 pub fn publish_snapshot(
-    repo: String,
-    work_units: &[WorkUnit],
-    ledger: &AttributionLedger,
+    view: &RepoView,
     timeline: &ProcessTimeline,
-    allowed_repos: &[String],
+    allowed_repos: &[RepoName],
 ) -> Result<PublicSnapshot, AppError>
     with { Clock, mut SnapshotSink[1] }
 {
     let now = Clock::now_unix();
-    let snapshot = build_public_snapshot(repo, now, work_units, ledger, timeline);
+    let snapshot = build_public_snapshot(view, now, timeline);
     let summary = snapshot.clone();
     let cleared = clear_for_public(snapshot, allowed_repos)?;
     SnapshotSink::write(cleared)?;
@@ -185,7 +210,7 @@ pub fn record_event(
     id: String,
     kind: ProcessEventKind,
     title: String,
-    repo: String,
+    repo: RepoName,
 ) -> Result<ProcessEvent, AppError>
     with { Clock, mut EventStore[1] }
 {
@@ -195,9 +220,16 @@ pub fn record_event(
     Ok(event)
 }
 
-/// Pure diagnostic summary of attribution coverage and cost conservation.
-pub fn diagnose(ledger: &AttributionLedger) -> DoctorReport
+/// Pure diagnostic summary of the attribution coverage of a whole collection.
+pub fn diagnose(facts: &CollectedFacts) -> OverallReport
     with {}
 {
-    build_doctor_report(ledger)
+    build_overall_report(facts)
+}
+
+/// Pure diagnostic summary of the attribution coverage of one repository.
+pub fn diagnose_repo(view: &RepoView) -> DoctorReport
+    with {}
+{
+    build_doctor_report(view.ledger())
 }

@@ -8,6 +8,19 @@ post-merge rework), and timestamped process events into normalized `WorkUnit`
 records. It exports `runchart`-compatible `trials` / `judgements` inputs and
 allowlist-filtered, leak-checked JSON snapshots for public dashboards.
 
+One run can collect several repositories, and gives each call of the ledgers to at
+most one work unit over all of them:
+
+```sh
+runcollect collect --repos repos.json --ledger rows.jsonl --prices prices.json --out out
+runcollect doctor --in out
+runcollect snapshot --in out --repo-name acme/demo --allow-repo acme/demo --out demo.json
+```
+
+What was not observed (a CI result, a cost, the end of a rework window) is absent in
+the output, and never counted as a success or as `0`. The crate documentation has the
+file formats, the snapshot fields and where costs are rounded.
+
 ## Crates
 
 | crate | role |

@@ -1,0 +1,739 @@
+//! The rules that hold over several functions, tried by `rsfx test`. There only
+//! for tests.
+//!
+//! The arguments are cases of small numbers, and the functions here make names,
+//! keys, hashes and times of them. Text and times made at random would almost
+//! never meet: few rows would come to a work unit, and few to two.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::app::{
+    AppError, Clock, GitSource, PricedRows, TokenSource, collect,
+};
+use crate::domain::{
+    AttributedRow, AttributionLedger, CollectedFacts, CommitHash, ProcessEvent, ProcessEventKind,
+    ProcessTimeline, RepoName, RepoWork, ReworkFact, RowTotals, UnattributedRow, WorkMarks,
+    WorkUnit, WorkUnitId, attribute_row_with_lookback, build_overall_report,
+    build_public_snapshot, detect_leak_pattern, new_repo_work, new_work_unit, numbered_key,
+    record_rework, select_repo, total_rows,
+};
+use crate::price::{ModelPrice, PriceTable, TokenCounts};
+use crate::work::{CiRun, GitCommit, build_work_units, ci_by_commit};
+
+// ============================================================================
+// Cases
+// ============================================================================
+
+/// Two repositories that are collected, and one that is not.
+const NAMES: [&str; 3] = ["acme/demo", "acme/tools", "other/x"];
+
+fn repo_name(idx: usize) -> RepoName
+    with {}
+{
+    RepoName::parse(NAMES[idx]).expect("a name")
+}
+
+/// A work-unit key of the repository `idx`. One of them is the same in every
+/// repository, as an abbreviated hash can be.
+fn key_of(idx: usize, n: u8) -> String
+    with {}
+{
+    match n % 5 {
+        0 => "aaaa000".to_string(),
+        n => numbered_key(&repo_name(idx), &n.to_string()),
+    }
+}
+
+/// A commit of the repository `idx`. Two of them are the same in every
+/// repository.
+fn hash_of(idx: usize, n: u8) -> String
+    with {}
+{
+    match n % 8 {
+        n @ 0..=1 => format!("aaaa{n}"),
+        n => format!("b{idx}b{n}"),
+    }
+}
+
+/// A work unit.
+#[derive(Debug, Clone)]
+pub struct UnitCase {
+    /// Makes its key.
+    pub key: u8,
+    /// Make its commits.
+    pub commits: Vec<u8>,
+    /// When it started.
+    pub started_at: u8,
+    /// How long after that it was merged.
+    pub merged_after: Option<u8>,
+    /// Its CI result.
+    pub ci: Option<bool>,
+    /// Whether it was reworked.
+    pub is_reworked: bool,
+}
+
+/// The work of a repository.
+#[derive(Debug, Clone)]
+pub struct RepoCase {
+    /// Its rework window.
+    pub rework_window: u8,
+    /// Its fallback window.
+    pub fallback_window: u8,
+    /// Its units. One with the key of an earlier one is left out.
+    pub units: Vec<UnitCase>,
+}
+
+fn work_of(idx: usize, case: &RepoCase) -> RepoWork
+    with {}
+{
+    let mut units: Vec<WorkUnit> = Vec::new();
+    for unit in &case.units {
+        let id = WorkUnitId {
+            repo: repo_name(idx),
+            key: key_of(idx, unit.key),
+        };
+        if units.iter().any(|other| other.id == id) {
+            continue;
+        }
+        let started_at = u64::from(unit.started_at);
+        let merged_at = unit.merged_after.map(|after| started_at + u64::from(after));
+        let mut made = new_work_unit(
+            id,
+            unit.commits.iter().map(|n| hash_of(idx, *n)).collect(),
+            started_at,
+            merged_at,
+            unit.ci,
+        );
+        if let Some(rework_at) = merged_at.filter(|_| unit.is_reworked) {
+            let rework = ReworkFact {
+                rework_at,
+                reason: "fix".to_string(),
+            };
+            record_rework(&mut made, rework, 0).expect("at the merge");
+        }
+        units.push(made);
+    }
+    new_repo_work(
+        repo_name(idx),
+        u64::from(case.rework_window),
+        u64::from(case.fallback_window),
+        units,
+    )
+    .expect("its own units")
+}
+
+/// A ledger row.
+#[derive(Debug, Clone)]
+pub struct RowCase {
+    /// Makes the key it gives, and says of which repository.
+    pub key: Option<(bool, u8)>,
+    /// Make the commits it names, and say of which repository.
+    pub commits: Vec<(bool, u8)>,
+    /// Has a bit for each repository it names.
+    pub names: u8,
+    /// The numbers it names.
+    pub numbers: Vec<u8>,
+    /// When the call was made.
+    pub timestamp: u8,
+    /// Its tokens.
+    pub tokens: u64,
+    /// Its cost.
+    pub cost_micros: Option<u64>,
+}
+
+/// The marks of a row.
+///
+/// A key or a commit that is the same in both collected repositories is given
+/// only to a row that names one of the two. In another row it decides nothing
+/// when both are collected, but does when only one is, so what is collected
+/// alone can differ there.
+fn marks_of(case: &RowCase) -> WorkMarks
+    with {}
+{
+    let names_one = matches!(case.names % 4, 1 | 2);
+    let is_used = |mark: &String| names_one || !mark.starts_with("aaaa");
+    WorkMarks {
+        key: case
+            .key
+            .map(|(other, n)| key_of(usize::from(other), n))
+            .filter(is_used),
+        commits: case
+            .commits
+            .iter()
+            .map(|(other, n)| hash_of(usize::from(*other), *n))
+            .filter(is_used)
+            .filter_map(|hash| CommitHash::parse(&hash))
+            .collect(),
+        repos: (0..NAMES.len())
+            .filter(|idx| case.names & (1 << idx) != 0)
+            .map(repo_name)
+            .collect(),
+        numbers: case.numbers.iter().map(|n| (n % 5).to_string()).collect(),
+    }
+}
+
+fn row_of(number: usize, case: &RowCase) -> UnattributedRow
+    with {}
+{
+    UnattributedRow {
+        call_id: format!("call-{number}"),
+        account: format!("account-{}", case.tokens % 3),
+        model: format!("model-{}", case.tokens % 2),
+        tokens: case.tokens,
+        cost_micros: case.cost_micros,
+        marks: marks_of(case),
+        timestamp: u64::from(case.timestamp),
+    }
+}
+
+// ============================================================================
+// Ports
+// ============================================================================
+
+/// The work of one or two repositories.
+#[mock(GitSource)]
+#[derive(Debug, Clone)]
+pub struct CaseGit {
+    /// The work of the first.
+    pub one: RepoCase,
+    /// The work of the second, if it is collected.
+    pub other: Option<RepoCase>,
+}
+
+impl GitSource for CaseGit {
+    fn read_repos(&self) -> Result<Vec<RepoWork>, AppError> {
+        Ok(works_of(self))
+    }
+}
+
+fn works_of(git: &CaseGit) -> Vec<RepoWork>
+    with {}
+{
+    let mut works = vec![work_of(0, &git.one)];
+    works.extend(git.other.iter().map(|other| work_of(1, other)));
+    works
+}
+
+/// A ledger, with a number for each call.
+#[derive(Debug, Clone)]
+struct NumberedRows(Vec<(usize, RowCase)>);
+
+impl TokenSource for NumberedRows {
+    fn read_rows(&self) -> Result<PricedRows, AppError> {
+        Ok(PricedRows {
+            prices_version: None,
+            rows: self.0.iter().map(|(number, case)| row_of(*number, case)).collect(),
+        })
+    }
+}
+
+/// A ledger.
+#[mock(TokenSource)]
+#[derive(Debug, Clone)]
+pub struct CaseTokens {
+    /// Its rows.
+    pub rows: Vec<RowCase>,
+}
+
+impl TokenSource for CaseTokens {
+    fn read_rows(&self) -> Result<PricedRows, AppError> {
+        NumberedRows(numbered(&self.rows)).read_rows()
+    }
+}
+
+/// A clock that stands still.
+#[mock(Clock)]
+#[derive(Debug, Clone)]
+pub struct CaseClock(pub u8);
+
+impl Clock for CaseClock {
+    fn now_unix(&self) -> u64 {
+        // The latest merge and the longest window are 510 and 255.
+        u64::from(self.0) * 4
+    }
+}
+
+/// The work of given repositories.
+#[derive(Debug, Clone)]
+struct GivenGit(Vec<RepoWork>);
+
+impl GitSource for GivenGit {
+    fn read_repos(&self) -> Result<Vec<RepoWork>, AppError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn numbered(rows: &[RowCase]) -> Vec<(usize, RowCase)>
+    with {}
+{
+    rows.iter().cloned().enumerate().collect()
+}
+
+/// What is collected of `works` and `rows`.
+fn gather(
+    works: Vec<RepoWork>,
+    rows: Vec<(usize, RowCase)>,
+    now: u8,
+    untagged_by_time: bool,
+) -> CollectedFacts
+    with {}
+{
+    using Clock = CaseClock(now);
+    using GitSource = GivenGit(works);
+    using TokenSource = NumberedRows(rows);
+    collect(untagged_by_time).expect("facts that fit together")
+}
+
+// ============================================================================
+// Collecting and attributing
+// ============================================================================
+
+/// Every row that is read comes out of [`collect`] exactly once, in order, with
+/// nothing of it changed. It fails only when rows that name no repository are to
+/// be placed by time over two repositories.
+#[property]
+pub fn prop_every_row_comes_out_once_unchanged(untagged_by_time: bool) -> bool
+    with { Clock, TokenSource, GitSource }
+{
+    let mut given: Vec<(String, String, String, u64, Option<u64>, u64)> = Vec::new();
+    let Ok(priced) = TokenSource::read_rows() else {
+        return false;
+    };
+    let PricedRows {
+        prices_version: _,
+        rows,
+    } = priced;
+    for row in rows {
+        let UnattributedRow {
+            call_id,
+            account,
+            model,
+            tokens,
+            cost_micros,
+            marks: _,
+            timestamp,
+        } = row;
+        given.push((call_id, account, model, tokens, cost_micros, timestamp));
+    }
+    let count = GitSource::read_repos().map_or(0, |works| works.len());
+    match collect(untagged_by_time) {
+        Ok(facts) => {
+            facts.repos().len() == count
+                && facts
+                    .ledger()
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.call_id.clone(),
+                            row.account.clone(),
+                            row.model.clone(),
+                            row.tokens,
+                            row.cost_micros,
+                            row.timestamp,
+                        )
+                    })
+                    .eq(given)
+        }
+        Err(_) => untagged_by_time && count != 1,
+    }
+}
+
+/// What is shown of one repository of a joint collection is what collecting it
+/// alone, with the rows that are shown of it, gives.
+#[property]
+pub fn prop_one_repo_of_two_is_as_collected_alone(
+    one: RepoCase,
+    other: RepoCase,
+    rows: Vec<RowCase>,
+    now: u8,
+) -> bool
+    with {}
+{
+    let works = vec![work_of(0, &one), work_of(1, &other)];
+    let rows = numbered(&rows);
+    let joint = gather(works.clone(), rows.clone(), now, false);
+    works.into_iter().all(|work| {
+        let shown = select_repo(&joint, Some(work.repo())).expect("collected");
+        let its_rows = rows
+            .iter()
+            .filter(|(number, _)| {
+                let id = format!("call-{number}");
+                shown.ledger().rows.iter().any(|row| row.call_id == id)
+            })
+            .cloned()
+            .collect();
+        let alone = gather(vec![work], its_rows, now, false);
+        select_repo(&alone, None) == Ok(shown)
+    })
+}
+
+/// Attributing a row adds one row to the ledger, with the tokens and the cost of
+/// the given one, and changes no other.
+#[property]
+pub fn prop_attributing_a_row_only_adds_it(
+    before: AttributionLedger,
+    git: CaseGit,
+    row: RowCase,
+    untagged_by_time: bool,
+) -> bool
+    with {}
+{
+    let works = works_of(&git);
+    let mut ledger = before.clone();
+    attribute_row_with_lookback(&mut ledger, row_of(7, &row), &works, untagged_by_time);
+    match ledger.rows.split_last() {
+        Some((added, earlier)) => {
+            earlier == before.rows.as_slice()
+                && added.call_id == "call-7"
+                && added.tokens == row.tokens
+                && added.cost_micros == row.cost_micros
+                && added.timestamp == u64::from(row.timestamp)
+        }
+        None => false,
+    }
+}
+
+// ============================================================================
+// Totals and views
+// ============================================================================
+
+/// The totals of two sets of rows together.
+fn add_totals(one: RowTotals, other: &RowTotals) -> RowTotals
+    with {}
+{
+    RowTotals {
+        row_count: one.row_count + other.row_count,
+        unpriced_rows: one.unpriced_rows + other.unpriced_rows,
+        tokens: one.tokens.saturating_add(other.tokens),
+        cost_micros: match (one.cost_micros, other.cost_micros) {
+            (Some(one), Some(other)) => Some(one.saturating_add(other)),
+            (one, other) => one.or(other),
+        },
+    }
+}
+
+/// The totals of two parts of a set of rows make up the totals of the whole.
+#[property]
+pub fn prop_the_totals_of_two_parts_make_up_the_whole(rows: Vec<AttributedRow>, at: usize) -> bool
+    with {}
+{
+    let all: Vec<&AttributedRow> = rows.iter().collect();
+    let (one, other) = all.split_at(at % (all.len() + 1));
+    add_totals(total_rows(one), &total_rows(other)) == total_rows(&all)
+}
+
+/// The rows shown for each repository and those shown for none, by why, are
+/// every row, each once.
+#[property]
+pub fn prop_the_parts_of_the_overall_report_make_up_the_whole(
+    git: CaseGit,
+    rows: Vec<RowCase>,
+    untagged_by_time: bool,
+) -> bool
+    with {}
+{
+    let works = works_of(&git);
+    let untagged_by_time = untagged_by_time && works.len() == 1;
+    let report = build_overall_report(&gather(works, numbered(&rows), 0, untagged_by_time));
+    let sum = report
+        .repos
+        .iter()
+        .map(|one| &one.report.total)
+        .chain([&report.names_none, &report.names_several, &report.names_uncollected])
+        .fold(RowTotals::default(), add_totals);
+    sum == report.overall.total && sum.row_count == rows.len() as u64
+}
+
+/// The trials, the accounts and the models of a snapshot each account for the
+/// rows it is of, and its events are those of its repository.
+#[property]
+pub fn prop_a_snapshot_accounts_for_its_rows(
+    one: RepoCase,
+    other: RepoCase,
+    rows: Vec<RowCase>,
+    now: u8,
+    events: Vec<(bool, u8)>,
+) -> bool
+    with {}
+{
+    let works = vec![work_of(0, &one), work_of(1, &other)];
+    let facts = gather(works, numbered(&rows), now, false);
+    let timeline = ProcessTimeline {
+        events: events
+            .iter()
+            .map(|(is_other, at)| {
+                let repo = repo_name(usize::from(*is_other));
+                ProcessEvent {
+                    id: "event".to_string(),
+                    timestamp: u64::from(*at),
+                    kind: ProcessEventKind::JigChange,
+                    title: format!("a change of {repo}"),
+                    repo,
+                }
+            })
+            .collect(),
+    };
+    facts.repos().iter().all(|repo| {
+        let view = select_repo(&facts, Some(repo)).expect("collected");
+        let snapshot = build_public_snapshot(&view, 0, &timeline);
+        let whole = add_totals(snapshot.allocated.clone(), &snapshot.unallocated);
+        let by_account = snapshot.by_account.iter().map(|item| &item.totals);
+        let by_model = snapshot.by_model.iter().map(|item| &item.totals);
+        let title = format!("a change of {repo}");
+        snapshot.trials.iter().map(|trial| trial.row_count).sum::<u64>()
+            == snapshot.allocated.row_count
+            && by_account.fold(RowTotals::default(), add_totals) == whole
+            && by_model.fold(RowTotals::default(), add_totals) == whole
+            && snapshot.events.iter().all(|event| event.title == title)
+    })
+}
+
+/// An `sk-` that follows an ASCII letter or digit is a part of a word, and one at
+/// the start or after anything else is found.
+#[property]
+pub fn prop_a_secret_key_prefix_begins_a_word(before: char, words: u8) -> bool
+    with {}
+{
+    let text = format!("{}{before}sk-x", "task-".repeat(usize::from(words % 3)));
+    detect_leak_pattern(&text).is_some() != before.is_ascii_alphanumeric()
+        && detect_leak_pattern("sk-x") == Some("sk-")
+}
+
+// ============================================================================
+// Work
+// ============================================================================
+
+/// A commit.
+#[derive(Debug, Clone)]
+pub struct CommitCase {
+    /// Makes the number in its subject, or none.
+    pub number: u8,
+    /// Says whether it is a change, a fix or a revert.
+    pub kind: u8,
+    /// When it was made.
+    pub timestamp: u8,
+    /// Has a bit for each file it touches.
+    pub files: u8,
+}
+
+/// The commit of `case` at the place `at` of a log.
+fn commit_of(at: usize, case: &CommitCase) -> GitCommit
+    with {}
+{
+    let what = ["feat: change", "fix: mend", "Revert it"][usize::from(case.kind % 3)];
+    let subject = match case.number % 4 {
+        0 => what.to_string(),
+        number => format!("{what} (#{number})"),
+    };
+    GitCommit {
+        hash: format!("{at:040x}"),
+        short_hash: format!("{at:07x}"),
+        timestamp: u64::from(case.timestamp),
+        subject,
+        files: ["a.rs", "b.rs", "c.rs"]
+            .into_iter()
+            .enumerate()
+            .filter(|(bit, _)| case.files & (1 << bit) != 0)
+            .map(|(_, file)| file.to_string())
+            .collect(),
+    }
+}
+
+fn log_of(cases: &[CommitCase]) -> Vec<GitCommit>
+    with {}
+{
+    cases.iter().enumerate().map(|(at, case)| commit_of(at, case)).collect()
+}
+
+fn units_of(commits: &[GitCommit], window: u8, by_file_overlap: bool) -> Vec<WorkUnit>
+    with {}
+{
+    let window = u64::from(window);
+    build_work_units(&repo_name(0), window, commits, &HashMap::new(), by_file_overlap)
+        .expect("commits with a hash")
+}
+
+/// Every commit is in one work unit, once.
+#[property]
+pub fn prop_every_commit_is_in_one_unit(
+    log: Vec<CommitCase>,
+    window: u8,
+    by_file_overlap: bool,
+) -> bool
+    with {}
+{
+    let commits = log_of(&log);
+    let units = units_of(&commits, window, by_file_overlap);
+    let mut in_units: Vec<&String> = units.iter().flat_map(|unit| &unit.commits).collect();
+    in_units.sort();
+    // The hashes are numbered in the order of the log.
+    in_units.into_iter().eq(commits.iter().map(|commit| &commit.short_hash))
+}
+
+/// A second fix of the same files, right after the first and for the same issue,
+/// has no other work reworked than the first had.
+#[property]
+pub fn prop_a_second_fix_reworks_no_other_unit(
+    log: Vec<CommitCase>,
+    fix: CommitCase,
+    window: u8,
+) -> bool
+    with {}
+{
+    let reworked = |fixes: usize| -> Vec<String> {
+        let mut commits = log_of(&log);
+        for at in 0..fixes {
+            let mut commit = commit_of(log.len() + at, &fix);
+            // A number of its own, so that both fixes are one unit.
+            commit.subject = "fix: mend (#99)".to_string();
+            commits.push(commit);
+        }
+        units_of(&commits, window, false)
+            .into_iter()
+            .filter(|unit| unit.judgement.rework.is_some())
+            .map(|unit| unit.id.key)
+            .collect()
+    };
+    reworked(1) == reworked(2)
+}
+
+/// A run that says nothing changes no CI result, wherever it is, and neither does
+/// one that is older than another observation of the same workflow and commit.
+#[property]
+pub fn prop_a_ci_result_is_of_the_newest_observations(
+    runs: Vec<(u8, u8, Option<bool>)>,
+    at: usize,
+    extra: (u8, u8),
+    older: bool,
+) -> bool
+    with {}
+{
+    let run_of = |commit: u8, workflow: u8, passed: Option<bool>| CiRun {
+        commit: format!("commit-{}", commit % 3),
+        workflow: u64::from(workflow % 3),
+        passed,
+    };
+    let runs: Vec<CiRun> = runs
+        .into_iter()
+        .map(|(commit, workflow, passed)| run_of(commit, workflow, passed))
+        .collect();
+    let results = |runs: &[CiRun]| -> BTreeMap<String, bool> {
+        ci_by_commit(runs).into_iter().collect()
+    };
+
+    let mut with_silent = runs.clone();
+    with_silent.insert(at % (runs.len() + 1), run_of(extra.0, extra.1, None));
+
+    let mut with_older = runs.clone();
+    let hidden = run_of(extra.0, extra.1, Some(older));
+    if runs.iter().any(|run| {
+        run.passed.is_some() && run.commit == hidden.commit && run.workflow == hidden.workflow
+    }) {
+        with_older.push(hidden);
+    }
+
+    results(&with_silent) == results(&runs) && results(&with_older) == results(&runs)
+}
+
+// ============================================================================
+// Prices
+// ============================================================================
+
+/// A price in quarters of a USD per 1M tokens, which a floating-point number has
+/// exactly.
+fn quarters(rates: [u16; 4], cache_write_1h: Option<u16>) -> ModelPrice
+    with {}
+{
+    let [input, output, cache_read, cache_write] = rates.map(|rate| f64::from(rate) / 4.0);
+    ModelPrice {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: cache_write_1h.map(|rate| f64::from(rate) / 4.0),
+    }
+}
+
+fn counts(kinds: [u32; 4], cache_write_1h: u32) -> TokenCounts
+    with {}
+{
+    let [input, output, cache_read, cache_write] = kinds.map(u64::from);
+    TokenCounts {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        cache_write_1h: u64::from(cache_write_1h).min(cache_write),
+    }
+}
+
+/// No tokens cost nothing, a half is rounded up, and more tokens never cost less.
+#[property]
+pub fn prop_more_tokens_never_cost_less(
+    rates: [u16; 4],
+    tokens: [u32; 4],
+    more: [u16; 4],
+    half: u32,
+) -> bool
+    with {}
+{
+    let price = quarters(rates, None);
+    let mut larger = tokens;
+    for (count, more) in larger.iter_mut().zip(more) {
+        *count = count.saturating_add(u32::from(more));
+    }
+    let cost = |kinds: [u32; 4]| price.estimate_cost_micros(&counts(kinds, 0));
+    cost([0; 4]) == Some(0)
+        && cost(tokens).is_some()
+        && cost(tokens) <= cost(larger)
+        && quarters([2, 0, 0, 0], None).estimate_cost_micros(&counts([half, 0, 0, 0], 0))
+            == Some(u64::from(half).div_ceil(2))
+}
+
+/// When the cache written for an hour has the price of the other, it does not
+/// matter how much of it there is. With a price of its own, it is that part which
+/// costs more.
+#[property]
+pub fn prop_an_equal_price_makes_the_split_of_the_cache_not_matter(
+    rates: [u16; 4],
+    tokens: [u32; 4],
+    one_hour: u32,
+    dearer: u16,
+) -> bool
+    with {}
+{
+    let tokens_split = counts(tokens, one_hour);
+    let tokens_not_split = counts(tokens, 0);
+    let equal = quarters(rates, Some(rates[3]));
+    let own = quarters(rates, Some(rates[3].saturating_add(dearer)));
+    let no_rate = quarters(rates, None);
+    let cost = equal.estimate_cost_micros(&tokens_not_split);
+    equal.estimate_cost_micros(&tokens_split) == cost
+        && no_rate.estimate_cost_micros(&tokens_split) == cost
+        && own.estimate_cost_micros(&tokens_not_split) == cost
+        && own.estimate_cost_micros(&tokens_split) >= cost
+}
+
+/// The price of a model holds for the model with a date, and for no other whose
+/// name begins the same.
+#[property]
+pub fn prop_only_a_date_may_follow_the_name_of_a_model(number: u8, date: u32) -> bool
+    with {}
+{
+    let name = format!("model-{number}");
+    let table = PriceTable::new(
+        None,
+        HashMap::from([(name.clone(), quarters([1; 4], None))]),
+    )
+    .expect("valid prices");
+    let date = format!("{:08}", date % 100_000_000);
+    let has_price = |rest: &str| table.lookup(&format!("{name}{rest}")).is_some();
+    has_price("")
+        && has_price(&format!("-{date}"))
+        && ["0", "-large", "-2025", &date]
+            .into_iter()
+            .all(|rest| !has_price(rest))
+        && !has_price(&format!("-{date}0"))
+        && !has_price(&format!("-large-{date}"))
+}

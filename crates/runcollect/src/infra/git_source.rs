@@ -1,96 +1,209 @@
 //! Git CLI adapter implementing [`runcollect_core::app::GitSource`].
+//!
+//! ```text
+//! --repo, or read_repo_list(--repos) ──> GitRepo (one per repository)
+//!                                           │
+//!        git log ──> GitCommit ─────────────┤
+//!        gh run list ──> CiRun ─────────────┴──> RepoWork (its work units and windows)
+//! ```
+//!
+//! What the commits and the runs say about the work is decided in
+//! [`runcollect_core::work`]. Here they are read.
+//!
+//! # CI results
+//!
+//! A run counts when it is completed and concluded `success` (passed), or
+//! `failure`, `timed_out` or `startup_failure` (did not pass). Any other
+//! conclusion, such as `cancelled` or `skipped`, says nothing about the code
+//! and is no observation. [`ci_by_commit`] makes the result of a commit of
+//! those that count.
+//!
+//! # Errors
+//!
+//! - `git log failed`: the path is not a Git repository, or Git is not
+//!   installed.
+//! - `gh run list failed`: `gh` is not signed in or cannot see the repository.
+//!   Without `gh_ci`, it is not run.
+//! - `invalid output of gh run list`: `gh` wrote something else than the
+//!   expected JSON. It is not read as "no run".
+//! - `invalid repository list`: the file is not the JSON [`read_repo_list`]
+//!   describes.
+//! - `cannot name the repository`: it has no `origin`, and its directory has no
+//!   name to use. Give `--repo-name`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use runcollect_core::app::{AppError, GitSource};
 use runcollect_core::domain::{
-    ReworkFact, WorkUnit, is_within_rework_window, new_work_unit, new_work_unit_id, numbered_key,
-    record_rework,
+    RepoName, RepoWork, WorkUnit, check_distinct_repos, new_repo_name, new_repo_work,
 };
+use runcollect_core::work::{self, CiRun, GitCommit, ci_by_commit};
 use serde::Deserialize;
 
-/// Parsed commit metadata extracted from `git log`.
+/// Fallback window of a repository that does not give one, in seconds.
+pub const DEFAULT_FALLBACK_WINDOW_SECS: u64 = 14_400;
+
+/// Rework window of a repository that does not give one, in days.
+pub const DEFAULT_REWORK_WINDOW_DAYS: u64 = 7;
+
+const SECS_PER_DAY: u64 = 86_400;
+
+/// How many of the newest workflow runs are read. The commits of older ones
+/// have no CI observation.
+const GH_RUN_LIMIT: &str = "1000";
+
+/// A local Git repository to collect, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitCommit {
-    /// Full commit hash.
-    pub hash: String,
-    /// Abbreviated commit hash.
-    pub short_hash: String,
-    /// Committer Unix timestamp in seconds.
-    pub timestamp: u64,
-    /// Commit subject line.
-    pub subject: String,
-    /// File paths modified by the commit.
-    pub files: Vec<String>,
+pub struct GitRepo {
+    /// The name its work is recorded under.
+    pub name: RepoName,
+    /// Path to the local repository.
+    pub path: PathBuf,
+    /// Query GitHub Actions runs via `gh run list` for the CI results. Without
+    /// it no CI result is observed.
+    pub gh_ci: bool,
+    /// How long after a merge rework is looked for, in days.
+    pub rework_window_days: u64,
+    /// Treat any subsequent commit modifying an overlapping file within the
+    /// rework window as rework, even without a `fix:` or `revert` subject
+    /// prefix.
+    pub rework_by_file_overlap: bool,
+    /// Window for attribution by time, in seconds.
+    pub fallback_window_secs: u64,
 }
 
-/// Reads commit history from a local Git repository via the `git` CLI and
+impl GitRepo {
+    /// A repository collected with the default settings.
+    pub fn new(name: RepoName, path: impl Into<PathBuf>) -> Self {
+        Self {
+            name,
+            path: path.into(),
+            gh_ci: false,
+            rework_window_days: DEFAULT_REWORK_WINDOW_DAYS,
+            rework_by_file_overlap: false,
+            fallback_window_secs: DEFAULT_FALLBACK_WINDOW_SECS,
+        }
+    }
+}
+
+/// An item of a repository list.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoListItem {
+    repo: String,
+    path: PathBuf,
+    gh_ci: Option<bool>,
+    rework_window_days: Option<u64>,
+    rework_by_file_overlap: Option<bool>,
+    fallback_window_secs: Option<u64>,
+}
+
+/// Read a repository list: a JSON array with one object per repository.
+///
+/// ```json
+/// [
+///   {"repo": "acme/demo", "path": "../demo", "gh_ci": true},
+///   {"repo": "acme/tools", "path": "../tools", "rework_window_days": 14}
+/// ]
+/// ```
+///
+/// `repo` and `path` are required. `gh_ci`, `rework_window_days`,
+/// `rework_by_file_overlap` and `fallback_window_secs` are optional, with the
+/// defaults of [`GitRepo::new`]. A relative `path` starts at the directory of
+/// the list. An unknown field, an empty array and a repository given twice are
+/// errors.
+pub fn read_repo_list(list: &Path) -> Result<Vec<GitRepo>, AppError> {
+    let raw = fs::read_to_string(list).map_err(|err| {
+        AppError::GitSource(format!(
+            "failed to read repository list {}: {err}",
+            list.display()
+        ))
+    })?;
+    let invalid = |what: String| {
+        AppError::GitSource(format!(
+            "invalid repository list {}: {what}",
+            list.display()
+        ))
+    };
+    let items: Vec<RepoListItem> =
+        serde_json::from_str(&raw).map_err(|err| invalid(err.to_string()))?;
+    if items.is_empty() {
+        return Err(invalid("it has no repository".to_string()));
+    }
+    let base = list.parent().unwrap_or(Path::new(""));
+    let mut repos = Vec::with_capacity(items.len());
+    for item in items {
+        let name = new_repo_name(&item.repo).map_err(|err| invalid(err.to_string()))?;
+        let defaults = GitRepo::new(name, base.join(item.path));
+        repos.push(GitRepo {
+            gh_ci: item.gh_ci.unwrap_or(defaults.gh_ci),
+            rework_window_days: item
+                .rework_window_days
+                .unwrap_or(defaults.rework_window_days),
+            rework_by_file_overlap: item
+                .rework_by_file_overlap
+                .unwrap_or(defaults.rework_by_file_overlap),
+            fallback_window_secs: item
+                .fallback_window_secs
+                .unwrap_or(defaults.fallback_window_secs),
+            ..defaults
+        });
+    }
+    let names: Vec<RepoName> = repos.iter().map(|repo| repo.name.clone()).collect();
+    check_distinct_repos(&names).map_err(|err| invalid(err.to_string()))?;
+    Ok(repos)
+}
+
+/// Reads the commit history of local Git repositories via the `git` CLI and
 /// groups commits into normalized [`WorkUnit`]s with post-merge rework detection.
 #[derive(Debug, Clone)]
 pub struct GitCliSource {
-    repo_path: PathBuf,
-    repo_name: String,
-    rework_window_secs: u64,
-    gh_ci: bool,
-    rework_by_file_overlap: bool,
+    repos: Vec<GitRepo>,
 }
 
 impl GitCliSource {
-    /// Create a new [`GitCliSource`] for `repo_path` labeled as `repo_name`.
-    pub fn new(
-        repo_path: impl Into<PathBuf>,
-        repo_name: impl Into<String>,
-        rework_window_secs: u64,
-    ) -> Self {
-        Self {
-            repo_path: repo_path.into(),
-            repo_name: repo_name.into(),
-            rework_window_secs,
-            gh_ci: false,
-            rework_by_file_overlap: false,
+    /// Create a new [`GitCliSource`] for `repos`.
+    pub fn new(repos: Vec<GitRepo>) -> Self {
+        Self { repos }
+    }
+
+    /// Infer an `owner/repo` name from the repository's `origin` remote URL,
+    /// falling back to the name of the directory (never a full local path). A
+    /// directory given as `.` or `..` has the name it is found under. When there
+    /// is none, as for `/`, the name has to be given.
+    pub fn infer_repo_name(repo_path: &Path) -> Result<RepoName, AppError> {
+        if let Some(slug) = origin_slug(repo_path) {
+            return Ok(new_repo_name(&slug)?);
         }
-    }
-
-    /// Enable or disable querying GitHub Actions CI runs via `gh run list`
-    /// to populate each work unit's `ci_first_pass` observation.
-    pub fn with_gh_ci(mut self, enabled: bool) -> Self {
-        self.gh_ci = enabled;
-        self
-    }
-
-    /// Enable or disable treating any subsequent commit modifying an
-    /// overlapping file within `rework_window_secs` as rework, even without
-    /// a `fix:` or `revert` subject prefix.
-    pub fn with_rework_by_file_overlap(mut self, enabled: bool) -> Self {
-        self.rework_by_file_overlap = enabled;
-        self
-    }
-
-    /// Infer an `owner/repo` slug from the repository's `origin` remote URL,
-    /// falling back to the directory basename (never a full local path).
-    pub fn infer_repo_name(repo_path: &Path) -> String {
-        if let Some(output) = Command::new("git")
-            .arg("-C")
-            .arg(repo_path)
-            .args(["remote", "get-url", "origin"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-        {
-            let url = String::from_utf8_lossy(&output.stdout);
-            if let Some(slug) = parse_remote_slug(url.trim()) {
-                return slug;
-            }
-        }
-        repo_path
+        let unnamed = |why: String| {
+            AppError::GitSource(format!(
+                "cannot name the repository {}: it has no `origin`, and {why}; give --repo-name",
+                repo_path.display()
+            ))
+        };
+        let directory = repo_path
+            .canonicalize()
+            .map_err(|err| unnamed(format!("its directory cannot be read: {err}")))?;
+        directory
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or("unknown")
-            .to_string()
+            .and_then(RepoName::parse)
+            .ok_or_else(|| unnamed("its directory has no name to use".to_string()))
     }
+}
+
+fn origin_slug(repo_path: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    parse_remote_slug(String::from_utf8_lossy(&output.stdout).trim())
 }
 
 /// Extract an `owner/repo` slug from an HTTPS or SSH Git remote URL.
@@ -160,88 +273,62 @@ pub fn parse_git_log(output: &str) -> Result<Vec<GitCommit>, AppError> {
     Ok(commits)
 }
 
-fn extract_issue_number(subject: &str) -> Option<&str> {
-    let bytes = subject.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b'#' {
-            continue;
-        }
-        if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
-            continue;
-        }
-        let start = idx + 1;
-        let mut end = start;
-        while end < bytes.len() && bytes[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end > start {
-            return Some(&subject[start..end]);
-        }
-    }
-    None
-}
-
-fn rework_reason(subject: &str) -> Option<&'static str> {
-    let trimmed = subject.trim_start();
-    if trimmed.starts_with("revert") || trimmed.starts_with("Revert") {
-        Some("revert")
-    } else if trimmed.starts_with("fix:") || trimmed.starts_with("fix(") {
-        Some("fix")
-    } else {
-        None
-    }
-}
+/// The fields of a run asked of `gh run list --json`.
+const GH_RUN_FIELDS: &str = "headSha,workflowDatabaseId,status,conclusion";
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GhRunEntry {
-    #[serde(rename = "headSha")]
-    head_sha: Option<String>,
+    head_sha: String,
+    workflow_database_id: u64,
+    status: String,
+    /// Empty until the run is completed.
     conclusion: Option<String>,
 }
 
-/// Parse JSON output of `gh run list --json headSha,conclusion --limit 100`
-/// into a map from commit SHA to first-pass CI status (`true` when the latest
-/// completed run concluded `"success"`, `false` for failure conclusions).
-pub fn parse_gh_runs_json(json: &str) -> HashMap<String, bool> {
-    let Ok(entries) = serde_json::from_str::<Vec<GhRunEntry>>(json) else {
-        return HashMap::new();
-    };
-    let mut status_by_sha = HashMap::new();
-    for entry in entries {
-        let Some(sha) = entry
-            .head_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Some(conclusion) = entry
-            .conclusion
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        status_by_sha
-            .entry(sha.to_string())
-            .or_insert(conclusion == "success");
+/// What a run says about the code: passed, did not pass, or nothing. The one
+/// place that reads a conclusion; the module doc has the rule.
+fn observe_run(run: &GhRunEntry) -> Option<bool> {
+    if run.status != "completed" {
+        return None;
     }
-    status_by_sha
+    match run.conclusion.as_deref() {
+        Some("success") => Some(true),
+        Some("failure" | "timed_out" | "startup_failure") => Some(false),
+        _ => None,
+    }
 }
 
-fn fetch_gh_ci_status(repo_name: &str) -> Result<HashMap<String, bool>, AppError> {
+/// Parse the JSON output of `gh run list`, newest run first as `gh` writes it,
+/// into a map from commit SHA to its CI result ([`ci_by_commit`]).
+///
+/// The fields read are `headSha`, `workflowDatabaseId`, `status` and
+/// `conclusion`. Output of another shape is an error.
+pub fn parse_gh_runs_json(json: &str) -> Result<HashMap<String, bool>, AppError> {
+    let entries: Vec<GhRunEntry> = serde_json::from_str(json)
+        .map_err(|err| AppError::GitSource(format!("invalid output of gh run list: {err}")))?;
+    let runs: Vec<CiRun> = entries
+        .into_iter()
+        .map(|entry| CiRun {
+            passed: observe_run(&entry),
+            commit: entry.head_sha,
+            workflow: entry.workflow_database_id,
+        })
+        .collect();
+    Ok(ci_by_commit(&runs))
+}
+
+fn fetch_gh_ci_status(repo: &RepoName) -> Result<HashMap<String, bool>, AppError> {
     let output = Command::new("gh")
         .args([
             "run",
             "list",
             "--repo",
-            repo_name,
+            repo.as_str(),
             "--json",
-            "headSha,conclusion",
+            GH_RUN_FIELDS,
             "--limit",
-            "100",
+            GH_RUN_LIMIT,
         ])
         .output()
         .map_err(|err| AppError::GitSource(format!("failed to spawn gh: {err}")))?;
@@ -254,14 +341,13 @@ fn fetch_gh_ci_status(repo_name: &str) -> Result<HashMap<String, bool>, AppError
         )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_gh_runs_json(&stdout))
+    parse_gh_runs_json(&stdout)
 }
 
-/// Group parsed commits into [`WorkUnit`]s and attach post-merge rework facts
-/// when a subsequent `fix:` / `fix(` / `revert` / `Revert` commit touches an
-/// overlapping file within `rework_window_secs`.
+/// [`work::build_work_units`] with no CI result observed, and only commits whose
+/// subjects say so as rework.
 pub fn build_work_units(
-    repo_name: &str,
+    repo_name: &RepoName,
     rework_window_secs: u64,
     commits: &[GitCommit],
 ) -> Result<Vec<WorkUnit>, AppError> {
@@ -269,11 +355,9 @@ pub fn build_work_units(
     build_work_units_with_ci(repo_name, rework_window_secs, commits, &empty_ci)
 }
 
-/// Group parsed commits into [`WorkUnit`]s, applying optional per-commit CI
-/// observations from `ci_by_sha` (defaulting to `true` when a commit has no
-/// recorded run) and attaching post-merge rework facts.
+/// [`build_work_units`], with the observed CI results of `ci_by_sha`.
 pub fn build_work_units_with_ci(
-    repo_name: &str,
+    repo_name: &RepoName,
     rework_window_secs: u64,
     commits: &[GitCommit],
     ci_by_sha: &HashMap<String, bool>,
@@ -281,155 +365,79 @@ pub fn build_work_units_with_ci(
     build_work_units_with_options(repo_name, rework_window_secs, commits, ci_by_sha, false)
 }
 
-/// Group parsed commits into [`WorkUnit`]s, applying optional per-commit CI
-/// observations from `ci_by_sha` and attaching post-merge rework facts.
-///
-/// When `rework_by_file_overlap` is `true`, any subsequent commit touching an
-/// overlapping file within `rework_window_secs` records rework even without a
-/// `fix:` / `revert` subject prefix.
+/// [`build_work_units_with_ci`], with a choice of what counts as rework
+/// ([`work::build_work_units`] has the rules).
 pub fn build_work_units_with_options(
-    repo_name: &str,
+    repo_name: &RepoName,
     rework_window_secs: u64,
     commits: &[GitCommit],
     ci_by_sha: &HashMap<String, bool>,
     rework_by_file_overlap: bool,
 ) -> Result<Vec<WorkUnit>, AppError> {
-    let mut units: Vec<WorkUnit> = Vec::new();
-    let mut unit_files: Vec<BTreeSet<String>> = Vec::new();
-    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut commit_keys: Vec<String> = Vec::with_capacity(commits.len());
+    Ok(work::build_work_units(
+        repo_name,
+        rework_window_secs,
+        commits,
+        ci_by_sha,
+        rework_by_file_overlap,
+    )?)
+}
 
-    for commit in commits {
-        let key = match extract_issue_number(&commit.subject) {
-            Some(num) => numbered_key(repo_name, num),
-            None => commit.short_hash.clone(),
-        };
-        commit_keys.push(key.clone());
+fn read_work_units(repo: &GitRepo, rework_window_secs: u64) -> Result<Vec<WorkUnit>, AppError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&repo.path)
+        .args([
+            "log",
+            "--reverse",
+            "--format=%x1e%H%x1f%h%x1f%ct%x1f%s%x1f",
+            "--name-only",
+        ])
+        .output()
+        .map_err(|err| AppError::GitSource(format!("failed to spawn git: {err}")))?;
 
-        let commit_ci_pass = ci_by_sha
-            .get(&commit.hash)
-            .or_else(|| ci_by_sha.get(&commit.short_hash))
-            .copied()
-            .unwrap_or(true);
-
-        if let Some(&idx) = key_to_idx.get(&key) {
-            let wu = &mut units[idx];
-            wu.commits.push(commit.short_hash.clone());
-            if commit.timestamp < wu.started_at {
-                wu.started_at = commit.timestamp;
-            }
-            wu.merged_at = Some(
-                wu.merged_at
-                    .map_or(commit.timestamp, |prev| prev.max(commit.timestamp)),
-            );
-            wu.judgement.ci_first_pass &= commit_ci_pass;
-            unit_files[idx].extend(commit.files.iter().cloned());
-        } else {
-            let id = new_work_unit_id(repo_name.to_string(), key.clone())?;
-            let wu = new_work_unit(
-                id,
-                vec![commit.short_hash.clone()],
-                commit.timestamp,
-                Some(commit.timestamp),
-                commit_ci_pass,
-            );
-            let idx = units.len();
-            units.push(wu);
-            unit_files.push(commit.files.iter().cloned().collect());
-            key_to_idx.insert(key, idx);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("does not have any commits yet") {
+            return Ok(Vec::new());
         }
+        return Err(AppError::GitSource(format!(
+            "git log failed for {} ({}): {}",
+            repo.name,
+            output.status,
+            stderr.trim()
+        )));
     }
 
-    for (commit, commit_key) in commits.iter().zip(commit_keys.iter()) {
-        let reason = match rework_reason(&commit.subject) {
-            Some(r) => r,
-            None if rework_by_file_overlap => "file-overlap",
-            None => continue,
-        };
-        if commit.files.is_empty() {
-            continue;
-        }
-
-        let mut best_target: Option<(usize, u64)> = None;
-        for (idx, wu) in units.iter().enumerate() {
-            if wu.id.key == *commit_key || wu.judgement.rework.is_some() {
-                continue;
-            }
-            let Some(merged_at) = wu.merged_at else {
-                continue;
-            };
-            if merged_at > u64::MAX - rework_window_secs {
-                continue;
-            }
-            if !is_within_rework_window(merged_at, commit.timestamp, rework_window_secs) {
-                continue;
-            }
-            let overlaps = commit
-                .files
-                .iter()
-                .any(|file| unit_files[idx].contains(file));
-            if !overlaps {
-                continue;
-            }
-            if best_target.is_none_or(|(_, prev_merged)| merged_at > prev_merged) {
-                best_target = Some((idx, merged_at));
-            }
-        }
-
-        if let Some((target_idx, _)) = best_target {
-            record_rework(
-                &mut units[target_idx],
-                ReworkFact {
-                    rework_at: commit.timestamp,
-                    reason: reason.to_string(),
-                },
-                rework_window_secs,
-            )?;
-        }
-    }
-
-    Ok(units)
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let commits = parse_git_log(&stdout)?;
+    let ci_by_sha = if repo.gh_ci {
+        fetch_gh_ci_status(&repo.name)?
+    } else {
+        HashMap::new()
+    };
+    build_work_units_with_options(
+        &repo.name,
+        rework_window_secs,
+        &commits,
+        &ci_by_sha,
+        repo.rework_by_file_overlap,
+    )
 }
 
 impl GitSource for GitCliSource {
-    fn read_work_units(&self) -> Result<Vec<WorkUnit>, AppError> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo_path)
-            .args([
-                "log",
-                "--reverse",
-                "--format=%x1e%H%x1f%h%x1f%ct%x1f%s%x1f",
-                "--name-only",
-            ])
-            .output()
-            .map_err(|err| AppError::GitSource(format!("failed to spawn git: {err}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("does not have any commits yet") {
-                return Ok(Vec::new());
-            }
-            return Err(AppError::GitSource(format!(
-                "git log failed ({}): {}",
-                output.status,
-                stderr.trim()
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let commits = parse_git_log(&stdout)?;
-        let ci_by_sha = if self.gh_ci {
-            fetch_gh_ci_status(&self.repo_name)?
-        } else {
-            HashMap::new()
-        };
-        build_work_units_with_options(
-            &self.repo_name,
-            self.rework_window_secs,
-            &commits,
-            &ci_by_sha,
-            self.rework_by_file_overlap,
-        )
+    fn read_repos(&self) -> Result<Vec<RepoWork>, AppError> {
+        self.repos
+            .iter()
+            .map(|repo| {
+                let rework_window_secs = repo.rework_window_days.saturating_mul(SECS_PER_DAY);
+                Ok(new_repo_work(
+                    repo.name.clone(),
+                    rework_window_secs,
+                    repo.fallback_window_secs,
+                    read_work_units(repo, rework_window_secs)?,
+                )?)
+            })
+            .collect()
     }
 }

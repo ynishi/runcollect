@@ -5,10 +5,13 @@
 //!
 //! Two layers, inner to outer.
 //!
-//! - [`domain`]: the rules and types of the problem (`WorkUnit`,
-//!   `AttributionLedger`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`).
-//!   Pure: no file system, process, environment, network, clock or randomness.
-//!   Those come in as values.
+//! - [`domain`], with [`work`] and [`price`] on it: the rules and types of the
+//!   problem. Pure: no file system, process, environment, network, clock or
+//!   randomness. Those come in as values.
+//!   - [`domain`]: `WorkUnit`, `AttributionLedger`, `CollectedFacts`,
+//!     `RepoView`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`.
+//!   - [`work`]: the work units that a history and its CI runs give.
+//!   - [`price`]: the cost of a call.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -18,36 +21,61 @@
 //! `just rsfx-check` fails when the two differ. rsfx checks which layer uses
 //! which (`#[deps]`) and what a layer may do (`#[allow_effects]`), and
 //! `arch-lint.toml` at the workspace root checks the generated code.
+//!
+//! What a function promises is its `ensures`. A debug build holds it to that at
+//! every call, and `rsfx test` tries it with made-up arguments. The rules over
+//! several functions are the `#[property]` functions, most of them in the module
+//! `properties`, which is there only for tests.
 
 #![warn(missing_docs)]
+#![allow(clippy::clone_on_copy)]
 
 pub mod domain {
     //! Pure domain types and rules for `runcollect`.
     //!
     //! Defines three domain aggregates (`WorkUnit`, `AttributionLedger`,
-    //! `ProcessTimeline`), a linear public-release gate (`PublicSnapshot` ->
-    //! `ClearedSnapshot`), typed domain errors (`DomainError`), `runchart`
-    //! conversion DTOs (`RunchartTrial`, `RunchartJudgement`), and attribution
-    //! diagnostics (`DoctorReport`).
+    //! `ProcessTimeline`), the facts of one collection and the view of one
+    //! repository in them (`CollectedFacts` -> `RepoView`), a linear public-release
+    //! gate (`PublicSnapshot` -> `ClearedSnapshot`), typed domain errors
+    //! (`DomainError`), `runchart` conversion DTOs (`RunchartTrial`,
+    //! `RunchartJudgement`), and attribution diagnostics (`DoctorReport`,
+    //! `OverallReport`).
     //!
     //! Pure: nothing here touches the file system, a process, the environment, the
     //! network, the clock or a random source. External inputs (ledger entries,
     //! repository metadata, timestamps) are passed in as values.
     //!
+    //! ```text
+    //! UnattributedRow ──> attribute_row_with_lookback ──> AttributedRow (one Placement)
+    //!                                                          │
+    //!                  CollectedFacts <────────────────────────┘
+    //!                    │        │
+    //!      select_repo <─┘        └─> build_overall_report (every row once)
+    //!          │
+    //!       RepoView ──> build_public_snapshot / to_runchart_* / build_doctor_report
+    //! ```
+    //!
     //! # Invariants
     //!
     //! - **Attribution transparency**: every `UnattributedRow` is a `#[linear]`
     //!   resource that must be consumed exactly once by
-    //!   `attribute_row_with_lookback`, classifying it as `ExplicitTag`,
-    //!   `TimeWindowFallback`, or `Unallocated`. Token and cost totals are
-    //!   conserved (`allocated + unallocated == input`).
-    //! - **Primary-source judgements**: quality observations (first-pass CI status,
-    //!   1-based monotonic review rounds, post-merge rework within a configurable
-    //!   window) come from primary sources without heuristic scoring.
+    //!   `attribute_row_with_lookback`, which gives it one `Placement`: at most one
+    //!   work unit over all repositories. Its tokens and cost are not changed, and
+    //!   totals are only ever computed from the rows.
+    //! - **Absent is not zero**: a cost nobody gave, a CI result nobody observed and
+    //!   a rework window that is still open are `None` or not settled. They are
+    //!   never counted as `0`, as a success, or as "no rework".
+    //! - **Primary-source judgements**: quality observations (CI results, 1-based
+    //!   monotonic review rounds, post-merge rework within a configurable window)
+    //!   come from primary sources without heuristic scoring.
+    //! - **One repository at a time**: `select_repo` decides what is shown of a
+    //!   repository. Nothing of another one, not even a count, is in a `RepoView`.
     //! - **Public snapshot allowlist**: `PublicSnapshot` contains only allowlisted
     //!   structural fields and never holds free-form text (prompts, diffs, full
     //!   commit bodies), local paths, credentials, or personal identifiers.
     //!   `ClearedSnapshot` is a `#[linear]` token minted only by `clear_for_public`.
+
+    use std::collections::{BTreeMap, BTreeSet};
 
     use std::fmt;
 
@@ -84,10 +112,64 @@ pub mod domain {
             /// Configured post-merge rework window in seconds.
             window_secs: u64,
         },
+        /// The same repository was given twice in one collection.
+        DuplicateRepo {
+            /// The repository, as written the second time.
+            repo: RepoName,
+        },
+        /// Rows that name no repository were to be placed by time, over other than
+        /// one repository.
+        UntaggedByTimeNeedsOneRepo,
+        /// A repository has to be chosen: other than one was collected.
+        RepoNotChosen {
+            /// The collected repositories.
+            collected: Vec<RepoName>,
+        },
+        /// The chosen repository was not collected.
+        RepoNotCollected {
+            /// The chosen repository.
+            repo: RepoName,
+            /// The collected repositories.
+            collected: Vec<RepoName>,
+        },
+        /// A work unit was given as work of a repository other than its own.
+        WorkUnitOfOtherRepo {
+            /// The repository whose work it was given as.
+            repo: RepoName,
+            /// The work unit.
+            unit: WorkUnitId,
+        },
+        /// The same work unit was given twice in one collection.
+        DuplicateWorkUnit {
+            /// The work unit.
+            unit: WorkUnitId,
+        },
+        /// The rework window of a work unit that is not merged cannot have ended.
+        SettledWithoutMerge {
+            /// The work unit.
+            unit: WorkUnitId,
+        },
+        /// A row was placed in a work unit that is not in the collection.
+        UnknownWorkUnit {
+            /// The call of the row.
+            call_id: String,
+            /// The work unit.
+            unit: WorkUnitId,
+        },
+        /// The same call was given twice in one collection.
+        DuplicateCall {
+            /// The call.
+            call_id: String,
+        },
+        /// A price of a model is negative or not finite.
+        InvalidPrice {
+            /// The model.
+            model: String,
+        },
         /// Snapshot repository is not present in the public repository allowlist.
         RepoNotAllowed {
-            /// Repository identifier that was rejected.
-            repo: String,
+            /// Repository that was rejected.
+            repo: RepoName,
         },
         /// A forbidden leak pattern was detected in a public snapshot field.
         LeakDetected {
@@ -103,6 +185,15 @@ pub mod domain {
             /// Timestamp of the event being appended.
             actual: u64,
         },
+    }
+
+    /// The names, separated by commas.
+    fn join_names(repos: &[RepoName]) -> String {
+        repos
+            .iter()
+            .map(RepoName::as_str)
+            .collect::<Vec<&str>>()
+            .join(", ")
     }
 
     impl fmt::Display for DomainError {
@@ -130,6 +221,49 @@ pub mod domain {
                     f,
                     "rework timestamp {rework_at} exceeds merge {merged_at} + window {window_secs}s"
                 ),
+                DomainError::DuplicateRepo { repo } => {
+                    write!(f, "repository `{repo}` is given twice")
+                }
+                DomainError::UntaggedByTimeNeedsOneRepo => write!(
+                    f,
+                    "rows that name no repository can be placed by time only when one repository is collected"
+                ),
+                DomainError::RepoNotChosen { collected } => write!(
+                    f,
+                    "choose one of the collected repositories: {}",
+                    join_names(collected)
+                ),
+                DomainError::RepoNotCollected { repo, collected } => write!(
+                    f,
+                    "repository `{repo}` was not collected; collected: {}",
+                    join_names(collected)
+                ),
+                DomainError::WorkUnitOfOtherRepo { repo, unit } => write!(
+                    f,
+                    "work unit `{}` of `{}` is given as work of `{repo}`",
+                    unit.key, unit.repo
+                ),
+                DomainError::DuplicateWorkUnit { unit } => write!(
+                    f,
+                    "work unit `{}` of `{}` is given twice",
+                    unit.key, unit.repo
+                ),
+                DomainError::SettledWithoutMerge { unit } => write!(
+                    f,
+                    "the rework window of work unit `{}` of `{}` has ended, but it is not merged",
+                    unit.key, unit.repo
+                ),
+                DomainError::UnknownWorkUnit { call_id, unit } => write!(
+                    f,
+                    "call `{call_id}` is placed in work unit `{}` of `{}`, which was not collected",
+                    unit.key, unit.repo
+                ),
+                DomainError::DuplicateCall { call_id } => {
+                    write!(f, "call `{call_id}` is given twice")
+                }
+                DomainError::InvalidPrice { model } => {
+                    write!(f, "a price of `{model}` is not a number of 0 or more")
+                }
                 DomainError::RepoNotAllowed { repo } => {
                     write!(f, "repository `{repo}` is not in the public allowlist")
                 }
@@ -146,22 +280,96 @@ pub mod domain {
 
     impl std::error::Error for DomainError {}
 
-    /// Unique identifier for a work unit within a repository.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct WorkUnitId {
-        /// Repository slug (e.g. `owner/repo`).
-        pub repo: String,
-        /// Work-unit key (e.g. `pr#42` or `issue#17`).
-        pub key: String,
+    /// Name of a repository, as `owner/name` or a bare name.
+    ///
+    /// It keeps the spelling it was written in, and that is what is output. Two
+    /// names that differ only in upper and lower case are equal: every comparison
+    /// of repositories, the public allowlist included, goes through this `Eq`.
+    #[derive(Debug, Clone)]
+    pub struct RepoName(String);
+
+    impl RepoName {
+        /// Read a repository name, ignoring surrounding whitespace. `None` when
+        /// nothing is left.
+        pub fn parse(name: &str) -> Option<RepoName> {
+            let name = name.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(RepoName(name.to_string()))
+            }
+        }
+
+        /// The name as it was written.
+        pub fn as_str(&self) -> &str {
+            &self.0
+        }
     }
 
-    /// Construct a validated [`WorkUnitId`] whose `repo` and `key` are non-empty.
-    pub fn new_work_unit_id(repo: String, key: String) -> Result<WorkUnitId, DomainError> {
-        if repo.trim().is_empty() {
-            return Err(DomainError::EmptyField {
-                field: "repo".to_string(),
-            });
+    impl PartialEq for RepoName {
+        fn eq(&self, other: &RepoName) -> bool {
+            self.0
+                .chars()
+                .flat_map(char::to_lowercase)
+                .eq(other.0.chars().flat_map(char::to_lowercase))
         }
+    }
+
+    impl Eq for RepoName {}
+
+    impl fmt::Display for RepoName {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    /// Read a [`RepoName`], with an error for an empty one.
+    pub fn new_repo_name(name: &str) -> Result<RepoName, DomainError> {
+        RepoName::parse(name).ok_or_else(|| DomainError::EmptyField {
+            field: "repo".to_string(),
+        })
+    }
+
+    /// Check that no repository is given twice.
+    pub fn check_distinct_repos(repos: &[RepoName]) -> Result<(), DomainError> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_check_distinct_repos(repos);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_ok()
+                    == repos
+                        .iter()
+                        .all(|repo| repos.iter().filter(|other| *other == repo).count() == 1),
+                "{}",
+                "rsfx ensures failed: result.is_ok()\n        == repos.iter().all(|repo| repos.iter().filter(|other| *other == repo).count() == 1)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_check_distinct_repos(repos: &[RepoName]) -> Result<(), DomainError> {
+        for (idx, repo) in repos.iter().enumerate() {
+            if repos[..idx].contains(repo) {
+                return Err(DomainError::DuplicateRepo { repo: repo.clone() });
+            }
+        }
+        Ok(())
+    }
+
+    /// Unique identifier for a work unit: the repository and the key together. A
+    /// key alone can be the same in two repositories, as an abbreviated hash can.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WorkUnitId {
+        // The derived `==` compares in this order, and the keys differ most often.
+        /// Work-unit key (e.g. `acme/demo#42` or a short commit hash).
+        pub key: String,
+        /// Repository the work was done in.
+        pub repo: RepoName,
+    }
+
+    /// Construct a validated [`WorkUnitId`] whose `key` is non-empty.
+    pub fn new_work_unit_id(repo: RepoName, key: String) -> Result<WorkUnitId, DomainError> {
         if key.trim().is_empty() {
             return Err(DomainError::EmptyField {
                 field: "key".to_string(),
@@ -193,12 +401,16 @@ pub mod domain {
     /// Primary-source quality facts for a work unit.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct JudgementFact {
-        /// Whether CI passed on the first attempt without reruns or fixups.
-        pub ci_first_pass: bool,
+        /// The CI result of the unit, as [`ci_verdict`] gives it. `None` when no
+        /// CI result was observed.
+        pub ci_first_pass: Option<bool>,
         /// Ordered 1-based review rounds recorded for this work unit.
         pub review_rounds: Vec<ReviewRound>,
-        /// Post-merge rework observed within the configured rework window, if any.
+        /// Post-merge rework found so far within the configured window, if any.
         pub rework: Option<ReworkFact>,
+        /// Whether the rework window had ended when the facts were collected
+        /// ([`is_rework_settled`]). Until then `rework: None` is not an answer.
+        pub rework_settled: bool,
     }
 
     /// Aggregate root representing a single unit of engineering work.
@@ -216,13 +428,135 @@ pub mod domain {
         pub judgement: JudgementFact,
     }
 
-    /// Construct a new [`WorkUnit`] with an empty review list and no rework.
+    /// The work of one repository, with the windows that hold for it. Made by
+    /// [`new_repo_work`], so every unit is of the repository.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RepoWork {
+        repo: RepoName,
+        rework_window_secs: u64,
+        fallback_window_secs: u64,
+        work_units: Vec<WorkUnit>,
+    }
+
+    impl RepoWork {
+        fn checked(
+            repo: RepoName,
+            rework_window_secs: u64,
+            fallback_window_secs: u64,
+            work_units: Vec<WorkUnit>,
+        ) -> Result<RepoWork, DomainError> {
+            if let Some(other) = work_units.iter().find(|unit| unit.id.repo != repo) {
+                return Err(DomainError::WorkUnitOfOtherRepo {
+                    unit: other.id.clone(),
+                    repo,
+                });
+            }
+            Ok(RepoWork {
+                repo,
+                rework_window_secs,
+                fallback_window_secs,
+                work_units,
+            })
+        }
+
+        /// The repository.
+        pub fn repo(&self) -> &RepoName {
+            &self.repo
+        }
+
+        /// How long after a merge rework is looked for, in seconds.
+        pub fn rework_window_secs(&self) -> u64 {
+            self.rework_window_secs
+        }
+
+        /// How long before the start of a unit a row still counts by time, and how
+        /// long a unit that is not merged lasts, in seconds.
+        pub fn fallback_window_secs(&self) -> u64 {
+            self.fallback_window_secs
+        }
+
+        /// The work units of the repository.
+        pub fn work_units(&self) -> &[WorkUnit] {
+            &self.work_units
+        }
+    }
+
+    /// Construct the [`RepoWork`] of `repo`. A unit of another repository is an
+    /// error.
+    pub fn new_repo_work(
+        repo: RepoName,
+        rework_window_secs: u64,
+        fallback_window_secs: u64,
+        work_units: Vec<WorkUnit>,
+    ) -> Result<RepoWork, DomainError> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = repo.clone();
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = work_units.clone();
+        #[allow(clippy::let_unit_value)]
+        let result =
+            __rsfx_body_new_repo_work(repo, rework_window_secs, fallback_window_secs, work_units);
+        #[cfg(debug_assertions)]
+        {
+            let repo = __rsfx_kept0;
+            let work_units = __rsfx_kept1;
+            assert!(
+                result.is_ok() == work_units.iter().all(|unit| unit.id.repo == repo),
+                "{}",
+                "rsfx ensures failed: result.is_ok() == work_units.iter().all(|unit| unit.id.repo == repo)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_new_repo_work(
+        repo: RepoName,
+        rework_window_secs: u64,
+        fallback_window_secs: u64,
+        work_units: Vec<WorkUnit>,
+    ) -> Result<RepoWork, DomainError> {
+        RepoWork::checked(repo, rework_window_secs, fallback_window_secs, work_units)
+    }
+
+    /// Decide for each unit of `work` whether its rework window had ended at `now`
+    /// ([`is_rework_settled`]).
+    pub fn settle_rework(work: &mut RepoWork, now: u64) {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_settle_rework(work, now);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                work.work_units.iter().all(|unit| {
+                    !unit.judgement.rework_settled
+                        || unit.merged_at.is_some_and(|merged| merged < now)
+                }),
+                "{}",
+                "rsfx ensures failed: work.work_units.iter().all(|unit| {\n        !unit.judgement.rework_settled || unit.merged_at.is_some_and(|merged| merged < now)\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_settle_rework(work: &mut RepoWork, now: u64) {
+        for unit in &mut work.work_units {
+            unit.judgement.rework_settled =
+                is_rework_settled(unit.merged_at, work.rework_window_secs, now);
+        }
+    }
+
+    /// Take the work units out of the work of every repository, in order.
+    pub fn into_work_units(works: Vec<RepoWork>) -> Vec<WorkUnit> {
+        works.into_iter().flat_map(|work| work.work_units).collect()
+    }
+
+    /// Construct a new [`WorkUnit`] with an empty review list, no rework, and a
+    /// rework window that is not settled.
     pub fn new_work_unit(
         id: WorkUnitId,
         commits: Vec<String>,
         started_at: u64,
         merged_at: Option<u64>,
-        ci_first_pass: bool,
+        ci_first_pass: Option<bool>,
     ) -> WorkUnit {
         WorkUnit {
             id,
@@ -233,12 +567,96 @@ pub mod domain {
                 ci_first_pass,
                 review_rounds: Vec::new(),
                 rework: None,
+                rework_settled: false,
             },
         }
     }
 
+    /// The result of several observed CI results: passed when all of them passed,
+    /// and `None` when there is none.
+    ///
+    /// The one rule for the workflows of a commit and for the commits of a unit.
+    /// Pass only what was observed: a missing result is left out, not made up.
+    pub fn ci_verdict(observed: &[bool]) -> Option<bool> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_ci_verdict(observed);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none() == observed.is_empty(),
+                "{}",
+                "rsfx ensures failed: result.is_none() == observed.is_empty()"
+            );
+            assert!(
+                (result == Some(false)) == observed.contains(&false),
+                "{}",
+                "rsfx ensures failed: (result == Some(false)) == observed.contains(&false)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_ci_verdict(observed: &[bool]) -> Option<bool> {
+        if observed.is_empty() {
+            None
+        } else {
+            Some(observed.iter().all(|passed| *passed))
+        }
+    }
+
+    /// The last second of the rework window of a unit merged at `merged_at`. The one
+    /// place that computes it. A window too long for a timestamp never ends.
+    pub fn rework_window_end(merged_at: u64, window_secs: u64) -> u64 {
+        merged_at.saturating_add(window_secs)
+    }
+
+    /// Whether the rework window of a unit had ended at `now`, that is, `now` is
+    /// after [`rework_window_end`]. Never for a unit that is not merged.
+    pub fn is_rework_settled(merged_at: Option<u64>, window_secs: u64, now: u64) -> bool {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = merged_at.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_is_rework_settled(merged_at, window_secs, now);
+        #[cfg(debug_assertions)]
+        {
+            let merged_at = __rsfx_kept0;
+            assert!(
+                result
+                    == merged_at.is_some_and(|merged| {
+                        u128::from(now) > u128::from(merged) + u128::from(window_secs)
+                    }),
+                "{}",
+                "rsfx ensures failed: result\n        == merged_at.is_some_and(|merged| {\n            u128::from(now) > u128::from(merged) + u128::from(window_secs)\n        })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_is_rework_settled(merged_at: Option<u64>, window_secs: u64, now: u64) -> bool {
+        merged_at.is_some_and(|merged| rework_window_end(merged, window_secs) < now)
+    }
+
     /// Compute elapsed lead time in seconds when `merged_at >= started_at`.
     pub fn lead_time_secs(unit: &WorkUnit) -> Option<u64> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_lead_time_secs(unit);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|secs| unit.merged_at == unit.started_at.checked_add(secs)),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|secs| unit.merged_at == unit.started_at.checked_add(secs))"
+            );
+            assert!(
+                result.is_some() || unit.merged_at.is_none_or(|merged| merged < unit.started_at),
+                "{}",
+                "rsfx ensures failed: result.is_some() || unit.merged_at.is_none_or(|merged| merged < unit.started_at)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_lead_time_secs(unit: &WorkUnit) -> Option<u64> {
         match unit.merged_at {
             Some(merged) if merged >= unit.started_at => Some(merged - unit.started_at),
             _ => None,
@@ -269,14 +687,31 @@ pub mod domain {
         merged_at - started_at
     }
 
-    /// Check whether `rework_at` lies within `[merged_at, merged_at + window_secs]`.
+    /// Check whether `rework_at` lies between `merged_at` and [`rework_window_end`],
+    /// both included.
     pub fn is_within_rework_window(merged_at: u64, rework_at: u64, window_secs: u64) -> bool {
-        assert!(
-            merged_at <= u64::MAX - window_secs,
-            "{}",
-            "rsfx requires failed: merged_at <= u64::MAX - window_secs"
-        );
-        rework_at >= merged_at && rework_at <= merged_at + window_secs
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_is_within_rework_window(merged_at, rework_at, window_secs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    == rework_at
+                        .checked_sub(merged_at)
+                        .is_some_and(|after| after <= window_secs),
+                "{}",
+                "rsfx ensures failed: result == rework_at.checked_sub(merged_at).is_some_and(|after| after <= window_secs)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_is_within_rework_window(
+        merged_at: u64,
+        rework_at: u64,
+        window_secs: u64,
+    ) -> bool {
+        rework_at >= merged_at && rework_at <= rework_window_end(merged_at, window_secs)
     }
 
     /// Append a [`ReviewRound`] to a [`WorkUnit`], enforcing 1-based monotonic numbering.
@@ -292,8 +727,8 @@ pub mod domain {
         Ok(())
     }
 
-    /// Record a [`ReworkFact`] on a merged [`WorkUnit`] if it falls within
-    /// `merged_at <= rework_at <= merged_at + window_secs`.
+    /// Record a [`ReworkFact`] on a merged [`WorkUnit`] if it falls within the
+    /// rework window ([`is_within_rework_window`]).
     pub fn record_rework(
         unit: &mut WorkUnit,
         rework: ReworkFact,
@@ -314,8 +749,7 @@ pub mod domain {
                 rework_at: rework.rework_at,
             });
         }
-        let deadline = merged_at.saturating_add(window_secs);
-        if rework.rework_at > deadline {
+        if !is_within_rework_window(merged_at, rework.rework_at, window_secs) {
             return Err(DomainError::ReworkOutsideWindow {
                 merged_at,
                 rework_at: rework.rework_at,
@@ -324,24 +758,6 @@ pub mod domain {
         }
         unit.judgement.rework = Some(rework);
         Ok(())
-    }
-
-    /// Name of a repository, as `owner/name` or a bare name. Upper and lower case
-    /// are the same.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct RepoName(String);
-
-    impl RepoName {
-        /// Read a repository name, ignoring surrounding whitespace. `None` when
-        /// nothing is left.
-        pub fn parse(name: &str) -> Option<RepoName> {
-            let name = name.trim();
-            if name.is_empty() {
-                None
-            } else {
-                Some(RepoName(name.to_lowercase()))
-            }
-        }
     }
 
     /// A commit hash, full or abbreviated.
@@ -383,8 +799,9 @@ pub mod domain {
         pub numbers: Vec<String>,
     }
 
-    /// The work-unit key of issue or pull request `number` of the repository `repo`.
-    pub fn numbered_key(repo: &str, number: &str) -> String {
+    /// The work-unit key of issue or pull request `number` of the repository
+    /// `repo`, in the spelling of `repo`.
+    pub fn numbered_key(repo: &RepoName, number: &str) -> String {
         format!("{repo}#{number}")
     }
 
@@ -401,25 +818,42 @@ pub mod domain {
         pub model: String,
         /// Total tokens consumed by this call.
         pub tokens: u64,
-        /// Cost of this call in micro-USD (1 USD = 1_000_000 micros).
-        pub cost_micros: u64,
+        /// Cost of this call in micro-USD (1 USD = 1_000_000 micros), or `None`
+        /// when nothing gives it. `Some(0)` is a call that cost nothing.
+        pub cost_micros: Option<u64>,
         /// What the row says about the work it was for.
         pub marks: WorkMarks,
         /// Unix timestamp (seconds) of the call.
         pub timestamp: u64,
     }
 
-    /// Method by which a token ledger row was attributed.
+    /// How a row was matched to its work unit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MatchedBy {
+        /// A mark of the row names the unit: a key, a commit, or a number in a
+        /// repository.
+        Mark,
+        /// The call was made in the time window of the unit.
+        Time,
+    }
+
+    /// Where a row went: at most one work unit, over all repositories.
+    ///
+    /// Only [`attribute_row_with_lookback`] decides one.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum AttributionMethod {
-        /// Matched the work unit a mark of the row names: a key, a commit, or a
-        /// number in a repository.
-        ExplicitTag,
-        /// Fell back to matching an active work-unit time window.
-        TimeWindowFallback,
-        /// No mark named a work unit, and no time window of a unit the row may be
-        /// for held it; retained for diagnostics.
-        Unallocated,
+    pub enum Placement {
+        /// A work unit, and how the row was matched to it.
+        Unit {
+            /// The work unit.
+            unit: WorkUnitId,
+            /// How the row was matched.
+            by: MatchedBy,
+        },
+        /// No work unit.
+        Unplaced {
+            /// The repositories the row names, each once. Empty when it names none.
+            repos: Vec<RepoName>,
+        },
     }
 
     /// Token ledger row after classification into the attribution ledger.
@@ -433,44 +867,139 @@ pub mod domain {
         pub model: String,
         /// Total tokens consumed by this call.
         pub tokens: u64,
-        /// Cost of this call in micro-USD.
-        pub cost_micros: u64,
-        /// Target work-unit key when allocated, or `None` when unallocated.
-        pub work_unit_key: Option<String>,
-        /// Classification method used for this row.
-        pub method: AttributionMethod,
+        /// Cost of this call in micro-USD, or `None` when nothing gives it.
+        pub cost_micros: Option<u64>,
+        /// Where the row went.
+        pub placement: Placement,
         /// Unix timestamp (seconds) of the call.
         pub timestamp: u64,
     }
 
-    /// Aggregate root holding all attributed and unallocated ledger rows with
-    /// running totals for conservation checks.
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    /// Aggregate root holding every attributed row. It holds no totals:
+    /// [`total_rows`] computes them from the rows.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct AttributionLedger {
         /// All classified rows in processing order.
         pub rows: Vec<AttributedRow>,
-        /// Sum of tokens across `ExplicitTag` and `TimeWindowFallback` rows.
-        pub allocated_tokens: u64,
-        /// Sum of tokens across `Unallocated` rows.
-        pub unallocated_tokens: u64,
-        /// Sum of cost (micro-USD) across allocated rows.
-        pub allocated_cost_micros: u64,
-        /// Sum of cost (micro-USD) across unallocated rows.
-        pub unallocated_cost_micros: u64,
     }
 
     /// Create an empty [`AttributionLedger`].
     pub fn new_attribution_ledger() -> AttributionLedger {
-        AttributionLedger {
-            rows: Vec::new(),
-            allocated_tokens: 0,
-            unallocated_tokens: 0,
-            allocated_cost_micros: 0,
-            unallocated_cost_micros: 0,
+        AttributionLedger { rows: Vec::new() }
+    }
+
+    /// Totals of a set of rows.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct RowTotals {
+        /// Number of rows.
+        pub row_count: u64,
+        /// Number of rows with no cost.
+        pub unpriced_rows: u64,
+        /// Sum of tokens.
+        pub tokens: u64,
+        /// Sum of the costs (micro-USD) of the rows that have one, or `None` when
+        /// no row has one.
+        pub cost_micros: Option<u64>,
+    }
+
+    impl RowTotals {
+        /// The cost of all the rows together. `None` when there is no row, or when
+        /// a row has no cost: the sum of the others would read as the whole.
+        pub fn whole_cost_micros(&self) -> Option<u64> {
+            if self.unpriced_rows == 0 {
+                self.cost_micros
+            } else {
+                None
+            }
         }
     }
 
-    /// When `unit` ended: `merged_at`, or `started_at + fallback_window_secs` for
+    /// Compute the totals of `rows`. Every total of tokens, costs and row counts
+    /// (of a unit, an account, a model, a repository, or everything) is computed
+    /// here. Costs are whole micro-USD, so the sum rounds nothing.
+    pub fn total_rows(rows: &[&AttributedRow]) -> RowTotals {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_total_rows(rows);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.row_count == rows.len() as u64,
+                "{}",
+                "rsfx ensures failed: result.row_count == rows.len() as u64"
+            );
+            assert!(
+                result.unpriced_rows <= result.row_count,
+                "{}",
+                "rsfx ensures failed: result.unpriced_rows <= result.row_count"
+            );
+            assert!(
+                result.row_count - result.unpriced_rows
+                    == rows.iter().filter(|row| row.cost_micros.is_some()).count() as u64,
+                "{}",
+                "rsfx ensures failed: result.row_count - result.unpriced_rows\n        == rows.iter().filter(|row| row.cost_micros.is_some()).count() as u64"
+            );
+            assert!(
+                result.cost_micros.is_none() == rows.iter().all(|row| row.cost_micros.is_none()),
+                "{}",
+                "rsfx ensures failed: result.cost_micros.is_none() == rows.iter().all(|row| row.cost_micros.is_none())"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_total_rows(rows: &[&AttributedRow]) -> RowTotals {
+        let mut totals = RowTotals::default();
+        for row in rows {
+            totals.row_count = totals.row_count.saturating_add(1);
+            totals.tokens = totals.tokens.saturating_add(row.tokens);
+            match row.cost_micros {
+                Some(cost) => {
+                    totals.cost_micros =
+                        Some(totals.cost_micros.unwrap_or_default().saturating_add(cost));
+                }
+                None => totals.unpriced_rows = totals.unpriced_rows.saturating_add(1),
+            }
+        }
+        totals
+    }
+
+    /// Whether the row went to the unit `id`.
+    fn is_row_of(row: &AttributedRow, id: &WorkUnitId) -> bool {
+        match &row.placement {
+            Placement::Unit { unit, .. } => unit == id,
+            Placement::Unplaced { .. } => false,
+        }
+    }
+
+    /// Totals of the rows that went to the unit `id`.
+    fn unit_totals(ledger: &AttributionLedger, id: &WorkUnitId) -> RowTotals {
+        let rows: Vec<&AttributedRow> = ledger
+            .rows
+            .iter()
+            .filter(|row| is_row_of(row, id))
+            .collect();
+        total_rows(&rows)
+    }
+
+    /// The rows that went to a work unit, and the others.
+    fn split_by_allocation<'a>(
+        rows: &[&'a AttributedRow],
+    ) -> (Vec<&'a AttributedRow>, Vec<&'a AttributedRow>) {
+        rows.iter()
+            .copied()
+            .partition(|row| matches!(row.placement, Placement::Unit { .. }))
+    }
+
+    /// A work unit a row may be for, with the fallback window of its repository.
+    #[derive(Debug, Clone, Copy)]
+    struct Candidate<'a> {
+        /// The work unit.
+        unit: &'a WorkUnit,
+        /// The fallback window of its repository, in seconds.
+        window_secs: u64,
+    }
+
+    /// When a unit ended: `merged_at`, or `started_at + fallback_window_secs` for
     /// a unit that is not merged.
     fn unit_end(unit: &WorkUnit, fallback_window_secs: u64) -> u64 {
         match unit.merged_at {
@@ -481,24 +1010,20 @@ pub mod domain {
 
     /// Of several marked units, the one that ended soonest at or after `timestamp`,
     /// or else the one that ended last. Equal ends keep the order of `candidates`.
-    fn pick_unit<'a>(
-        candidates: &[&'a WorkUnit],
-        timestamp: u64,
-        fallback_window_secs: u64,
-    ) -> Option<&'a WorkUnit> {
+    fn pick_unit<'a>(candidates: &[Candidate<'a>], timestamp: u64) -> Option<&'a WorkUnit> {
         let mut following: Option<(u64, &'a WorkUnit)> = None;
         let mut preceding: Option<(u64, &'a WorkUnit)> = None;
-        for &wu in candidates {
-            let end = unit_end(wu, fallback_window_secs);
+        for candidate in candidates {
+            let end = unit_end(candidate.unit, candidate.window_secs);
             if end >= timestamp {
                 if following.is_none_or(|(best, _)| end < best) {
-                    following = Some((end, wu));
+                    following = Some((end, candidate.unit));
                 }
             } else if preceding.is_none_or(|(best, _)| end > best) {
-                preceding = Some((end, wu));
+                preceding = Some((end, candidate.unit));
             }
         }
-        following.or(preceding).map(|(_, wu)| wu)
+        following.or(preceding).map(|(_, unit)| unit)
     }
 
     /// Whether `hash` names a commit of `unit`.
@@ -506,90 +1031,384 @@ pub mod domain {
         unit.commits.iter().any(|commit| hash.names(commit))
     }
 
+    /// Whether all candidates are of one repository.
+    fn is_one_repo(candidates: &[Candidate<'_>]) -> bool {
+        candidates
+            .windows(2)
+            .all(|pair| pair[0].unit.id.repo == pair[1].unit.id.repo)
+    }
+
+    /// Bring what a mark matched down to one repository: when it matched units of
+    /// several, only those of the repositories the row names are kept. Nothing is
+    /// kept when that is still not one repository.
+    fn within_one_repo<'a>(
+        candidates: Vec<Candidate<'a>>,
+        named: &[RepoName],
+    ) -> Vec<Candidate<'a>> {
+        if is_one_repo(&candidates) {
+            return candidates;
+        }
+        let narrowed: Vec<Candidate<'a>> = candidates
+            .into_iter()
+            .filter(|candidate| named.contains(&candidate.unit.id.repo))
+            .collect();
+        if is_one_repo(&narrowed) {
+            narrowed
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether two work-unit keys are the same. Of keys such as `acme/demo#42`, what
+    /// is before the last `#` is compared as a [`RepoName`], so upper and lower case
+    /// do not matter there. A key with no `#` is compared as it is.
+    fn is_same_key(one: &str, other: &str) -> bool {
+        match (one.rsplit_once('#'), other.rsplit_once('#')) {
+            (Some((repo, number)), Some((other_repo, other_number))) => {
+                number == other_number && RepoName::parse(repo) == RepoName::parse(other_repo)
+            }
+            _ => one == other,
+        }
+    }
+
+    /// The units the key names.
+    fn units_of_key<'a>(marks: &WorkMarks, repos: &'a [RepoWork]) -> Vec<Candidate<'a>> {
+        let mut found: Vec<Candidate<'a>> = Vec::new();
+        if let Some(ref key) = marks.key {
+            for repo in repos {
+                for unit in &repo.work_units {
+                    if is_same_key(&unit.id.key, key) {
+                        found.push(Candidate {
+                            unit,
+                            window_secs: repo.fallback_window_secs,
+                        });
+                    }
+                }
+            }
+        }
+        within_one_repo(found, &marks.repos)
+    }
+
+    /// The units the commits name, in the order of the units. A hash that names
+    /// several units is too short to be used.
+    fn units_of_commits<'a>(marks: &WorkMarks, repos: &'a [RepoWork]) -> Vec<Candidate<'a>> {
+        let mut named: Vec<&'a WorkUnitId> = Vec::new();
+        for hash in &marks.commits {
+            let mut holders: Vec<Candidate<'a>> = Vec::new();
+            for repo in repos {
+                for unit in &repo.work_units {
+                    if has_commit(unit, hash) {
+                        holders.push(Candidate {
+                            unit,
+                            window_secs: repo.fallback_window_secs,
+                        });
+                    }
+                }
+            }
+            if let [only] = within_one_repo(holders, &marks.repos).as_slice() {
+                named.push(&only.unit.id);
+            }
+        }
+        let mut found: Vec<Candidate<'a>> = Vec::new();
+        if named.is_empty() {
+            return found;
+        }
+        for repo in repos {
+            for unit in &repo.work_units {
+                if named.contains(&&unit.id) {
+                    found.push(Candidate {
+                        unit,
+                        window_secs: repo.fallback_window_secs,
+                    });
+                }
+            }
+        }
+        within_one_repo(found, &marks.repos)
+    }
+
+    /// The units the numbers name, when the row names exactly one repository.
+    fn units_of_numbers<'a>(marks: &WorkMarks, repos: &'a [RepoWork]) -> Vec<Candidate<'a>> {
+        let mut found: Vec<Candidate<'a>> = Vec::new();
+        if let Some(named) = marks.repos.first()
+            && marks.repos.iter().all(|other| other == named)
+        {
+            for repo in repos {
+                if repo.repo != *named {
+                    continue;
+                }
+                for unit in &repo.work_units {
+                    if marks
+                        .numbers
+                        .iter()
+                        .any(|number| unit.id.key == numbered_key(&unit.id.repo, number))
+                    {
+                        found.push(Candidate {
+                            unit,
+                            window_secs: repo.fallback_window_secs,
+                        });
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// The work unit the marks of a row name, from the first of these that names
-    /// any: the key; the commits, in every repository, since a hash says which one
-    /// (a hash that names several units is too short to be used); the numbers, when
-    /// the row names one repository. `None` when the marks do not decide.
+    /// any: the key, the commits, the numbers. `None` when the marks do not decide.
     fn marked_unit<'a>(
         marks: &WorkMarks,
-        work_units: &'a [WorkUnit],
+        repos: &'a [RepoWork],
         timestamp: u64,
-        fallback_window_secs: u64,
     ) -> Option<&'a WorkUnit> {
-        let mut candidates: Vec<&'a WorkUnit> = Vec::new();
-        if let Some(ref key) = marks.key {
-            for wu in work_units {
-                if wu.id.key.as_str() == key.as_str() {
-                    candidates.push(wu);
-                }
-            }
+        let mut candidates = units_of_key(marks, repos);
+        if candidates.is_empty() {
+            candidates = units_of_commits(marks, repos);
         }
         if candidates.is_empty() {
-            let mut usable: Vec<&CommitHash> = Vec::new();
-            for hash in &marks.commits {
-                if work_units.iter().filter(|wu| has_commit(wu, hash)).count() == 1 {
-                    usable.push(hash);
-                }
+            candidates = units_of_numbers(marks, repos);
+        }
+        pick_unit(&candidates, timestamp)
+    }
+
+    /// The work unit whose time window holds the row, among the repositories the
+    /// row names. A row that names none has no unit by time, unless
+    /// `untagged_by_time` asks for it. Of several, the one that ends first; of
+    /// equal ends, the first.
+    fn unit_by_time<'a>(
+        marks: &WorkMarks,
+        repos: &'a [RepoWork],
+        timestamp: u64,
+        untagged_by_time: bool,
+    ) -> Option<&'a WorkUnit> {
+        let names_none = marks.repos.is_empty();
+        if names_none && !untagged_by_time {
+            return None;
+        }
+        let mut best: Option<(u64, &'a WorkUnit)> = None;
+        for repo in repos {
+            if !names_none && !marks.repos.contains(&repo.repo) {
+                continue;
             }
-            for wu in work_units {
-                if usable.iter().any(|hash| has_commit(wu, hash)) {
-                    candidates.push(wu);
+            for unit in &repo.work_units {
+                let end = unit_end(unit, repo.fallback_window_secs);
+                let start = unit.started_at.saturating_sub(repo.fallback_window_secs);
+                if timestamp >= start
+                    && timestamp <= end
+                    && best.is_none_or(|(best_end, _)| end < best_end)
+                {
+                    best = Some((end, unit));
                 }
             }
         }
-        if candidates.is_empty()
-            && let Some(repo) = marks.repos.first()
-            && marks.repos.iter().all(|other| other == repo)
-        {
-            for wu in work_units {
-                if RepoName::parse(&wu.id.repo).as_ref() == Some(repo)
+        best.map(|(_, unit)| unit)
+    }
+
+    /// The repositories a row names, each once, in the order they are named.
+    fn named_repos(marks: &WorkMarks) -> Vec<RepoName> {
+        let mut named: Vec<RepoName> = Vec::new();
+        for repo in &marks.repos {
+            if !named.contains(repo) {
+                named.push(repo.clone());
+            }
+        }
+        named
+    }
+
+    /// Whether the unit of `placement` is one of the units of `repos`.
+    #[cfg(debug_assertions)]
+    fn is_in_collected_work(placement: &Placement, repos: &[RepoWork]) -> bool {
+        match placement {
+            Placement::Unit { unit, .. } => repos.iter().any(|work| {
+                work.repo == unit.repo && work.work_units.iter().any(|w| w.id == *unit)
+            }),
+            Placement::Unplaced { .. } => true,
+        }
+    }
+
+    /// Whether a mark of the row names the unit of `placement`, when it was placed by
+    /// a mark.
+    #[cfg(debug_assertions)]
+    fn is_marked_if_by_mark(placement: &Placement, marks: &WorkMarks, repos: &[RepoWork]) -> bool {
+        let Placement::Unit {
+            unit,
+            by: MatchedBy::Mark,
+        } = placement
+        else {
+            return true;
+        };
+        let is_marked = |work: &WorkUnit| {
+            marks
+                .key
+                .as_ref()
+                .is_some_and(|key| is_same_key(key, &work.id.key))
+                || marks.commits.iter().any(|hash| has_commit(work, hash))
+                || (marks.repos.contains(&work.id.repo)
                     && marks
                         .numbers
                         .iter()
-                        .any(|number| wu.id.key == numbered_key(&wu.id.repo, number))
+                        .any(|n| work.id.key.ends_with(&format!("#{n}"))))
+        };
+        repos
+            .iter()
+            .flat_map(|work| &work.work_units)
+            .any(|work| work.id == *unit && is_marked(work))
+    }
+
+    /// Whether what `placement` says of the time is so: a unit chosen by time holds
+    /// the row in its window and is one the row may be for, no other such unit ends
+    /// earlier, and a row that is in no unit has no such unit.
+    #[cfg(debug_assertions)]
+    fn is_nearest_by_time(
+        placement: &Placement,
+        marks: &WorkMarks,
+        timestamp: u64,
+        repos: &[RepoWork],
+        untagged_by_time: bool,
+    ) -> bool {
+        let mut open: Vec<(u64, &WorkUnitId)> = Vec::new();
+        for work in repos {
+            let may_be_for = if marks.repos.is_empty() {
+                untagged_by_time
+            } else {
+                marks.repos.contains(&work.repo)
+            };
+            let window = u128::from(work.fallback_window_secs);
+            for unit in &work.work_units {
+                let end = unit_end(unit, work.fallback_window_secs);
+                if may_be_for
+                    && u128::from(timestamp) + window >= u128::from(unit.started_at)
+                    && timestamp <= end
                 {
-                    candidates.push(wu);
+                    open.push((end, &unit.id));
                 }
             }
         }
-        pick_unit(&candidates, timestamp, fallback_window_secs)
+        match placement {
+            Placement::Unit {
+                by: MatchedBy::Mark,
+                ..
+            } => true,
+            Placement::Unit {
+                unit,
+                by: MatchedBy::Time,
+            } => {
+                let first_end = open.iter().map(|(end, _)| *end).min();
+                open.iter()
+                    .any(|(end, id)| *id == unit && Some(*end) == first_end)
+            }
+            Placement::Unplaced { .. } => open.is_empty(),
+        }
     }
 
-    /// Whether the row may be for `unit` by time: a row that names repositories is
-    /// for work of one of them.
-    fn may_be_for(marks: &WorkMarks, unit: &WorkUnit) -> bool {
-        marks.repos.is_empty()
-            || RepoName::parse(&unit.id.repo).is_some_and(|name| marks.repos.contains(&name))
+    /// Whether an unplaced row has the repositories its marks name, each once.
+    #[cfg(debug_assertions)]
+    fn names_what_the_marks_name(placement: &Placement, marks: &WorkMarks) -> bool {
+        match placement {
+            Placement::Unit { .. } => true,
+            Placement::Unplaced { repos } => {
+                check_distinct_repos(repos).is_ok()
+                    && repos.iter().all(|repo| marks.repos.contains(repo))
+                    && marks.repos.iter().all(|repo| repos.contains(repo))
+            }
+        }
     }
 
-    /// Consume one linear [`UnattributedRow`] and record it into `ledger` with an
-    /// explicit pre-start lookback window for time-window fallback attribution.
+    /// Decide where a row with `marks` goes; [`attribute_row_with_lookback`] has the
+    /// rules.
+    fn place_row(
+        marks: &WorkMarks,
+        timestamp: u64,
+        repos: &[RepoWork],
+        untagged_by_time: bool,
+    ) -> Placement {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_place_row(marks, timestamp, repos, untagged_by_time);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                is_in_collected_work(&result, repos),
+                "{}",
+                "rsfx ensures failed: is_in_collected_work(&result, repos)"
+            );
+            assert!(
+                is_marked_if_by_mark(&result, marks, repos),
+                "{}",
+                "rsfx ensures failed: is_marked_if_by_mark(&result, marks, repos)"
+            );
+            assert!(
+                is_nearest_by_time(&result, marks, timestamp, repos, untagged_by_time),
+                "{}",
+                "rsfx ensures failed: is_nearest_by_time(&result, marks, timestamp, repos, untagged_by_time)"
+            );
+            assert!(
+                names_what_the_marks_name(&result, marks),
+                "{}",
+                "rsfx ensures failed: names_what_the_marks_name(&result, marks)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_place_row(
+        marks: &WorkMarks,
+        timestamp: u64,
+        repos: &[RepoWork],
+        untagged_by_time: bool,
+    ) -> Placement {
+        if let Some(unit) = marked_unit(marks, repos, timestamp) {
+            Placement::Unit {
+                unit: unit.id.clone(),
+                by: MatchedBy::Mark,
+            }
+        } else if let Some(unit) = unit_by_time(marks, repos, timestamp, untagged_by_time) {
+            Placement::Unit {
+                unit: unit.id.clone(),
+                by: MatchedBy::Time,
+            }
+        } else {
+            Placement::Unplaced {
+                repos: named_repos(marks),
+            }
+        }
+    }
+
+    /// Consume one linear [`UnattributedRow`] and record it into `ledger` with its
+    /// [`Placement`]. `repos` is all the work the row may be for.
     ///
     /// Resolution order:
-    /// 1. `ExplicitTag` if the marks of the row name a work unit. The first of
-    ///    these that names any decides:
-    ///    - `key`, the key of a work unit;
+    /// 1. [`MatchedBy::Mark`] if the marks of the row name a work unit. The first
+    ///    of these that names any decides:
+    ///    - `key`, the key of a work unit, in any repository. Upper and lower case
+    ///      do not matter in the repository of a key such as `acme/demo#42`;
     ///    - `commits`, a unit that has one of them, in any repository. A hash that
     ///      names several units is not used;
-    ///    - `numbers`, when `repos` names one repository, a unit of it keyed by one
-    ///      of them.
+    ///    - `numbers`, when `repos` of the marks names one repository, a unit of it
+    ///      keyed by one of them.
+    ///
+    ///    When a key or the commits match units of several repositories, only the
+    ///    units of the repositories the row names count, and when those are still
+    ///    of several, the mark decides nothing.
     ///
     ///    Of several units, the one that ended soonest at or after the row, or else
     ///    the one that ended last. A unit ends at `merged_at`, or at
     ///    `started_at + fallback_window_secs` when it is not merged. Of equal ends,
-    ///    the first in `work_units`.
-    /// 2. `TimeWindowFallback` choosing the nearest subsequent work unit (smallest
+    ///    the first in `repos`.
+    /// 2. [`MatchedBy::Time`] choosing the nearest subsequent work unit (smallest
     ///    window `end >= timestamp`) whose
-    ///    `[started_at - fallback_lookback_secs, merged_at.unwrap_or(started_at + fallback_window_secs)]`
-    ///    contains `timestamp`, among the units of the repositories the row names,
-    ///    or all units when it names none.
-    /// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
+    ///    `[started_at - fallback_window_secs, merged_at.unwrap_or(started_at + fallback_window_secs)]`
+    ///    contains `timestamp`, among the units of the repositories the row names.
+    ///    A row that names no repository is not placed by time, since it can be for
+    ///    work that was not collected. `untagged_by_time` has it tried among all
+    ///    the units.
+    /// 3. [`Placement::Unplaced`] otherwise (retained for diagnostics, never
+    ///    dropped).
+    ///
+    /// Both windows are the `fallback_window_secs` of the repository of the unit.
     pub fn attribute_row_with_lookback(
         ledger: &mut AttributionLedger,
         row: UnattributedRow,
-        work_units: &[WorkUnit],
-        fallback_window_secs: u64,
-        fallback_lookback_secs: u64,
+        repos: &[RepoWork],
+        untagged_by_time: bool,
     ) {
         let UnattributedRow {
             call_id,
@@ -601,62 +1420,14 @@ pub mod domain {
             timestamp,
         } = row;
 
-        let mut matched_key: Option<String> = None;
-        let mut method = AttributionMethod::Unallocated;
-
-        if let Some(wu) = marked_unit(&marks, work_units, timestamp, fallback_window_secs) {
-            matched_key = Some(wu.id.key.clone());
-            method = AttributionMethod::ExplicitTag;
-        }
-
-        if matched_key.is_none() {
-            let mut best_end: Option<u64> = None;
-            for wu in work_units {
-                if !may_be_for(&marks, wu) {
-                    continue;
-                }
-                let end = unit_end(wu, fallback_window_secs);
-                let start = wu.started_at.saturating_sub(fallback_lookback_secs);
-                if timestamp >= start && timestamp <= end {
-                    let mut update = false;
-                    match best_end {
-                        None => update = true,
-                        Some(prev_end) => {
-                            if end < prev_end {
-                                update = true;
-                            }
-                        }
-                    }
-                    if update {
-                        best_end = Some(end);
-                        matched_key = Some(wu.id.key.clone());
-                        method = AttributionMethod::TimeWindowFallback;
-                    }
-                }
-            }
-        }
-
-        match method {
-            AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
-                ledger.allocated_tokens = ledger.allocated_tokens.saturating_add(tokens);
-                ledger.allocated_cost_micros =
-                    ledger.allocated_cost_micros.saturating_add(cost_micros);
-            }
-            AttributionMethod::Unallocated => {
-                ledger.unallocated_tokens = ledger.unallocated_tokens.saturating_add(tokens);
-                ledger.unallocated_cost_micros =
-                    ledger.unallocated_cost_micros.saturating_add(cost_micros);
-            }
-        }
-
+        let placement = place_row(&marks, timestamp, repos, untagged_by_time);
         ledger.rows.push(AttributedRow {
             call_id,
             account,
             model,
             tokens,
             cost_micros,
-            work_unit_key: matched_key,
-            method,
+            placement,
             timestamp,
         });
     }
@@ -675,181 +1446,16 @@ pub mod domain {
             if wu.started_at != merged_at {
                 continue;
             }
-            let mut earliest: Option<u64> = None;
-            for row in &ledger.rows {
-                match row.method {
-                    AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {}
-                    AttributionMethod::Unallocated => continue,
-                }
-                if row.work_unit_key.as_deref() != Some(wu.id.key.as_str()) {
-                    continue;
-                }
-                if row.timestamp <= merged_at {
-                    match earliest {
-                        None => earliest = Some(row.timestamp),
-                        Some(prev) => {
-                            if row.timestamp < prev {
-                                earliest = Some(row.timestamp);
-                            }
-                        }
-                    }
-                }
-            }
+            let earliest = ledger
+                .rows
+                .iter()
+                .filter(|row| row.timestamp <= merged_at && is_row_of(row, &wu.id))
+                .map(|row| row.timestamp)
+                .min();
             if let Some(ts) = earliest {
                 wu.started_at = ts;
             }
         }
-    }
-
-    /// Verify that `allocated + unallocated` equals the expected input totals
-    /// for both tokens and micro-USD cost.
-    pub fn check_conservation(
-        ledger: &AttributionLedger,
-        expected_tokens: u64,
-        expected_cost_micros: u64,
-    ) -> bool {
-        let total_tokens = ledger
-            .allocated_tokens
-            .saturating_add(ledger.unallocated_tokens);
-        let total_cost = ledger
-            .allocated_cost_micros
-            .saturating_add(ledger.unallocated_cost_micros);
-
-        let mut row_alloc_tokens: u64 = 0;
-        let mut row_unalloc_tokens: u64 = 0;
-        let mut row_alloc_cost: u64 = 0;
-        let mut row_unalloc_cost: u64 = 0;
-        for r in &ledger.rows {
-            match r.method {
-                AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
-                    row_alloc_tokens = row_alloc_tokens.saturating_add(r.tokens);
-                    row_alloc_cost = row_alloc_cost.saturating_add(r.cost_micros);
-                }
-                AttributionMethod::Unallocated => {
-                    row_unalloc_tokens = row_unalloc_tokens.saturating_add(r.tokens);
-                    row_unalloc_cost = row_unalloc_cost.saturating_add(r.cost_micros);
-                }
-            }
-        }
-
-        total_tokens == expected_tokens
-            && total_cost == expected_cost_micros
-            && row_alloc_tokens == ledger.allocated_tokens
-            && row_unalloc_tokens == ledger.unallocated_tokens
-            && row_alloc_cost == ledger.allocated_cost_micros
-            && row_unalloc_cost == ledger.unallocated_cost_micros
-    }
-
-    /// Property test: attributing explicit, fallback, and unallocated rows
-    /// always conserves total tokens and total micro-USD cost.
-    pub fn prop_attribution_conserves_totals(
-        t1: u64,
-        c1: u64,
-        t2: u64,
-        c2: u64,
-        t3: u64,
-        c3: u64,
-    ) -> bool {
-        assert!(
-            t1 <= 1_000_000_000,
-            "{}",
-            "rsfx requires failed: t1 <= 1_000_000_000"
-        );
-        assert!(
-            t2 <= 1_000_000_000,
-            "{}",
-            "rsfx requires failed: t2 <= 1_000_000_000"
-        );
-        assert!(
-            t3 <= 1_000_000_000,
-            "{}",
-            "rsfx requires failed: t3 <= 1_000_000_000"
-        );
-        assert!(
-            c1 <= 1_000_000_000,
-            "{}",
-            "rsfx requires failed: c1 <= 1_000_000_000"
-        );
-        assert!(
-            c2 <= 1_000_000_000,
-            "{}",
-            "rsfx requires failed: c2 <= 1_000_000_000"
-        );
-        assert!(
-            c3 <= 1_000_000_000,
-            "{}",
-            "rsfx requires failed: c3 <= 1_000_000_000"
-        );
-        #[allow(clippy::let_unit_value)]
-        let result = __rsfx_body_prop_attribution_conserves_totals(t1, c1, t2, c2, t3, c3);
-        #[cfg(debug_assertions)]
-        {
-            assert!(result, "{}", "rsfx ensures failed: result");
-        }
-        result
-    }
-    #[allow(dead_code, clippy::all)]
-    fn __rsfx_body_prop_attribution_conserves_totals(
-        t1: u64,
-        c1: u64,
-        t2: u64,
-        c2: u64,
-        t3: u64,
-        c3: u64,
-    ) -> bool {
-        let wu = WorkUnit {
-            id: WorkUnitId {
-                repo: "org/repo".to_string(),
-                key: "pr#1".to_string(),
-            },
-            commits: Vec::new(),
-            started_at: 1000,
-            merged_at: Some(2000),
-            judgement: JudgementFact {
-                ci_first_pass: true,
-                review_rounds: Vec::new(),
-                rework: None,
-            },
-        };
-        let units = vec![wu];
-        let mut ledger = new_attribution_ledger();
-
-        let r1 = UnattributedRow {
-            call_id: "c1".to_string(),
-            account: "acct".to_string(),
-            model: "m1".to_string(),
-            tokens: t1,
-            cost_micros: c1,
-            marks: WorkMarks {
-                key: Some("pr#1".to_string()),
-                ..WorkMarks::default()
-            },
-            timestamp: 500,
-        };
-        let r2 = UnattributedRow {
-            call_id: "c2".to_string(),
-            account: "acct".to_string(),
-            model: "m1".to_string(),
-            tokens: t2,
-            cost_micros: c2,
-            marks: WorkMarks::default(),
-            timestamp: 1500,
-        };
-        let r3 = UnattributedRow {
-            call_id: "c3".to_string(),
-            account: "acct".to_string(),
-            model: "m1".to_string(),
-            tokens: t3,
-            cost_micros: c3,
-            marks: WorkMarks::default(),
-            timestamp: 9000,
-        };
-
-        attribute_row_with_lookback(&mut ledger, r1, &units, 3600, 3600);
-        attribute_row_with_lookback(&mut ledger, r2, &units, 3600, 3600);
-        attribute_row_with_lookback(&mut ledger, r3, &units, 3600, 3600);
-
-        check_conservation(&ledger, t1 + t2 + t3, c1 + c2 + c3)
     }
 
     /// Property test: rework window predicate matches `merged_at <= rework_at <= merged_at + window`.
@@ -888,6 +1494,408 @@ pub mod domain {
         within == (offset <= window_secs)
     }
 
+    /// Property test: at any time, and with a window of any length, a rework window
+    /// is not both open and ended. From the merge on it is one of the two.
+    pub fn prop_a_rework_window_is_open_or_ended(
+        merged_at: u64,
+        window_secs: u64,
+        now: u64,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_prop_a_rework_window_is_open_or_ended(merged_at, window_secs, now);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_a_rework_window_is_open_or_ended(
+        merged_at: u64,
+        window_secs: u64,
+        now: u64,
+    ) -> bool {
+        let within = is_within_rework_window(merged_at, now, window_secs);
+        let settled = is_rework_settled(Some(merged_at), window_secs, now);
+        if now >= merged_at {
+            within != settled
+        } else {
+            !within && !settled
+        }
+    }
+
+    /// Everything one collection gave, over all of its repositories. Made by
+    /// [`new_collected_facts`] only, which checks that the parts fit together.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CollectedFacts {
+        collected_at: u64,
+        prices_version: Option<String>,
+        repos: Vec<RepoName>,
+        untagged_by_time: bool,
+        work_units: Vec<WorkUnit>,
+        ledger: AttributionLedger,
+    }
+
+    impl CollectedFacts {
+        fn checked(
+            collected_at: u64,
+            prices_version: Option<String>,
+            repos: Vec<RepoName>,
+            untagged_by_time: bool,
+            work_units: Vec<WorkUnit>,
+            ledger: AttributionLedger,
+        ) -> Result<CollectedFacts, DomainError> {
+            check_distinct_repos(&repos)?;
+            if untagged_by_time && repos.len() != 1 {
+                return Err(DomainError::UntaggedByTimeNeedsOneRepo);
+            }
+            let mut repos_by_key: BTreeMap<&str, Vec<&RepoName>> = BTreeMap::new();
+            for unit in &work_units {
+                if !repos.contains(&unit.id.repo) {
+                    return Err(DomainError::RepoNotCollected {
+                        repo: unit.id.repo.clone(),
+                        collected: repos,
+                    });
+                }
+                if unit.judgement.rework_settled && unit.merged_at.is_none() {
+                    return Err(DomainError::SettledWithoutMerge {
+                        unit: unit.id.clone(),
+                    });
+                }
+                let holders = repos_by_key.entry(unit.id.key.as_str()).or_default();
+                if holders.contains(&&unit.id.repo) {
+                    return Err(DomainError::DuplicateWorkUnit {
+                        unit: unit.id.clone(),
+                    });
+                }
+                holders.push(&unit.id.repo);
+            }
+            let mut calls: BTreeSet<&str> = BTreeSet::new();
+            for row in &ledger.rows {
+                if !calls.insert(row.call_id.as_str()) {
+                    return Err(DomainError::DuplicateCall {
+                        call_id: row.call_id.clone(),
+                    });
+                }
+                if let Placement::Unit { unit, .. } = &row.placement
+                    && !repos_by_key
+                        .get(unit.key.as_str())
+                        .is_some_and(|holders| holders.contains(&&unit.repo))
+                {
+                    return Err(DomainError::UnknownWorkUnit {
+                        call_id: row.call_id.clone(),
+                        unit: unit.clone(),
+                    });
+                }
+            }
+            Ok(CollectedFacts {
+                collected_at,
+                prices_version,
+                repos,
+                untagged_by_time,
+                work_units,
+                ledger,
+            })
+        }
+
+        /// Unix timestamp (seconds) of the collection. Whether a rework window had
+        /// ended was decided at this time.
+        pub fn collected_at(&self) -> u64 {
+            self.collected_at
+        }
+
+        /// Version of the price table the rows were priced with, if it has one.
+        pub fn prices_version(&self) -> Option<&str> {
+            self.prices_version.as_deref()
+        }
+
+        /// The collected repositories, those with no work unit included.
+        pub fn repos(&self) -> &[RepoName] {
+            &self.repos
+        }
+
+        /// Whether rows that name no repository were placed by time. Then those
+        /// still unplaced are shown as unallocated rows of the one repository.
+        pub fn untagged_by_time(&self) -> bool {
+            self.untagged_by_time
+        }
+
+        /// The work units of all the repositories.
+        pub fn work_units(&self) -> &[WorkUnit] {
+            &self.work_units
+        }
+
+        /// Every row, each once.
+        pub fn ledger(&self) -> &AttributionLedger {
+            &self.ledger
+        }
+    }
+
+    /// Whether each repository is in `facts` once, and each work unit once and of one
+    /// of them.
+    #[cfg(debug_assertions)]
+    fn has_each_repo_and_unit_once(facts: &CollectedFacts) -> bool {
+        let count_repo = |name: &RepoName| facts.repos.iter().filter(|repo| *repo == name).count();
+        let count_unit = |id: &WorkUnitId| facts.work_units.iter().filter(|u| u.id == *id).count();
+        facts.repos.iter().all(|repo| count_repo(repo) == 1)
+            && (!facts.untagged_by_time || facts.repos.len() == 1)
+            && facts.work_units.iter().all(|unit| {
+                count_repo(&unit.id.repo) == 1
+                    && count_unit(&unit.id) == 1
+                    && (unit.merged_at.is_some() || !unit.judgement.rework_settled)
+            })
+    }
+
+    /// Whether each call is in `facts` once, and in no work unit that is not.
+    #[cfg(debug_assertions)]
+    fn has_each_call_once_in_its_units(facts: &CollectedFacts) -> bool {
+        let rows = &facts.ledger.rows;
+        rows.iter()
+            .map(|row| &row.call_id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == rows.len()
+            && rows.iter().all(|row| match &row.placement {
+                Placement::Unit { unit, .. } => facts.work_units.iter().any(|one| one.id == *unit),
+                Placement::Unplaced { .. } => true,
+            })
+    }
+
+    /// Construct the [`CollectedFacts`] of a collection, whether it was just made or
+    /// is read back.
+    ///
+    /// The reports count every row once, and so rely on all of these. It is an error
+    /// when one does not hold:
+    ///
+    /// - no repository is given twice;
+    /// - `untagged_by_time` is set only when one repository was collected;
+    /// - every work unit is of a collected repository, is given once, and has an
+    ///   ended rework window only when it is merged;
+    /// - every call is given once, and every placed row went to one of the work
+    ///   units.
+    pub fn new_collected_facts(
+        collected_at: u64,
+        prices_version: Option<String>,
+        repos: Vec<RepoName>,
+        untagged_by_time: bool,
+        work_units: Vec<WorkUnit>,
+        ledger: AttributionLedger,
+    ) -> Result<CollectedFacts, DomainError> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_new_collected_facts(
+            collected_at,
+            prices_version,
+            repos,
+            untagged_by_time,
+            work_units,
+            ledger,
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.as_ref().map_or(true, has_each_repo_and_unit_once),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, has_each_repo_and_unit_once)"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, has_each_call_once_in_its_units),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, has_each_call_once_in_its_units)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_new_collected_facts(
+        collected_at: u64,
+        prices_version: Option<String>,
+        repos: Vec<RepoName>,
+        untagged_by_time: bool,
+        work_units: Vec<WorkUnit>,
+        ledger: AttributionLedger,
+    ) -> Result<CollectedFacts, DomainError> {
+        CollectedFacts::checked(
+            collected_at,
+            prices_version,
+            repos,
+            untagged_by_time,
+            work_units,
+            ledger,
+        )
+    }
+
+    /// What is shown of one repository. Made by [`select_repo`] only.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RepoView {
+        repo: RepoName,
+        prices_version: Option<String>,
+        work_units: Vec<WorkUnit>,
+        ledger: AttributionLedger,
+    }
+
+    impl RepoView {
+        fn selected(
+            facts: &CollectedFacts,
+            name: Option<&RepoName>,
+        ) -> Result<RepoView, DomainError> {
+            let repo = match name {
+                Some(name) => facts
+                    .repos
+                    .iter()
+                    .find(|repo| *repo == name)
+                    .ok_or_else(|| DomainError::RepoNotCollected {
+                        repo: name.clone(),
+                        collected: facts.repos.clone(),
+                    })?,
+                None => match facts.repos.as_slice() {
+                    [only] => only,
+                    _ => {
+                        return Err(DomainError::RepoNotChosen {
+                            collected: facts.repos.clone(),
+                        });
+                    }
+                },
+            };
+            Ok(RepoView {
+                repo: repo.clone(),
+                prices_version: facts.prices_version.clone(),
+                work_units: facts
+                    .work_units
+                    .iter()
+                    .filter(|unit| unit.id.repo == *repo)
+                    .cloned()
+                    .collect(),
+                ledger: AttributionLedger {
+                    rows: rows_shown_in(facts, ShownIn::Repo(repo))
+                        .into_iter()
+                        .cloned()
+                        .collect(),
+                },
+            })
+        }
+
+        /// The repository, in the spelling it was collected under.
+        pub fn repo(&self) -> &RepoName {
+            &self.repo
+        }
+
+        /// Version of the price table the rows were priced with, if it has one.
+        pub fn prices_version(&self) -> Option<&str> {
+            self.prices_version.as_deref()
+        }
+
+        /// The work units of the repository.
+        pub fn work_units(&self) -> &[WorkUnit] {
+            &self.work_units
+        }
+
+        /// The rows shown for the repository.
+        pub fn ledger(&self) -> &AttributionLedger {
+            &self.ledger
+        }
+    }
+
+    /// Where a row is shown.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShownIn<'a> {
+        /// In the view of this repository.
+        Repo(&'a RepoName),
+        /// In no view: the row names no repository.
+        NamesNone,
+        /// In no view: the row names several repositories.
+        NamesSeveral,
+        /// In no view: the one repository the row names was not collected.
+        NamesUncollected,
+    }
+
+    /// The one rule for which repository a row is shown in: that of its work unit,
+    /// or, for an unplaced row, the one collected repository it names.
+    fn shown_in<'a>(facts: &'a CollectedFacts, row: &'a AttributedRow) -> ShownIn<'a> {
+        match &row.placement {
+            Placement::Unit { unit, .. } => ShownIn::Repo(&unit.repo),
+            Placement::Unplaced { repos } => match repos.as_slice() {
+                [] => match facts.repos.as_slice() {
+                    [only] if facts.untagged_by_time => ShownIn::Repo(only),
+                    _ => ShownIn::NamesNone,
+                },
+                [only] if facts.repos.contains(only) => ShownIn::Repo(only),
+                [_] => ShownIn::NamesUncollected,
+                _ => ShownIn::NamesSeveral,
+            },
+        }
+    }
+
+    /// The rows of a collection that are shown in `place`.
+    fn rows_shown_in<'a>(facts: &'a CollectedFacts, place: ShownIn<'a>) -> Vec<&'a AttributedRow> {
+        facts
+            .ledger
+            .rows
+            .iter()
+            .filter(|row| shown_in(facts, row) == place)
+            .collect()
+    }
+
+    /// Whether nothing in `view` is of another repository. A row that names none is
+    /// of the one that was collected, when `untagged_by_time` says so.
+    #[cfg(debug_assertions)]
+    fn has_only_its_repo(view: &RepoView, untagged_by_time: bool) -> bool {
+        view.work_units.iter().all(|unit| unit.id.repo == view.repo)
+            && view.ledger.rows.iter().all(|row| match &row.placement {
+                Placement::Unit { unit, .. } => unit.repo == view.repo,
+                Placement::Unplaced { repos } => {
+                    repos.iter().all(|repo| *repo == view.repo)
+                        && (untagged_by_time || !repos.is_empty())
+                }
+            })
+    }
+
+    /// Choose one repository of a collection and take only what is shown of it.
+    ///
+    /// `name` can be left out when one repository was collected.
+    pub fn select_repo(
+        facts: &CollectedFacts,
+        name: Option<&RepoName>,
+    ) -> Result<RepoView, DomainError> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = name.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_select_repo(facts, name);
+        #[cfg(debug_assertions)]
+        {
+            let name = __rsfx_kept1;
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |view| has_only_its_repo(view, facts.untagged_by_time)),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |view| has_only_its_repo(view, facts.untagged_by_time))"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |view| name.is_none_or(|name| *name == view.repo)),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |view| name.is_none_or(|name| *name == view.repo))"
+            );
+            assert!(
+                result.is_ok()
+                    == name.map_or(facts.repos.len() == 1, |name| facts.repos.contains(name)),
+                "{}",
+                "rsfx ensures failed: result.is_ok() == name.map_or(facts.repos.len() == 1, |name| facts.repos.contains(name))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_select_repo(
+        facts: &CollectedFacts,
+        name: Option<&RepoName>,
+    ) -> Result<RepoView, DomainError> {
+        RepoView::selected(facts, name)
+    }
+
     /// Category of a timestamped process event used as a split point.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ProcessEventKind {
@@ -910,8 +1918,8 @@ pub mod domain {
         pub kind: ProcessEventKind,
         /// Short non-empty title describing the change.
         pub title: String,
-        /// Repository slug to which this event applies.
-        pub repo: String,
+        /// Repository to which this event applies.
+        pub repo: RepoName,
     }
 
     /// Aggregate root storing [`ProcessEvent`] records in non-decreasing timestamp order.
@@ -921,13 +1929,13 @@ pub mod domain {
         pub events: Vec<ProcessEvent>,
     }
 
-    /// Construct a validated [`ProcessEvent`] with non-empty `id`, `title`, and `repo`.
+    /// Construct a validated [`ProcessEvent`] with non-empty `id` and `title`.
     pub fn new_process_event(
         id: String,
         timestamp: u64,
         kind: ProcessEventKind,
         title: String,
-        repo: String,
+        repo: RepoName,
     ) -> Result<ProcessEvent, DomainError> {
         if id.trim().is_empty() {
             return Err(DomainError::EmptyField {
@@ -937,11 +1945,6 @@ pub mod domain {
         if title.trim().is_empty() {
             return Err(DomainError::EmptyField {
                 field: "title".to_string(),
-            });
-        }
-        if repo.trim().is_empty() {
-            return Err(DomainError::EmptyField {
-                field: "repo".to_string(),
             });
         }
         Ok(ProcessEvent {
@@ -1000,30 +2003,22 @@ pub mod domain {
         Ok(ProcessTimeline { events })
     }
 
-    /// Allowlist-only token and cost summary grouped by account label.
+    /// Allowlist-only totals of the rows of one account label.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AccountSummary {
         /// Account label that incurred the usage.
         pub account: String,
-        /// Number of ledger rows attributed to this account.
-        pub row_count: u64,
-        /// Total tokens consumed by this account.
-        pub tokens: u64,
-        /// Total cost in micro-USD incurred by this account.
-        pub cost_micros: u64,
+        /// Totals of its rows.
+        pub totals: RowTotals,
     }
 
-    /// Allowlist-only token and cost summary grouped by model identifier.
+    /// Allowlist-only totals of the rows of one model.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ModelSummary {
         /// Model identifier used for the calls.
         pub model: String,
-        /// Number of ledger rows attributed to this model.
-        pub row_count: u64,
-        /// Total tokens consumed by this model.
-        pub tokens: u64,
-        /// Total cost in micro-USD incurred by this model.
-        pub cost_micros: u64,
+        /// Totals of its rows.
+        pub totals: RowTotals,
     }
 
     /// Allowlist-only public summary of a timestamped process event.
@@ -1044,16 +2039,23 @@ pub mod domain {
         pub work_unit_key: String,
         /// Unix timestamp (seconds) when the work unit was merged, if merged.
         pub merged_at: Option<u64>,
-        /// Elapsed lead time in seconds (`0` when unmerged).
-        pub lead_time_secs: u64,
-        /// Whether CI passed on the first attempt.
-        pub ci_first_pass: bool,
-        /// Whether post-merge rework was recorded.
+        /// Elapsed lead time in seconds, if merged.
+        pub lead_time_secs: Option<u64>,
+        /// The CI result, or `None` when none was observed.
+        pub ci_first_pass: Option<bool>,
+        /// Whether post-merge rework was found so far.
         pub had_rework: bool,
+        /// Whether the rework window had ended. Only then `had_rework` is final.
+        pub rework_settled: bool,
+        /// Number of rows attributed to this work unit.
+        pub row_count: u64,
+        /// Number of those rows with no cost.
+        pub unpriced_rows: u64,
         /// Total tokens attributed to this work unit.
         pub allocated_tokens: u64,
-        /// Total cost (micro-USD) attributed to this work unit.
-        pub allocated_cost_micros: u64,
+        /// Total cost (micro-USD) attributed to this work unit
+        /// ([`RowTotals::whole_cost_micros`]).
+        pub allocated_cost_micros: Option<u64>,
     }
 
     /// Allowlist-only aggregate payload for public dashboards.
@@ -1062,29 +2064,31 @@ pub mod domain {
     /// credentials, and personal identifiers.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PublicSnapshot {
-        /// Public repository identifier (must appear in `allowed_repos`).
-        pub repo: String,
+        /// Public repository (must be in the allowlist).
+        pub repo: RepoName,
         /// Unix timestamp (seconds) when the snapshot was generated.
         pub generated_at: u64,
+        /// Version of the price table the collection was given, if it has one.
+        pub prices_version: Option<String>,
         /// Total number of work units summarized.
         pub work_unit_count: u64,
-        /// Number of work units whose CI passed on the first attempt.
+        /// Number of work units with an observed CI result.
+        pub ci_observed_count: u64,
+        /// Of `ci_observed_count`, the units whose CI passed.
         pub first_pass_count: u64,
-        /// Number of work units with recorded post-merge rework.
+        /// Number of work units whose rework window had ended.
+        pub rework_observed_count: u64,
+        /// Of `rework_observed_count`, the units with post-merge rework.
         pub rework_count: u64,
-        /// Total tokens attributed to work units.
-        pub allocated_tokens: u64,
-        /// Total tokens left unallocated.
-        pub unallocated_tokens: u64,
-        /// Total cost (micro-USD) attributed to work units.
-        pub allocated_cost_micros: u64,
-        /// Total cost (micro-USD) left unallocated.
-        pub unallocated_cost_micros: u64,
+        /// Totals of the rows attributed to work units.
+        pub allocated: RowTotals,
+        /// Totals of the rows left unallocated.
+        pub unallocated: RowTotals,
         /// Number of process events included in the timeline.
         pub event_count: u64,
-        /// Per-account token and cost totals sorted by account name ascending.
+        /// Per-account totals sorted by account name ascending.
         pub by_account: Vec<AccountSummary>,
-        /// Per-model token and cost totals sorted by model name ascending.
+        /// Per-model totals sorted by model name ascending.
         pub by_model: Vec<ModelSummary>,
         /// Public summaries of process events in timeline order.
         pub events: Vec<PublicEventSummary>,
@@ -1106,109 +2110,168 @@ pub mod domain {
         snapshot
     }
 
-    /// Build a [`PublicSnapshot`] from normalized domain aggregates.
+    /// Whether the counts of work units in `snapshot` are those of its trials.
+    #[cfg(debug_assertions)]
+    fn counts_its_trials(snapshot: &PublicSnapshot) -> bool {
+        let count = |is_counted: fn(&PublicTrialSummary) -> bool| {
+            snapshot
+                .trials
+                .iter()
+                .filter(|trial| is_counted(trial))
+                .count() as u64
+        };
+        snapshot.work_unit_count == count(|_| true)
+            && snapshot.ci_observed_count == count(|trial| trial.ci_first_pass.is_some())
+            && snapshot.first_pass_count == count(|trial| trial.ci_first_pass == Some(true))
+            && snapshot.rework_observed_count == count(|trial| trial.rework_settled)
+            && snapshot.rework_count == count(|trial| trial.rework_settled && trial.had_rework)
+    }
+
+    /// Build a [`PublicSnapshot`] of one repository. Of `timeline`, only the events
+    /// of that repository are used.
     pub fn build_public_snapshot(
-        repo: String,
+        view: &RepoView,
         generated_at: u64,
-        work_units: &[WorkUnit],
-        ledger: &AttributionLedger,
         timeline: &ProcessTimeline,
     ) -> PublicSnapshot {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_build_public_snapshot(view, generated_at, timeline);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                counts_its_trials(&result),
+                "{}",
+                "rsfx ensures failed: counts_its_trials(&result)"
+            );
+            assert!(
+                result.trials.len() == view.work_units.len(),
+                "{}",
+                "rsfx ensures failed: result.trials.len() == view.work_units.len()"
+            );
+            assert!(
+                result.trials.iter().all(|trial| {
+                    trial.allocated_cost_micros.is_none()
+                        == (trial.row_count == 0 || trial.unpriced_rows > 0)
+                }),
+                "{}",
+                "rsfx ensures failed: result.trials.iter().all(|trial| {\n        trial.allocated_cost_micros.is_none() == (trial.row_count == 0 || trial.unpriced_rows > 0)\n    })"
+            );
+            assert!(
+                result.event_count == result.events.len() as u64,
+                "{}",
+                "rsfx ensures failed: result.event_count == result.events.len() as u64"
+            );
+            assert!(
+                result.events.len()
+                    == timeline
+                        .events
+                        .iter()
+                        .filter(|ev| ev.repo == view.repo)
+                        .count(),
+                "{}",
+                "rsfx ensures failed: result.events.len() == timeline.events.iter().filter(|ev| ev.repo == view.repo).count()"
+            );
+            assert!(
+                result.events.iter().all(|shown| {
+                    timeline.events.iter().any(|ev| {
+                        ev.repo == view.repo
+                            && ev.timestamp == shown.timestamp
+                            && ev.title == shown.title
+                    })
+                }),
+                "{}",
+                "rsfx ensures failed: result.events.iter().all(|shown| {\n        timeline.events.iter().any(|ev| {\n            ev.repo == view.repo && ev.timestamp == shown.timestamp && ev.title == shown.title\n        })\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_build_public_snapshot(
+        view: &RepoView,
+        generated_at: u64,
+        timeline: &ProcessTimeline,
+    ) -> PublicSnapshot {
+        let mut ci_observed_count: u64 = 0;
         let mut first_pass_count: u64 = 0;
+        let mut rework_observed_count: u64 = 0;
         let mut rework_count: u64 = 0;
-        let mut trials: Vec<PublicTrialSummary> = Vec::with_capacity(work_units.len());
+        let mut trials: Vec<PublicTrialSummary> = Vec::with_capacity(view.work_units.len());
 
-        for wu in work_units {
+        for wu in &view.work_units {
             let had_rework = wu.judgement.rework.is_some();
-            if wu.judgement.ci_first_pass {
-                first_pass_count += 1;
-            }
-            if had_rework {
-                rework_count += 1;
-            }
-            let mut allocated_tokens: u64 = 0;
-            let mut allocated_cost_micros: u64 = 0;
-            for row in &ledger.rows {
-                if row.work_unit_key.as_deref() == Some(wu.id.key.as_str()) {
-                    allocated_tokens = allocated_tokens.saturating_add(row.tokens);
-                    allocated_cost_micros = allocated_cost_micros.saturating_add(row.cost_micros);
+            if let Some(passed) = wu.judgement.ci_first_pass {
+                ci_observed_count += 1;
+                if passed {
+                    first_pass_count += 1;
                 }
             }
+            if wu.judgement.rework_settled {
+                rework_observed_count += 1;
+                if had_rework {
+                    rework_count += 1;
+                }
+            }
+            let totals = unit_totals(&view.ledger, &wu.id);
             trials.push(PublicTrialSummary {
                 work_unit_key: wu.id.key.clone(),
                 merged_at: wu.merged_at,
-                lead_time_secs: lead_time_secs(wu).unwrap_or(0),
+                lead_time_secs: lead_time_secs(wu),
                 ci_first_pass: wu.judgement.ci_first_pass,
                 had_rework,
-                allocated_tokens,
-                allocated_cost_micros,
+                rework_settled: wu.judgement.rework_settled,
+                row_count: totals.row_count,
+                unpriced_rows: totals.unpriced_rows,
+                allocated_tokens: totals.tokens,
+                allocated_cost_micros: totals.whole_cost_micros(),
             });
         }
 
-        let mut by_account: Vec<AccountSummary> = Vec::new();
-        let mut by_model: Vec<ModelSummary> = Vec::new();
-        for row in &ledger.rows {
-            let mut found_account = false;
-            for entry in &mut by_account {
-                if entry.account.as_str() == row.account.as_str() {
-                    entry.row_count = entry.row_count.saturating_add(1);
-                    entry.tokens = entry.tokens.saturating_add(row.tokens);
-                    entry.cost_micros = entry.cost_micros.saturating_add(row.cost_micros);
-                    found_account = true;
-                    break;
-                }
-            }
-            if !found_account {
-                by_account.push(AccountSummary {
-                    account: row.account.clone(),
-                    row_count: 1,
-                    tokens: row.tokens,
-                    cost_micros: row.cost_micros,
-                });
-            }
-
-            let mut found_model = false;
-            for entry in &mut by_model {
-                if entry.model.as_str() == row.model.as_str() {
-                    entry.row_count = entry.row_count.saturating_add(1);
-                    entry.tokens = entry.tokens.saturating_add(row.tokens);
-                    entry.cost_micros = entry.cost_micros.saturating_add(row.cost_micros);
-                    found_model = true;
-                    break;
-                }
-            }
-            if !found_model {
-                by_model.push(ModelSummary {
-                    model: row.model.clone(),
-                    row_count: 1,
-                    tokens: row.tokens,
-                    cost_micros: row.cost_micros,
-                });
-            }
+        let all: Vec<&AttributedRow> = view.ledger.rows.iter().collect();
+        let (allocated, unallocated) = split_by_allocation(&all);
+        let mut accounts: BTreeMap<&str, Vec<&AttributedRow>> = BTreeMap::new();
+        let mut models: BTreeMap<&str, Vec<&AttributedRow>> = BTreeMap::new();
+        for row in &all {
+            accounts.entry(row.account.as_str()).or_default().push(row);
+            models.entry(row.model.as_str()).or_default().push(row);
         }
-        by_account.sort_by(|a, b| a.account.cmp(&b.account));
-        by_model.sort_by(|a, b| a.model.cmp(&b.model));
+        let by_account: Vec<AccountSummary> = accounts
+            .into_iter()
+            .map(|(account, rows)| AccountSummary {
+                account: account.to_string(),
+                totals: total_rows(&rows),
+            })
+            .collect();
+        let by_model: Vec<ModelSummary> = models
+            .into_iter()
+            .map(|(model, rows)| ModelSummary {
+                model: model.to_string(),
+                totals: total_rows(&rows),
+            })
+            .collect();
 
-        let mut events: Vec<PublicEventSummary> = Vec::with_capacity(timeline.events.len());
+        let mut events: Vec<PublicEventSummary> = Vec::new();
         for ev in &timeline.events {
-            events.push(PublicEventSummary {
-                timestamp: ev.timestamp,
-                kind: ev.kind.clone(),
-                title: ev.title.clone(),
-            });
+            if ev.repo == view.repo {
+                events.push(PublicEventSummary {
+                    timestamp: ev.timestamp,
+                    kind: ev.kind.clone(),
+                    title: ev.title.clone(),
+                });
+            }
         }
 
         PublicSnapshot {
-            repo,
+            repo: view.repo.clone(),
             generated_at,
-            work_unit_count: work_units.len() as u64,
+            prices_version: view.prices_version.clone(),
+            work_unit_count: view.work_units.len() as u64,
+            ci_observed_count,
             first_pass_count,
+            rework_observed_count,
             rework_count,
-            allocated_tokens: ledger.allocated_tokens,
-            unallocated_tokens: ledger.unallocated_tokens,
-            allocated_cost_micros: ledger.allocated_cost_micros,
-            unallocated_cost_micros: ledger.unallocated_cost_micros,
-            event_count: timeline.events.len() as u64,
+            allocated: total_rows(&allocated),
+            unallocated: total_rows(&unallocated),
+            event_count: events.len() as u64,
             by_account,
             by_model,
             events,
@@ -1216,15 +2279,55 @@ pub mod domain {
         }
     }
 
+    /// Whether `text` has an `sk-` that can begin a secret key, that is, one that
+    /// does not follow an ASCII letter or digit. In `task-runner` it is a part of a
+    /// word.
+    fn has_secret_key_prefix(text: &str) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_has_secret_key_prefix(text);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                !result || text.contains("sk-"),
+                "{}",
+                "rsfx ensures failed: !result || text.contains(\"sk-\")"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_has_secret_key_prefix(text: &str) -> bool {
+        text.match_indices("sk-").any(|(at, _)| {
+            !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|before| before.is_ascii_alphanumeric())
+        })
+    }
+
     /// Scan a string for forbidden home paths or secret token patterns.
     pub fn detect_leak_pattern(text: &str) -> Option<&'static str> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_detect_leak_pattern(text);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|pattern| text.contains(pattern)),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|pattern| text.contains(pattern))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_detect_leak_pattern(text: &str) -> Option<&'static str> {
         if text.contains("/home/") {
             return Some("/home/");
         }
         if text.contains("/Users/") {
             return Some("/Users/");
         }
-        if text.contains("sk-") {
+        if has_secret_key_prefix(text) {
             return Some("sk-");
         }
         if text.contains("ghp_") {
@@ -1245,33 +2348,67 @@ pub mod domain {
         None
     }
 
+    /// Whether the repository is allowed, and no text has a leak pattern.
+    #[cfg(debug_assertions)]
+    fn may_be_public(cleared: &ClearedSnapshot, allowed_repos: &[RepoName]) -> bool {
+        let shown = &cleared.snapshot;
+        allowed_repos.contains(&shown.repo)
+            && std::iter::once(shown.repo.as_str())
+                .chain(shown.prices_version.as_deref())
+                .chain(shown.by_account.iter().map(|item| item.account.as_str()))
+                .chain(shown.by_model.iter().map(|item| item.model.as_str()))
+                .chain(shown.events.iter().map(|item| item.title.as_str()))
+                .chain(shown.trials.iter().map(|item| item.work_unit_key.as_str()))
+                .all(|text| detect_leak_pattern(text).is_none())
+    }
+
     /// Fail-closed gate that verifies `snapshot` against `allowed_repos` and
     /// forbidden leak patterns, minting a linear [`ClearedSnapshot`] only on pass.
+    ///
+    /// A repository is allowed when [`RepoName`] equality finds it in
+    /// `allowed_repos`, so upper and lower case do not matter.
     pub fn clear_for_public(
         snapshot: PublicSnapshot,
-        allowed_repos: &[String],
+        allowed_repos: &[RepoName],
     ) -> Result<ClearedSnapshot, DomainError> {
-        if snapshot.repo.trim().is_empty() {
-            return Err(DomainError::EmptyField {
-                field: "repo".to_string(),
-            });
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_clear_for_public(snapshot, allowed_repos);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |cleared| may_be_public(cleared, allowed_repos)),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |cleared| may_be_public(cleared, allowed_repos))"
+            );
         }
-        if let Some(pattern) = detect_leak_pattern(&snapshot.repo) {
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_clear_for_public(
+        snapshot: PublicSnapshot,
+        allowed_repos: &[RepoName],
+    ) -> Result<ClearedSnapshot, DomainError> {
+        if let Some(pattern) = detect_leak_pattern(snapshot.repo.as_str()) {
             return Err(DomainError::LeakDetected {
                 field: "repo".to_string(),
                 pattern: pattern.to_string(),
             });
         }
-        let mut allowed = false;
-        for candidate in allowed_repos {
-            if candidate.as_str() == snapshot.repo.as_str() {
-                allowed = true;
-                break;
-            }
-        }
-        if !allowed {
+        if !allowed_repos.contains(&snapshot.repo) {
             return Err(DomainError::RepoNotAllowed {
                 repo: snapshot.repo,
+            });
+        }
+        if let Some(pattern) = snapshot
+            .prices_version
+            .as_deref()
+            .and_then(detect_leak_pattern)
+        {
+            return Err(DomainError::LeakDetected {
+                field: "prices_version".to_string(),
+                pattern: pattern.to_string(),
             });
         }
         for item in &snapshot.by_account {
@@ -1312,8 +2449,8 @@ pub mod domain {
     /// Normalized trial record for `runchart` statistical analysis.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct RunchartTrial {
-        /// Repository slug.
-        pub repo: String,
+        /// Repository of the unit.
+        pub repo: RepoName,
         /// Work-unit key.
         pub work_unit_key: String,
         /// Unix timestamp (seconds) when work started.
@@ -1322,145 +2459,1063 @@ pub mod domain {
         pub merged_at: Option<u64>,
         /// Elapsed lead time in seconds, if merged.
         pub lead_time_secs: Option<u64>,
-        /// Total tokens attributed to this work unit.
-        pub allocated_tokens: u64,
-        /// Total cost (micro-USD) attributed to this work unit.
-        pub allocated_cost_micros: u64,
+        /// Total tokens attributed to this work unit, or `None` when it has no row.
+        pub allocated_tokens: Option<u64>,
+        /// Total cost (micro-USD) attributed to this work unit
+        /// ([`RowTotals::whole_cost_micros`]).
+        pub allocated_cost_micros: Option<u64>,
     }
 
-    /// Normalized primary-source judgement record for `runchart`.
+    /// One quality aspect of a work unit, with what was observed of it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RunchartLens {
+        /// Whether CI passed.
+        CiFirstPass {
+            /// The observed result.
+            passed: bool,
+        },
+        /// The review rounds.
+        Reviews {
+            /// Number of review rounds recorded.
+            round_count: u32,
+            /// Total review findings across all rounds.
+            total_findings: u32,
+        },
+        /// Whether the unit went without rework for the whole window.
+        NoRework {
+            /// Whether post-merge rework was found.
+            had_rework: bool,
+        },
+    }
+
+    /// Normalized primary-source judgement record for `runchart`: one lens of one
+    /// work unit. A lens with no observation has no record.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct RunchartJudgement {
-        /// Repository slug.
-        pub repo: String,
+        /// Repository of the unit.
+        pub repo: RepoName,
         /// Work-unit key.
         pub work_unit_key: String,
-        /// Whether CI passed on the first attempt.
-        pub ci_first_pass: bool,
-        /// Number of review rounds recorded.
-        pub review_round_count: u32,
-        /// Total review findings across all rounds.
-        pub total_findings: u32,
-        /// Whether post-merge rework was recorded.
-        pub had_rework: bool,
+        /// The lens and its observation.
+        pub lens: RunchartLens,
     }
 
-    /// Pure conversion from [`WorkUnit`] slice and [`AttributionLedger`] into
-    /// `runchart` trials.
-    pub fn to_runchart_trials(
-        work_units: &[WorkUnit],
-        ledger: &AttributionLedger,
-    ) -> Vec<RunchartTrial> {
-        let mut trials = Vec::with_capacity(work_units.len());
-        for wu in work_units {
-            let mut tokens: u64 = 0;
-            let mut cost: u64 = 0;
-            for row in &ledger.rows {
-                if row.work_unit_key.as_deref() == Some(wu.id.key.as_str()) {
-                    tokens = tokens.saturating_add(row.tokens);
-                    cost = cost.saturating_add(row.cost_micros);
-                }
-            }
+    /// Pure conversion of the work of one repository into `runchart` trials.
+    pub fn to_runchart_trials(view: &RepoView) -> Vec<RunchartTrial> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_to_runchart_trials(view);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.len() == view.work_units.len(),
+                "{}",
+                "rsfx ensures failed: result.len() == view.work_units.len()"
+            );
+            assert!(
+                result.iter().all(|trial| {
+                    trial.allocated_tokens.is_some() || trial.allocated_cost_micros.is_none()
+                }),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|trial| {\n        trial.allocated_tokens.is_some() || trial.allocated_cost_micros.is_none()\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_to_runchart_trials(view: &RepoView) -> Vec<RunchartTrial> {
+        let mut trials = Vec::with_capacity(view.work_units.len());
+        for wu in &view.work_units {
+            let totals = unit_totals(&view.ledger, &wu.id);
             trials.push(RunchartTrial {
                 repo: wu.id.repo.clone(),
                 work_unit_key: wu.id.key.clone(),
                 started_at: wu.started_at,
                 merged_at: wu.merged_at,
                 lead_time_secs: lead_time_secs(wu),
-                allocated_tokens: tokens,
-                allocated_cost_micros: cost,
+                allocated_tokens: (totals.row_count > 0).then_some(totals.tokens),
+                allocated_cost_micros: totals.whole_cost_micros(),
             });
         }
         trials
     }
 
-    /// Pure conversion from [`WorkUnit`] slice into `runchart` judgements.
-    pub fn to_runchart_judgements(work_units: &[WorkUnit]) -> Vec<RunchartJudgement> {
-        let mut judgements = Vec::with_capacity(work_units.len());
-        for wu in work_units {
+    /// Pure conversion of the work of one repository into `runchart` judgements.
+    ///
+    /// A unit with no observed CI result has no `CiFirstPass`, and one whose rework
+    /// window had not ended has no `NoRework`, even when rework was already found:
+    /// counting only those would make recent work look worse than it is.
+    pub fn to_runchart_judgements(view: &RepoView) -> Vec<RunchartJudgement> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_to_runchart_judgements(view);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .iter()
+                    .filter(|one| matches!(one.lens, RunchartLens::CiFirstPass { .. }))
+                    .count()
+                    == view
+                        .work_units
+                        .iter()
+                        .filter(|wu| wu.judgement.ci_first_pass.is_some())
+                        .count(),
+                "{}",
+                "rsfx ensures failed: result.iter().filter(|one| matches!(one.lens, RunchartLens::CiFirstPass { .. })).count()\n        == view.work_units.iter().filter(|wu| wu.judgement.ci_first_pass.is_some()).count()"
+            );
+            assert!(
+                result
+                    .iter()
+                    .filter(|one| matches!(one.lens, RunchartLens::NoRework { .. }))
+                    .count()
+                    == view
+                        .work_units
+                        .iter()
+                        .filter(|wu| wu.judgement.rework_settled)
+                        .count(),
+                "{}",
+                "rsfx ensures failed: result.iter().filter(|one| matches!(one.lens, RunchartLens::NoRework { .. })).count()\n        == view.work_units.iter().filter(|wu| wu.judgement.rework_settled).count()"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_to_runchart_judgements(view: &RepoView) -> Vec<RunchartJudgement> {
+        let mut judgements = Vec::new();
+        for wu in &view.work_units {
+            let mut lenses: Vec<RunchartLens> = Vec::new();
+            if let Some(passed) = wu.judgement.ci_first_pass {
+                lenses.push(RunchartLens::CiFirstPass { passed });
+            }
             let mut total_findings: u32 = 0;
             for rr in &wu.judgement.review_rounds {
                 total_findings = total_findings.saturating_add(rr.findings);
             }
-            judgements.push(RunchartJudgement {
-                repo: wu.id.repo.clone(),
-                work_unit_key: wu.id.key.clone(),
-                ci_first_pass: wu.judgement.ci_first_pass,
-                review_round_count: wu.judgement.review_rounds.len() as u32,
+            lenses.push(RunchartLens::Reviews {
+                round_count: wu.judgement.review_rounds.len() as u32,
                 total_findings,
-                had_rework: wu.judgement.rework.is_some(),
             });
+            if wu.judgement.rework_settled {
+                lenses.push(RunchartLens::NoRework {
+                    had_rework: wu.judgement.rework.is_some(),
+                });
+            }
+            for lens in lenses {
+                judgements.push(RunchartJudgement {
+                    repo: wu.id.repo.clone(),
+                    work_unit_key: wu.id.key.clone(),
+                    lens,
+                });
+            }
         }
         judgements
     }
 
-    /// Diagnostic summary of attribution coverage and cost conservation.
+    /// Diagnostic summary of the attribution coverage of a set of rows.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct DoctorReport {
-        /// Total ledger rows processed.
-        pub total_rows: u64,
-        /// Number of rows attributed via explicit tag or time-window fallback.
-        pub allocated_rows: u64,
-        /// Number of rows that remained unallocated.
-        pub unallocated_rows: u64,
-        /// Total tokens across all rows.
-        pub total_tokens: u64,
-        /// Tokens attributed to work units.
-        pub allocated_tokens: u64,
-        /// Tokens left unallocated.
-        pub unallocated_tokens: u64,
-        /// Unallocated token share in basis points (`0..=10_000`, where `10_000` = 100%).
+        /// Totals of all the rows.
+        pub total: RowTotals,
+        /// Totals of the rows attributed to work units.
+        pub allocated: RowTotals,
+        /// Totals of the rows left unallocated.
+        pub unallocated: RowTotals,
+        /// Unallocated token share in basis points (`0..=10_000`, where `10_000` =
+        /// 100%), rounded down.
         pub unallocated_token_bps: u64,
-        /// Total cost in micro-USD across all rows.
-        pub total_cost_micros: u64,
-        /// Cost in micro-USD attributed to work units.
-        pub allocated_cost_micros: u64,
-        /// Cost in micro-USD left unallocated.
-        pub unallocated_cost_micros: u64,
-        /// Whether running ledger totals match row-level sums.
-        pub conservation_ok: bool,
+    }
+
+    /// The [`DoctorReport`] of the rows shown for one repository.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct RepoReport {
+        /// The repository.
+        pub repo: RepoName,
+        /// The report of its rows.
+        pub report: DoctorReport,
+    }
+
+    /// Diagnostic summary of a whole collection. The rows of `repos` and of the
+    /// three `names_*` totals together are the rows of `overall`, each once.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OverallReport {
+        /// The report of every row.
+        pub overall: DoctorReport,
+        /// The report of each collected repository.
+        pub repos: Vec<RepoReport>,
+        /// Rows shown for no repository, as they name none.
+        pub names_none: RowTotals,
+        /// Rows shown for no repository, as they name several.
+        pub names_several: RowTotals,
+        /// Rows shown for no repository, as the one they name was not collected.
+        pub names_uncollected: RowTotals,
+    }
+
+    /// Compute a [`DoctorReport`] of `rows`.
+    fn report_rows(rows: &[&AttributedRow]) -> DoctorReport {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_report_rows(rows);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.total.row_count == rows.len() as u64,
+                "{}",
+                "rsfx ensures failed: result.total.row_count == rows.len() as u64"
+            );
+            assert!(
+                result.allocated.row_count + result.unallocated.row_count == result.total.row_count,
+                "{}",
+                "rsfx ensures failed: result.allocated.row_count + result.unallocated.row_count == result.total.row_count"
+            );
+            assert!(
+                result.unallocated_token_bps <= 10_000,
+                "{}",
+                "rsfx ensures failed: result.unallocated_token_bps <= 10_000"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_report_rows(rows: &[&AttributedRow]) -> DoctorReport {
+        let (allocated, unallocated) = split_by_allocation(rows);
+        let total = total_rows(rows);
+        let unallocated = total_rows(&unallocated);
+        let unallocated_token_bps = unallocated
+            .tokens
+            .saturating_mul(10_000)
+            .checked_div(total.tokens)
+            .unwrap_or(0);
+        DoctorReport {
+            total,
+            allocated: total_rows(&allocated),
+            unallocated,
+            unallocated_token_bps,
+        }
     }
 
     /// Compute a [`DoctorReport`] from an [`AttributionLedger`].
     pub fn build_doctor_report(ledger: &AttributionLedger) -> DoctorReport {
-        let mut allocated_rows: u64 = 0;
-        let mut unallocated_rows: u64 = 0;
-        for row in &ledger.rows {
-            match row.method {
-                AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
-                    allocated_rows += 1;
-                }
-                AttributionMethod::Unallocated => {
-                    unallocated_rows += 1;
-                }
+        let rows: Vec<&AttributedRow> = ledger.rows.iter().collect();
+        report_rows(&rows)
+    }
+
+    /// Compute an [`OverallReport`] of a collection.
+    pub fn build_overall_report(facts: &CollectedFacts) -> OverallReport {
+        OverallReport {
+            overall: build_doctor_report(&facts.ledger),
+            repos: facts
+                .repos
+                .iter()
+                .map(|repo| RepoReport {
+                    repo: repo.clone(),
+                    report: report_rows(&rows_shown_in(facts, ShownIn::Repo(repo))),
+                })
+                .collect(),
+            names_none: total_rows(&rows_shown_in(facts, ShownIn::NamesNone)),
+            names_several: total_rows(&rows_shown_in(facts, ShownIn::NamesSeveral)),
+            names_uncollected: total_rows(&rows_shown_in(facts, ShownIn::NamesUncollected)),
+        }
+    }
+}
+
+pub mod work {
+    //! What the history of a repository says about its work: which commits are one
+    //! work unit, whether their CI passed, and which work was reworked.
+    //!
+    //! ```text
+    //! CiRun ────> ci_by_commit ──┐
+    //! GitCommit ─────────────────┴──> build_work_units ──> WorkUnit
+    //! ```
+    //!
+    //! Pure: the commits and the runs come in as values. Reading them from Git and
+    //! GitHub, and what a conclusion of a run means, is up to the adapter.
+
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    use crate::domain::{
+        DomainError, RepoName, ReworkFact, WorkUnit, ci_verdict, is_within_rework_window,
+        new_work_unit, new_work_unit_id, numbered_key, record_rework,
+    };
+
+    /// A commit of the history of a repository.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct GitCommit {
+        /// Full commit hash.
+        pub hash: String,
+        /// Abbreviated commit hash.
+        pub short_hash: String,
+        /// Committer Unix timestamp in seconds.
+        pub timestamp: u64,
+        /// Commit subject line.
+        pub subject: String,
+        /// File paths modified by the commit.
+        pub files: Vec<String>,
+    }
+
+    /// A run of a CI workflow over a commit.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CiRun {
+        /// Full hash of the commit.
+        pub commit: String,
+        /// The workflow, by its number.
+        pub workflow: u64,
+        /// Whether it passed, or `None` when it says nothing about the code, as a
+        /// run that was cancelled or is not completed.
+        pub passed: Option<bool>,
+    }
+
+    /// Whether the run at `at` is an observation, and the newest one of its workflow
+    /// over its commit.
+    #[cfg(debug_assertions)]
+    fn is_newest_observation(runs: &[CiRun], at: usize) -> bool {
+        let run = &runs[at];
+        let is_newer = |other: &CiRun| {
+            other.passed.is_some() && other.commit == run.commit && other.workflow == run.workflow
+        };
+        run.passed.is_some() && !runs[..at].iter().any(is_newer)
+    }
+
+    /// The CI result of each commit, from `runs` with the newest first.
+    ///
+    /// Of each workflow the newest run that says something is taken, and
+    /// [`ci_verdict`] puts the workflows of a commit together. A commit that no run
+    /// says anything about is not in the map: it is never taken as a success.
+    pub fn ci_by_commit(runs: &[CiRun]) -> HashMap<String, bool> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_ci_by_commit(runs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                runs.iter().all(|run| {
+                    result.contains_key(&run.commit)
+                        == runs
+                            .iter()
+                            .any(|other| other.commit == run.commit && other.passed.is_some())
+                }),
+                "{}",
+                "rsfx ensures failed: runs.iter().all(|run| {\n        result.contains_key(&run.commit)\n            == runs.iter().any(|other| other.commit == run.commit && other.passed.is_some())\n    })"
+            );
+            assert!(
+                result
+                    .keys()
+                    .all(|commit| runs.iter().any(|run| run.commit == *commit)),
+                "{}",
+                "rsfx ensures failed: result.keys().all(|commit| runs.iter().any(|run| run.commit == *commit))"
+            );
+            assert!(
+                result.iter().all(|(commit, passed)| {
+                    *passed
+                        == (0..runs.len())
+                            .filter(|at| {
+                                runs[*at].commit == *commit && is_newest_observation(runs, *at)
+                            })
+                            .all(|at| runs[at].passed == Some(true))
+                }),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(commit, passed)| {\n        *passed\n            == (0..runs.len())\n                .filter(|at| runs[*at].commit == *commit && is_newest_observation(runs, *at))\n                .all(|at| runs[at].passed == Some(true))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_ci_by_commit(runs: &[CiRun]) -> HashMap<String, bool> {
+        let mut seen: HashSet<(&str, u64)> = HashSet::new();
+        let mut observed: HashMap<&str, Vec<bool>> = HashMap::new();
+        for run in runs {
+            if let Some(passed) = run.passed
+                && seen.insert((run.commit.as_str(), run.workflow))
+            {
+                observed
+                    .entry(run.commit.as_str())
+                    .or_default()
+                    .push(passed);
             }
         }
-        let total_tokens = ledger
-            .allocated_tokens
-            .saturating_add(ledger.unallocated_tokens);
-        let total_cost_micros = ledger
-            .allocated_cost_micros
-            .saturating_add(ledger.unallocated_cost_micros);
-        let unallocated_token_bps = ledger
-            .unallocated_tokens
-            .saturating_mul(10_000)
-            .checked_div(total_tokens)
-            .unwrap_or(0);
-        let conservation_ok = check_conservation(ledger, total_tokens, total_cost_micros);
+        observed
+            .into_iter()
+            .filter_map(|(commit, results)| Some((commit.to_string(), ci_verdict(&results)?)))
+            .collect()
+    }
 
-        DoctorReport {
-            total_rows: ledger.rows.len() as u64,
-            allocated_rows,
-            unallocated_rows,
-            total_tokens,
-            allocated_tokens: ledger.allocated_tokens,
-            unallocated_tokens: ledger.unallocated_tokens,
-            unallocated_token_bps,
-            total_cost_micros,
-            allocated_cost_micros: ledger.allocated_cost_micros,
-            unallocated_cost_micros: ledger.unallocated_cost_micros,
-            conservation_ok,
+    /// The first `#<n>` of a subject that does not follow a letter or a digit.
+    fn issue_number(subject: &str) -> Option<&str> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_issue_number(subject);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|number| {
+                    !number.is_empty()
+                        && number.bytes().all(|b| b.is_ascii_digit())
+                        && subject.contains(&format!("#{number}"))
+                }),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|number| {\n        !number.is_empty()\n            && number.bytes().all(|b| b.is_ascii_digit())\n            && subject.contains(&format!(\"#{number}\"))\n    })"
+            );
         }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_issue_number(subject: &str) -> Option<&str> {
+        let bytes = subject.as_bytes();
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b != b'#' {
+                continue;
+            }
+            if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let start = idx + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start {
+                return Some(&subject[start..end]);
+            }
+        }
+        None
+    }
+
+    /// Why a commit reworks earlier work, by its subject. `None` when the subject
+    /// does not say that it does.
+    fn rework_reason(subject: &str) -> Option<&'static str> {
+        let trimmed = subject.trim_start();
+        if trimmed.starts_with("revert") || trimmed.starts_with("Revert") {
+            Some("revert")
+        } else if trimmed.starts_with("fix:") || trimmed.starts_with("fix(") {
+            Some("fix")
+        } else {
+            None
+        }
+    }
+
+    /// What decides whether a later commit reworks a work unit.
+    #[derive(Debug, Clone)]
+    struct Finished {
+        /// The place in the log of the last commit of the unit.
+        last: usize,
+        /// When the unit was merged.
+        merged_at: u64,
+        /// The files its commits touched.
+        files: BTreeSet<String>,
+    }
+
+    /// Whether the commit `fix`, at the place `at` of the log, can rework the unit:
+    /// the unit ended before it in the log, it is in the rework window of the unit,
+    /// and both touch a file.
+    ///
+    /// The place in the log is needed beside the time, since commits can have the
+    /// same second.
+    fn can_be_reworked(
+        unit: &Finished,
+        at: usize,
+        fix: &GitCommit,
+        rework_window_secs: u64,
+    ) -> bool {
+        unit.last < at
+            && is_within_rework_window(unit.merged_at, fix.timestamp, rework_window_secs)
+            && fix.files.iter().any(|file| unit.files.contains(file))
+    }
+
+    /// The unit the commit `fix`, at the place `at` of the log, reworks: of those it
+    /// can rework, the one that ended last in the log. Whether that one was already
+    /// reworked does not matter: the commit is not for an older one then.
+    fn rework_target(
+        units: &[Finished],
+        at: usize,
+        fix: &GitCommit,
+        rework_window_secs: u64,
+    ) -> Option<usize> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_rework_target(units, at, fix, rework_window_secs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|target| units[target].last < at),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|target| units[target].last < at)"
+            );
+            assert!(
+                result.is_none_or(|target| can_be_reworked(
+                    &units[target],
+                    at,
+                    fix,
+                    rework_window_secs
+                )),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|target| can_be_reworked(&units[target], at, fix, rework_window_secs))"
+            );
+            assert!(
+                units.iter().all(|unit| {
+                    !can_be_reworked(unit, at, fix, rework_window_secs)
+                        || result.is_some_and(|target| units[target].last >= unit.last)
+                }),
+                "{}",
+                "rsfx ensures failed: units.iter().all(|unit| {\n        !can_be_reworked(unit, at, fix, rework_window_secs)\n            || result.is_some_and(|target| units[target].last >= unit.last)\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_rework_target(
+        units: &[Finished],
+        at: usize,
+        fix: &GitCommit,
+        rework_window_secs: u64,
+    ) -> Option<usize> {
+        units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| can_be_reworked(unit, at, fix, rework_window_secs))
+            .max_by_key(|(_, unit)| unit.last)
+            .map(|(idx, _)| idx)
+    }
+
+    /// Group `commits`, in the order of the log with the oldest first, into the work
+    /// units of `repo`, with their CI results and their rework.
+    ///
+    /// - Commits whose subjects have the same first `#<n>` are one unit, and a
+    ///   commit with none is a unit of its own. A unit starts at its earliest commit
+    ///   and is merged at its latest.
+    /// - `ci_by_commit` has the observed CI results by full or abbreviated hash. The
+    ///   result of a unit is that of its commits that have one ([`ci_verdict`]).
+    /// - A commit whose subject starts with `fix:`, `fix(`, `revert` or `Revert`
+    ///   reworks the unit that ended last before it in the log, of those that
+    ///   touched one of its files and were merged at most `rework_window_secs`
+    ///   before it. `rework_by_file_overlap` has every commit count, whatever its
+    ///   subject. The first rework of a unit is kept.
+    pub fn build_work_units(
+        repo: &RepoName,
+        rework_window_secs: u64,
+        commits: &[GitCommit],
+        ci_by_commit: &HashMap<String, bool>,
+        rework_by_file_overlap: bool,
+    ) -> Result<Vec<WorkUnit>, DomainError> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_build_work_units(
+            repo,
+            rework_window_secs,
+            commits,
+            ci_by_commit,
+            rework_by_file_overlap,
+        );
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.as_ref().map_or(true, |units| {
+                    units.iter().map(|unit| unit.commits.len()).sum::<usize>() == commits.len()
+                }),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |units| {\n        units.iter().map(|unit| unit.commits.len()).sum::<usize>() == commits.len()\n    })"
+            );
+            assert!(
+                result.as_ref().map_or(true, |units| {
+                    units.iter().all(|unit| {
+                        unit.merged_at
+                            .is_some_and(|merged| unit.started_at <= merged)
+                    })
+                }),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |units| {\n        units.iter().all(|unit| unit.merged_at.is_some_and(|merged| unit.started_at <= merged))\n    })"
+            );
+            assert!(
+                result.is_ok()
+                    || commits
+                        .iter()
+                        .any(|commit| commit.short_hash.trim().is_empty()),
+                "{}",
+                "rsfx ensures failed: result.is_ok() || commits.iter().any(|commit| commit.short_hash.trim().is_empty())"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_build_work_units(
+        repo: &RepoName,
+        rework_window_secs: u64,
+        commits: &[GitCommit],
+        ci_by_commit: &HashMap<String, bool>,
+        rework_by_file_overlap: bool,
+    ) -> Result<Vec<WorkUnit>, DomainError> {
+        let mut units: Vec<WorkUnit> = Vec::new();
+        let mut finished: Vec<Finished> = Vec::new();
+        let mut results: Vec<Vec<bool>> = Vec::new();
+        let mut idx_of_key: HashMap<String, usize> = HashMap::new();
+
+        for (at, commit) in commits.iter().enumerate() {
+            let key = match issue_number(&commit.subject) {
+                Some(number) => numbered_key(repo, number),
+                None => commit.short_hash.clone(),
+            };
+            let ci = ci_by_commit
+                .get(&commit.hash)
+                .or_else(|| ci_by_commit.get(&commit.short_hash))
+                .copied();
+            if let Some(&idx) = idx_of_key.get(&key) {
+                let merged_at = finished[idx].merged_at.max(commit.timestamp);
+                units[idx].commits.push(commit.short_hash.clone());
+                units[idx].started_at = units[idx].started_at.min(commit.timestamp);
+                units[idx].merged_at = Some(merged_at);
+                finished[idx].last = at;
+                finished[idx].merged_at = merged_at;
+                finished[idx].files.extend(commit.files.iter().cloned());
+                results[idx].extend(ci);
+            } else {
+                units.push(new_work_unit(
+                    new_work_unit_id(repo.clone(), key.clone())?,
+                    vec![commit.short_hash.clone()],
+                    commit.timestamp,
+                    Some(commit.timestamp),
+                    None,
+                ));
+                finished.push(Finished {
+                    last: at,
+                    merged_at: commit.timestamp,
+                    files: commit.files.iter().cloned().collect(),
+                });
+                results.push(ci.into_iter().collect());
+                idx_of_key.insert(key, units.len() - 1);
+            }
+        }
+        for (unit, results) in units.iter_mut().zip(&results) {
+            unit.judgement.ci_first_pass = ci_verdict(results);
+        }
+
+        for (at, commit) in commits.iter().enumerate() {
+            let reason = match rework_reason(&commit.subject) {
+                Some(reason) => reason,
+                None if rework_by_file_overlap => "file-overlap",
+                None => continue,
+            };
+            if let Some(target) = rework_target(&finished, at, commit, rework_window_secs)
+                && units[target].judgement.rework.is_none()
+            {
+                record_rework(
+                    &mut units[target],
+                    ReworkFact {
+                        rework_at: commit.timestamp,
+                        reason: reason.to_string(),
+                    },
+                    rework_window_secs,
+                )?;
+            }
+        }
+        Ok(units)
+    }
+}
+
+pub mod price {
+    //! What a call cost: the prices of the models, and the one place a cost is
+    //! rounded.
+    //!
+    //! ```text
+    //! PriceTable ──> price of the model ──┐
+    //! TokenCounts ────────────────────────┼──> row_cost_micros ──> cost, or none
+    //! cost written in the row ────────────┘
+    //! ```
+    //!
+    //! Pure: reading ledgers and price tables is up to the adapter.
+
+    use std::collections::HashMap;
+
+    use crate::domain::DomainError;
+
+    /// The tokens of a call by kind, as they are priced.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct TokenCounts {
+        /// Input tokens, without cache.
+        pub input: u64,
+        /// Output tokens.
+        pub output: u64,
+        /// Tokens read from the cache.
+        pub cache_read: u64,
+        /// All tokens written to the cache.
+        pub cache_write: u64,
+        /// The part of `cache_write` that is kept for an hour. The rest is kept for
+        /// five minutes.
+        pub cache_write_1h: u64,
+    }
+
+    impl TokenCounts {
+        /// All tokens together.
+        pub fn total(&self) -> u64 {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_total();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    u128::from(result)
+                        == [self.input, self.output, self.cache_read, self.cache_write]
+                            .into_iter()
+                            .map(u128::from)
+                            .sum::<u128>()
+                            .min(u128::from(u64::MAX)),
+                    "{}",
+                    "rsfx ensures failed: u128::from(result)\n            == [self.input, self.output, self.cache_read, self.cache_write]\n                .into_iter()\n                .map(u128::from)\n                .sum::<u128>()\n                .min(u128::from(u64::MAX))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_total(&self) -> u64 {
+            self.input
+                .saturating_add(self.output)
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+        }
+    }
+
+    /// Per-1M-token USD pricing rates for a single model.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ModelPrice {
+        /// USD per 1M input tokens.
+        pub input: f64,
+        /// USD per 1M output tokens.
+        pub output: f64,
+        /// USD per 1M cache-read tokens.
+        pub cache_read: f64,
+        /// USD per 1M cache-write tokens.
+        pub cache_write: f64,
+        /// USD per 1M cache-write tokens kept for an hour; `cache_write` when it is
+        /// not given.
+        pub cache_write_1h: Option<f64>,
+    }
+
+    /// Round an amount in micro-USD to a whole number, a half up. `None` when it is
+    /// negative, not finite, or too large. The one place where a cost is rounded:
+    /// the "Rounding" section of the `runcollect` crate doc.
+    fn round_micros(micros: f64) -> Option<u64> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_round_micros(micros);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|whole| {
+                    let up = whole as f64 - micros;
+                    up > -0.5 && up <= 0.5
+                }),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|whole| {\n        let up = whole as f64 - micros;\n        up > -0.5 && up <= 0.5\n    })"
+            );
+            assert!(
+                result.is_some() == (0.0..u64::MAX as f64).contains(&micros),
+                "{}",
+                "rsfx ensures failed: result.is_some() == (0.0..u64::MAX as f64).contains(&micros)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_round_micros(micros: f64) -> Option<u64> {
+        (micros >= 0.0 && micros < u64::MAX as f64).then(|| micros.round() as u64)
+    }
+
+    /// Micro-USD of an amount in USD, rounded once (the "Rounding" section of the
+    /// `runcollect` crate doc). `None` when it is negative, not finite, or too large.
+    pub fn usd_to_micros(usd: f64) -> Option<u64> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_usd_to_micros(usd);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|micros| {
+                    let exact = usd * 1_000_000.0;
+                    (micros as f64 - exact).abs() <= 0.5
+                }),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|micros| {\n        let exact = usd * 1_000_000.0;\n        (micros as f64 - exact).abs() <= 0.5\n    })"
+            );
+            assert!(
+                result.is_some() || !(0.0..1_000_000_000.0).contains(&usd),
+                "{}",
+                "rsfx ensures failed: result.is_some() || !(0.0..1_000_000_000.0).contains(&usd)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_usd_to_micros(usd: f64) -> Option<u64> {
+        round_micros(usd * 1_000_000.0)
+    }
+
+    impl ModelPrice {
+        /// Estimate the micro-USD cost of `tokens`, rounded once, over all the
+        /// kinds together (the "Rounding" section of the `runcollect` crate doc).
+        /// `None` when the rates give no amount, such as a negative one.
+        ///
+        /// Because rates are expressed in USD per 1M tokens, `tokens * rate`
+        /// directly yields micro-USD (`1 USD = 1_000_000 micros`).
+        pub fn estimate_cost_micros(&self, tokens: &TokenCounts) -> Option<u64> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_estimate_cost_micros(tokens);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|micros| {
+                        let one_hour = tokens.cache_write_1h.min(tokens.cache_write);
+                        let kinds = [
+                            (tokens.cache_write - one_hour, self.cache_write),
+                            (one_hour, self.cache_write_1h.unwrap_or(self.cache_write)),
+                            (tokens.cache_read, self.cache_read),
+                            (tokens.output, self.output),
+                            (tokens.input, self.input),
+                        ];
+                        let exact: f64 =
+                            kinds.iter().map(|(count, rate)| *count as f64 * rate).sum();
+                        let size: f64 = kinds
+                            .iter()
+                            .map(|(count, rate)| (*count as f64 * rate).abs())
+                            .sum();
+                        // The kinds are added in another order, so the sums differ by the
+                        // error of a floating-point number.
+                        (micros as f64 - exact).abs() <= 0.5 + size * 1e-12
+                    }),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|micros| {\n            let one_hour = tokens.cache_write_1h.min(tokens.cache_write);\n            let kinds = [\n                (tokens.cache_write - one_hour, self.cache_write),\n                (one_hour, self.cache_write_1h.unwrap_or(self.cache_write)),\n                (tokens.cache_read, self.cache_read),\n                (tokens.output, self.output),\n                (tokens.input, self.input),\n            ];\n            let exact: f64 = kinds.iter().map(|(count, rate)| *count as f64 * rate).sum();\n            let size: f64 = kinds.iter().map(|(count, rate)| (*count as f64 * rate).abs()).sum();\n            // The kinds are added in another order, so the sums differ by the\n            // error of a floating-point number.\n            (micros as f64 - exact).abs() <= 0.5 + size * 1e-12\n        })"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_estimate_cost_micros(&self, tokens: &TokenCounts) -> Option<u64> {
+            let one_hour = tokens.cache_write_1h.min(tokens.cache_write);
+            let cache_write = match self.cache_write_1h {
+                Some(rate) => {
+                    let five_minutes = tokens.cache_write - one_hour;
+                    (five_minutes as f64) * self.cache_write + (one_hour as f64) * rate
+                }
+                None => (tokens.cache_write as f64) * self.cache_write,
+            };
+            round_micros(
+                (tokens.input as f64) * self.input
+                    + (tokens.output as f64) * self.output
+                    + (tokens.cache_read as f64) * self.cache_read
+                    + cache_write,
+            )
+        }
+
+        /// Whether every rate is a finite number of 0 or more.
+        fn is_valid(&self) -> bool {
+            [
+                Some(self.input),
+                Some(self.output),
+                Some(self.cache_read),
+                Some(self.cache_write),
+                self.cache_write_1h,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|rate| rate.is_finite() && rate >= 0.0)
+        }
+    }
+
+    /// Whether `model` is `key` followed by a date, as `-20250929`.
+    #[cfg(debug_assertions)]
+    fn is_dated(model: &str, key: &str) -> bool {
+        model
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// Lookup table mapping model identifiers to per-1M-token USD prices.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct PriceTable {
+        version: Option<String>,
+        models: HashMap<String, ModelPrice>,
+    }
+
+    impl PriceTable {
+        /// Create a [`PriceTable`] from an explicit map of model identifiers to
+        /// rates. A rate that is negative or not finite is an error, and so is a
+        /// version with nothing in it.
+        pub fn new(
+            version: Option<String>,
+            models: HashMap<String, ModelPrice>,
+        ) -> Result<PriceTable, DomainError> {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = version.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = models.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = Self::__rsfx_body_new(version, models);
+            #[cfg(debug_assertions)]
+            {
+                let version = __rsfx_kept0;
+                let models = __rsfx_kept1;
+                assert!(
+                    result.is_err()
+                        == (version.as_ref().is_some_and(|text| text.trim().is_empty())
+                            || models.values().any(|price| !price.is_valid())),
+                    "{}",
+                    "rsfx ensures failed: result.is_err() == (version.as_ref().is_some_and(|text| text.trim().is_empty())\n            || models.values().any(|price| !price.is_valid()))"
+                );
+                assert!(
+                    result.as_ref().map_or(true, |table| {
+                        table.version == version && table.models == models
+                    }),
+                    "{}",
+                    "rsfx ensures failed: result.as_ref().map_or(true, |table| {\n            table.version == version && table.models == models\n        })"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_new(
+            version: Option<String>,
+            models: HashMap<String, ModelPrice>,
+        ) -> Result<PriceTable, DomainError> {
+            if version.as_ref().is_some_and(|text| text.trim().is_empty()) {
+                return Err(DomainError::EmptyField {
+                    field: "version".to_string(),
+                });
+            }
+            // The first by name, so that the same table gives the same error.
+            if let Some(model) = models
+                .iter()
+                .filter(|(_, price)| !price.is_valid())
+                .map(|(model, _)| model)
+                .min()
+            {
+                return Err(DomainError::InvalidPrice {
+                    model: model.clone(),
+                });
+            }
+            Ok(PriceTable { version, models })
+        }
+
+        /// The version of the table, if it says one.
+        pub fn version(&self) -> Option<&str> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_version();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|version| !version.trim().is_empty()),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|version| !version.trim().is_empty())"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_version(&self) -> Option<&str> {
+            self.version.as_deref()
+        }
+
+        /// The key of the table whose price holds for `model`: `model` itself, or
+        /// else `model` without the date at its end (`-` and 8 digits). No other
+        /// part is left out, since the rest can name another model.
+        pub fn key_of(&self, model: &str) -> Option<&str> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_key_of(model);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|key| key == model || is_dated(model, key)),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|key| key == model || is_dated(model, key))"
+                );
+                assert!(
+                    !self.models.contains_key(model) || result == Some(model),
+                    "{}",
+                    "rsfx ensures failed: !self.models.contains_key(model) || result == Some(model)"
+                );
+                assert!(
+                    result.is_some()
+                        || !self
+                            .models
+                            .keys()
+                            .any(|key| key == model || is_dated(model, key)),
+                    "{}",
+                    "rsfx ensures failed: result.is_some()\n            || !self.models.keys().any(|key| key == model || is_dated(model, key))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_key_of(&self, model: &str) -> Option<&str> {
+            let undated = model
+                .rsplit_once('-')
+                .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+                .map(|(name, _)| name);
+            self.models
+                .get_key_value(model)
+                .or_else(|| self.models.get_key_value(undated?))
+                .map(|(key, _)| key.as_str())
+        }
+
+        /// The price that holds for `model` ([`PriceTable::key_of`]).
+        pub fn lookup(&self, model: &str) -> Option<&ModelPrice> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_lookup(model);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_some() == self.key_of(model).is_some(),
+                    "{}",
+                    "rsfx ensures failed: result.is_some() == self.key_of(model).is_some()"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_lookup(&self, model: &str) -> Option<&ModelPrice> {
+            self.models.get(self.key_of(model)?)
+        }
+    }
+
+    /// The cost of a row in micro-USD: the one `written` in it, or else that of its
+    /// `tokens` at `price`. `None` when nothing gives one, that is, when none is
+    /// written and the tokens or the price are absent, or the amount is too large
+    /// for a number of micro-USD.
+    ///
+    /// A written cost of `0` is a cost.
+    pub fn row_cost_micros(
+        written: Option<u64>,
+        tokens: Option<&TokenCounts>,
+        price: Option<&ModelPrice>,
+    ) -> Option<u64> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = written.clone();
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = tokens.clone();
+        #[cfg(debug_assertions)]
+        let __rsfx_kept2 = price.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_row_cost_micros(written, tokens, price);
+        #[cfg(debug_assertions)]
+        {
+            let written = __rsfx_kept0;
+            let tokens = __rsfx_kept1;
+            let price = __rsfx_kept2;
+            assert!(
+                written.is_none() || result == written,
+                "{}",
+                "rsfx ensures failed: written.is_none() || result == written"
+            );
+            assert!(
+                written.is_some() || (tokens.is_some() && price.is_some()) || result.is_none(),
+                "{}",
+                "rsfx ensures failed: written.is_some() || (tokens.is_some() && price.is_some()) || result.is_none()"
+            );
+            assert!(
+                written.is_some()
+                    || tokens.zip(price).is_none_or(|(tokens, price)| {
+                        result == price.estimate_cost_micros(tokens)
+                    }),
+                "{}",
+                "rsfx ensures failed: written.is_some()\n        || tokens.zip(price).is_none_or(|(tokens, price)| {\n            result == price.estimate_cost_micros(tokens)\n        })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_row_cost_micros(
+        written: Option<u64>,
+        tokens: Option<&TokenCounts>,
+        price: Option<&ModelPrice>,
+    ) -> Option<u64> {
+        written.or_else(|| price?.estimate_cost_micros(tokens?))
     }
 }
 
@@ -1478,22 +3533,30 @@ pub mod app {
     //! # Flow
     //!
     //! ```text
-    //! TokenSource ──┐
-    //! GitSource ────┼──> collect (domain attribution & rework) ──> normalized records
-    //! EventStore ───┘                                                    │
-    //!                                                                    ├──> export_runchart
-    //!                                                                    ├──> publish_snapshot (ClearedSnapshot)
-    //!                                                                    └──> diagnose (DoctorReport)
+    //! TokenSource (rows, prices) ──┐
+    //! GitSource (every repository) ┼──> collect ──> CollectedFacts ──> diagnose (OverallReport)
+    //! Clock (time of collection) ──┘                      │
+    //!                                                select_repo
+    //!                                                     │
+    //!                                                  RepoView
+    //!                                                     ├──> export_runchart
+    //! EventStore ──> ProcessTimeline ─────────────────────┼──> publish_snapshot (ClearedSnapshot)
+    //!                                                     └──> diagnose_repo (DoctorReport)
     //! ```
+    //!
+    //! What a repository's outputs are made of is a `RepoView`, so none of them can
+    //! reach the facts of another repository.
 
     use std::fmt;
 
     use crate::domain::{
-        AttributionLedger, ClearedSnapshot, DoctorReport, DomainError, ProcessEvent,
-        ProcessEventKind, ProcessTimeline, PublicSnapshot, RunchartJudgement, RunchartTrial,
-        UnattributedRow, WorkUnit, attribute_row_with_lookback, build_doctor_report,
-        build_public_snapshot, clear_for_public, new_attribution_ledger, new_process_event,
-        refine_work_unit_start_from_ledger, to_runchart_judgements, to_runchart_trials,
+        ClearedSnapshot, CollectedFacts, DoctorReport, DomainError, OverallReport, ProcessEvent,
+        ProcessEventKind, ProcessTimeline, PublicSnapshot, RepoName, RepoView, RepoWork,
+        RunchartJudgement, RunchartTrial, UnattributedRow, attribute_row_with_lookback,
+        build_doctor_report, build_overall_report, build_public_snapshot, clear_for_public,
+        into_work_units, new_attribution_ledger, new_collected_facts, new_process_event,
+        refine_work_unit_start_from_ledger, settle_rework, to_runchart_judgements,
+        to_runchart_trials,
     };
 
     /// Typed errors returned by application ports and use cases.
@@ -1531,16 +3594,27 @@ pub mod app {
         }
     }
 
+    /// What a [`TokenSource`] read: the rows, with the version of the prices that
+    /// gave them their costs.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct PricedRows {
+        /// Version of the price table the rows were priced with, or `None` when
+        /// there is no table or it has no version.
+        pub prices_version: Option<String>,
+        /// The unattributed rows, each call once.
+        pub rows: Vec<UnattributedRow>,
+    }
+
     /// Port for reading unattributed token ledger rows from an external source.
     pub trait TokenSource {
-        /// Read all available unattributed token usage rows.
-        fn read_rows(&self) -> Result<Vec<UnattributedRow>, AppError>;
+        /// Read all available unattributed token usage rows, each call once.
+        fn read_rows(&self) -> Result<PricedRows, AppError>;
     }
 
     /// Port for reading work units from Git / GitHub metadata.
     pub trait GitSource {
-        /// Read normalized work units for the target repository.
-        fn read_work_units(&self) -> Result<Vec<WorkUnit>, AppError>;
+        /// Read the normalized work units of each target repository.
+        fn read_repos(&self) -> Result<Vec<RepoWork>, AppError>;
     }
 
     /// Port for reading and appending timestamped process events.
@@ -1563,15 +3637,6 @@ pub mod app {
         fn now_unix(&self) -> u64;
     }
 
-    /// Result of running the [`collect`] use case.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct CollectedFacts {
-        /// Work units fetched from [`GitSource`].
-        pub work_units: Vec<WorkUnit>,
-        /// Attribution ledger built by consuming every [`UnattributedRow`].
-        pub ledger: AttributionLedger,
-    }
-
     /// Result of running the [`export_runchart`] use case.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct RunchartExport {
@@ -1581,49 +3646,65 @@ pub mod app {
         pub judgements: Vec<RunchartJudgement>,
     }
 
-    /// Collect work units and token rows from ports and attribute every linear row.
+    /// Collect the work of every repository and every token row from the ports, and
+    /// give every linear row its one place over all the repositories.
+    ///
+    /// The time is read once, and decides which rework windows had ended.
+    /// `untagged_by_time` has rows that name no repository placed by time, which is
+    /// only allowed when one repository is collected. [`new_collected_facts`] has
+    /// what else is an error.
     pub fn collect(
-        fallback_window_secs: u64,
+        untagged_by_time: bool,
+        __eff_Clock: &dyn Clock,
         __eff_GitSource: &dyn GitSource,
         __eff_TokenSource: &dyn TokenSource,
     ) -> Result<CollectedFacts, AppError> {
-        let mut work_units = __eff_GitSource.read_work_units()?;
-        let rows = __eff_TokenSource.read_rows()?;
+        let collected_at = __eff_Clock.now_unix();
+        let mut collected = __eff_GitSource.read_repos()?;
+        let repos: Vec<RepoName> = collected.iter().map(|work| work.repo().clone()).collect();
+        for work in &mut collected {
+            settle_rework(work, collected_at);
+        }
+        let PricedRows {
+            prices_version,
+            rows,
+        } = __eff_TokenSource.read_rows()?;
         let mut ledger = new_attribution_ledger();
         for row in rows {
-            attribute_row_with_lookback(
-                &mut ledger,
-                row,
-                &work_units,
-                fallback_window_secs,
-                fallback_window_secs,
-            );
+            attribute_row_with_lookback(&mut ledger, row, &collected, untagged_by_time);
         }
+        let mut work_units = into_work_units(collected);
         refine_work_unit_start_from_ledger(&mut work_units, &ledger);
-        Ok(CollectedFacts { work_units, ledger })
+        Ok(new_collected_facts(
+            collected_at,
+            prices_version,
+            repos,
+            untagged_by_time,
+            work_units,
+            ledger,
+        )?)
     }
 
-    /// Pure conversion of collected work units and ledger into `runchart` inputs.
-    pub fn export_runchart(work_units: &[WorkUnit], ledger: &AttributionLedger) -> RunchartExport {
+    /// Pure conversion of the view of one repository into `runchart` inputs.
+    pub fn export_runchart(view: &RepoView) -> RunchartExport {
         RunchartExport {
-            trials: to_runchart_trials(work_units, ledger),
-            judgements: to_runchart_judgements(work_units),
+            trials: to_runchart_trials(view),
+            judgements: to_runchart_judgements(view),
         }
     }
 
-    /// Build an allowlist-only [`PublicSnapshot`], verify it through
-    /// [`clear_for_public`], and write the linear [`ClearedSnapshot`] exactly once.
+    /// Build an allowlist-only [`PublicSnapshot`] of one repository, verify it
+    /// through [`clear_for_public`], and write the linear [`ClearedSnapshot`]
+    /// exactly once.
     pub fn publish_snapshot(
-        repo: String,
-        work_units: &[WorkUnit],
-        ledger: &AttributionLedger,
+        view: &RepoView,
         timeline: &ProcessTimeline,
-        allowed_repos: &[String],
+        allowed_repos: &[RepoName],
         __eff_Clock: &dyn Clock,
         __eff_SnapshotSink: &mut dyn SnapshotSink,
     ) -> Result<PublicSnapshot, AppError> {
         let now = __eff_Clock.now_unix();
-        let snapshot = build_public_snapshot(repo, now, work_units, ledger, timeline);
+        let snapshot = build_public_snapshot(view, now, timeline);
         let summary = snapshot.clone();
         let cleared = clear_for_public(snapshot, allowed_repos)?;
         __eff_SnapshotSink.write(cleared)?;
@@ -1635,7 +3716,7 @@ pub mod app {
         id: String,
         kind: ProcessEventKind,
         title: String,
-        repo: String,
+        repo: RepoName,
         __eff_Clock: &dyn Clock,
         __eff_EventStore: &mut dyn EventStore,
     ) -> Result<ProcessEvent, AppError> {
@@ -1645,8 +3726,703 @@ pub mod app {
         Ok(event)
     }
 
-    /// Pure diagnostic summary of attribution coverage and cost conservation.
-    pub fn diagnose(ledger: &AttributionLedger) -> DoctorReport {
-        build_doctor_report(ledger)
+    /// Pure diagnostic summary of the attribution coverage of a whole collection.
+    pub fn diagnose(facts: &CollectedFacts) -> OverallReport {
+        build_overall_report(facts)
+    }
+
+    /// Pure diagnostic summary of the attribution coverage of one repository.
+    pub fn diagnose_repo(view: &RepoView) -> DoctorReport {
+        build_doctor_report(view.ledger())
+    }
+}
+
+#[cfg(test)]
+pub mod properties {
+    //! The rules that hold over several functions, tried by `rsfx test`. There only
+    //! for tests.
+    //!
+    //! The arguments are cases of small numbers, and the functions here make names,
+    //! keys, hashes and times of them. Text and times made at random would almost
+    //! never meet: few rows would come to a work unit, and few to two.
+
+    use std::collections::{BTreeMap, HashMap};
+
+    use crate::app::{AppError, Clock, GitSource, PricedRows, TokenSource, collect};
+
+    use crate::domain::{
+        AttributedRow, AttributionLedger, CollectedFacts, CommitHash, ProcessEvent,
+        ProcessEventKind, ProcessTimeline, RepoName, RepoWork, ReworkFact, RowTotals,
+        UnattributedRow, WorkMarks, WorkUnit, WorkUnitId, attribute_row_with_lookback,
+        build_overall_report, build_public_snapshot, detect_leak_pattern, new_repo_work,
+        new_work_unit, numbered_key, record_rework, select_repo, total_rows,
+    };
+
+    use crate::price::{ModelPrice, PriceTable, TokenCounts};
+
+    use crate::work::{CiRun, GitCommit, build_work_units, ci_by_commit};
+
+    /// Two repositories that are collected, and one that is not.
+    const NAMES: [&str; 3] = ["acme/demo", "acme/tools", "other/x"];
+
+    fn repo_name(idx: usize) -> RepoName {
+        RepoName::parse(NAMES[idx]).expect("a name")
+    }
+
+    /// A work-unit key of the repository `idx`. One of them is the same in every
+    /// repository, as an abbreviated hash can be.
+    fn key_of(idx: usize, n: u8) -> String {
+        match n % 5 {
+            0 => "aaaa000".to_string(),
+            n => numbered_key(&repo_name(idx), &n.to_string()),
+        }
+    }
+
+    /// A commit of the repository `idx`. Two of them are the same in every
+    /// repository.
+    fn hash_of(idx: usize, n: u8) -> String {
+        match n % 8 {
+            n @ 0..=1 => format!("aaaa{n}"),
+            n => format!("b{idx}b{n}"),
+        }
+    }
+
+    /// A work unit.
+    #[derive(Debug, Clone)]
+    pub struct UnitCase {
+        /// Makes its key.
+        pub key: u8,
+        /// Make its commits.
+        pub commits: Vec<u8>,
+        /// When it started.
+        pub started_at: u8,
+        /// How long after that it was merged.
+        pub merged_after: Option<u8>,
+        /// Its CI result.
+        pub ci: Option<bool>,
+        /// Whether it was reworked.
+        pub is_reworked: bool,
+    }
+
+    /// The work of a repository.
+    #[derive(Debug, Clone)]
+    pub struct RepoCase {
+        /// Its rework window.
+        pub rework_window: u8,
+        /// Its fallback window.
+        pub fallback_window: u8,
+        /// Its units. One with the key of an earlier one is left out.
+        pub units: Vec<UnitCase>,
+    }
+
+    fn work_of(idx: usize, case: &RepoCase) -> RepoWork {
+        let mut units: Vec<WorkUnit> = Vec::new();
+        for unit in &case.units {
+            let id = WorkUnitId {
+                repo: repo_name(idx),
+                key: key_of(idx, unit.key),
+            };
+            if units.iter().any(|other| other.id == id) {
+                continue;
+            }
+            let started_at = u64::from(unit.started_at);
+            let merged_at = unit.merged_after.map(|after| started_at + u64::from(after));
+            let mut made = new_work_unit(
+                id,
+                unit.commits.iter().map(|n| hash_of(idx, *n)).collect(),
+                started_at,
+                merged_at,
+                unit.ci,
+            );
+            if let Some(rework_at) = merged_at.filter(|_| unit.is_reworked) {
+                let rework = ReworkFact {
+                    rework_at,
+                    reason: "fix".to_string(),
+                };
+                record_rework(&mut made, rework, 0).expect("at the merge");
+            }
+            units.push(made);
+        }
+        new_repo_work(
+            repo_name(idx),
+            u64::from(case.rework_window),
+            u64::from(case.fallback_window),
+            units,
+        )
+        .expect("its own units")
+    }
+
+    /// A ledger row.
+    #[derive(Debug, Clone)]
+    pub struct RowCase {
+        /// Makes the key it gives, and says of which repository.
+        pub key: Option<(bool, u8)>,
+        /// Make the commits it names, and say of which repository.
+        pub commits: Vec<(bool, u8)>,
+        /// Has a bit for each repository it names.
+        pub names: u8,
+        /// The numbers it names.
+        pub numbers: Vec<u8>,
+        /// When the call was made.
+        pub timestamp: u8,
+        /// Its tokens.
+        pub tokens: u64,
+        /// Its cost.
+        pub cost_micros: Option<u64>,
+    }
+
+    /// The marks of a row.
+    ///
+    /// A key or a commit that is the same in both collected repositories is given
+    /// only to a row that names one of the two. In another row it decides nothing
+    /// when both are collected, but does when only one is, so what is collected
+    /// alone can differ there.
+    fn marks_of(case: &RowCase) -> WorkMarks {
+        let names_one = matches!(case.names % 4, 1 | 2);
+        let is_used = |mark: &String| names_one || !mark.starts_with("aaaa");
+        WorkMarks {
+            key: case
+                .key
+                .map(|(other, n)| key_of(usize::from(other), n))
+                .filter(is_used),
+            commits: case
+                .commits
+                .iter()
+                .map(|(other, n)| hash_of(usize::from(*other), *n))
+                .filter(is_used)
+                .filter_map(|hash| CommitHash::parse(&hash))
+                .collect(),
+            repos: (0..NAMES.len())
+                .filter(|idx| case.names & (1 << idx) != 0)
+                .map(repo_name)
+                .collect(),
+            numbers: case.numbers.iter().map(|n| (n % 5).to_string()).collect(),
+        }
+    }
+
+    fn row_of(number: usize, case: &RowCase) -> UnattributedRow {
+        UnattributedRow {
+            call_id: format!("call-{number}"),
+            account: format!("account-{}", case.tokens % 3),
+            model: format!("model-{}", case.tokens % 2),
+            tokens: case.tokens,
+            cost_micros: case.cost_micros,
+            marks: marks_of(case),
+            timestamp: u64::from(case.timestamp),
+        }
+    }
+
+    /// The work of one or two repositories.
+    #[derive(Debug, Clone)]
+    pub struct CaseGit {
+        /// The work of the first.
+        pub one: RepoCase,
+        /// The work of the second, if it is collected.
+        pub other: Option<RepoCase>,
+    }
+
+    impl GitSource for CaseGit {
+        fn read_repos(&self) -> Result<Vec<RepoWork>, AppError> {
+            Ok(works_of(self))
+        }
+    }
+
+    fn works_of(git: &CaseGit) -> Vec<RepoWork> {
+        let mut works = vec![work_of(0, &git.one)];
+        works.extend(git.other.iter().map(|other| work_of(1, other)));
+        works
+    }
+
+    /// A ledger, with a number for each call.
+    #[derive(Debug, Clone)]
+    struct NumberedRows(Vec<(usize, RowCase)>);
+
+    impl TokenSource for NumberedRows {
+        fn read_rows(&self) -> Result<PricedRows, AppError> {
+            Ok(PricedRows {
+                prices_version: None,
+                rows: self
+                    .0
+                    .iter()
+                    .map(|(number, case)| row_of(*number, case))
+                    .collect(),
+            })
+        }
+    }
+
+    /// A ledger.
+    #[derive(Debug, Clone)]
+    pub struct CaseTokens {
+        /// Its rows.
+        pub rows: Vec<RowCase>,
+    }
+
+    impl TokenSource for CaseTokens {
+        fn read_rows(&self) -> Result<PricedRows, AppError> {
+            NumberedRows(numbered(&self.rows)).read_rows()
+        }
+    }
+
+    /// A clock that stands still.
+    #[derive(Debug, Clone)]
+    pub struct CaseClock(pub u8);
+
+    impl Clock for CaseClock {
+        fn now_unix(&self) -> u64 {
+            // The latest merge and the longest window are 510 and 255.
+            u64::from(self.0) * 4
+        }
+    }
+
+    /// The work of given repositories.
+    #[derive(Debug, Clone)]
+    struct GivenGit(Vec<RepoWork>);
+
+    impl GitSource for GivenGit {
+        fn read_repos(&self) -> Result<Vec<RepoWork>, AppError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn numbered(rows: &[RowCase]) -> Vec<(usize, RowCase)> {
+        rows.iter().cloned().enumerate().collect()
+    }
+
+    /// What is collected of `works` and `rows`.
+    fn gather(
+        works: Vec<RepoWork>,
+        rows: Vec<(usize, RowCase)>,
+        now: u8,
+        untagged_by_time: bool,
+    ) -> CollectedFacts {
+        let __eff_Clock = &(CaseClock(now));
+        let __eff_GitSource = &(GivenGit(works));
+        let __eff_TokenSource = &(NumberedRows(rows));
+        collect(
+            untagged_by_time,
+            &*__eff_Clock,
+            &*__eff_GitSource,
+            &*__eff_TokenSource,
+        )
+        .expect("facts that fit together")
+    }
+
+    /// Every row that is read comes out of [`collect`] exactly once, in order, with
+    /// nothing of it changed. It fails only when rows that name no repository are to
+    /// be placed by time over two repositories.
+    pub fn prop_every_row_comes_out_once_unchanged(
+        untagged_by_time: bool,
+        __eff_Clock: &dyn Clock,
+        __eff_GitSource: &dyn GitSource,
+        __eff_TokenSource: &dyn TokenSource,
+    ) -> bool {
+        let mut given: Vec<(String, String, String, u64, Option<u64>, u64)> = Vec::new();
+        let Ok(priced) = __eff_TokenSource.read_rows() else {
+            return false;
+        };
+        let PricedRows {
+            prices_version: _,
+            rows,
+        } = priced;
+        for row in rows {
+            let UnattributedRow {
+                call_id,
+                account,
+                model,
+                tokens,
+                cost_micros,
+                marks: _,
+                timestamp,
+            } = row;
+            given.push((call_id, account, model, tokens, cost_micros, timestamp));
+        }
+        let count = __eff_GitSource.read_repos().map_or(0, |works| works.len());
+        match collect(
+            untagged_by_time,
+            &*__eff_Clock,
+            &*__eff_GitSource,
+            &*__eff_TokenSource,
+        ) {
+            Ok(facts) => {
+                facts.repos().len() == count
+                    && facts
+                        .ledger()
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.call_id.clone(),
+                                row.account.clone(),
+                                row.model.clone(),
+                                row.tokens,
+                                row.cost_micros,
+                                row.timestamp,
+                            )
+                        })
+                        .eq(given)
+            }
+            Err(_) => untagged_by_time && count != 1,
+        }
+    }
+
+    /// What is shown of one repository of a joint collection is what collecting it
+    /// alone, with the rows that are shown of it, gives.
+    pub fn prop_one_repo_of_two_is_as_collected_alone(
+        one: RepoCase,
+        other: RepoCase,
+        rows: Vec<RowCase>,
+        now: u8,
+    ) -> bool {
+        let works = vec![work_of(0, &one), work_of(1, &other)];
+        let rows = numbered(&rows);
+        let joint = gather(works.clone(), rows.clone(), now, false);
+        works.into_iter().all(|work| {
+            let shown = select_repo(&joint, Some(work.repo())).expect("collected");
+            let its_rows = rows
+                .iter()
+                .filter(|(number, _)| {
+                    let id = format!("call-{number}");
+                    shown.ledger().rows.iter().any(|row| row.call_id == id)
+                })
+                .cloned()
+                .collect();
+            let alone = gather(vec![work], its_rows, now, false);
+            select_repo(&alone, None) == Ok(shown)
+        })
+    }
+
+    /// Attributing a row adds one row to the ledger, with the tokens and the cost of
+    /// the given one, and changes no other.
+    pub fn prop_attributing_a_row_only_adds_it(
+        before: AttributionLedger,
+        git: CaseGit,
+        row: RowCase,
+        untagged_by_time: bool,
+    ) -> bool {
+        let works = works_of(&git);
+        let mut ledger = before.clone();
+        attribute_row_with_lookback(&mut ledger, row_of(7, &row), &works, untagged_by_time);
+        match ledger.rows.split_last() {
+            Some((added, earlier)) => {
+                earlier == before.rows.as_slice()
+                    && added.call_id == "call-7"
+                    && added.tokens == row.tokens
+                    && added.cost_micros == row.cost_micros
+                    && added.timestamp == u64::from(row.timestamp)
+            }
+            None => false,
+        }
+    }
+
+    /// The totals of two sets of rows together.
+    fn add_totals(one: RowTotals, other: &RowTotals) -> RowTotals {
+        RowTotals {
+            row_count: one.row_count + other.row_count,
+            unpriced_rows: one.unpriced_rows + other.unpriced_rows,
+            tokens: one.tokens.saturating_add(other.tokens),
+            cost_micros: match (one.cost_micros, other.cost_micros) {
+                (Some(one), Some(other)) => Some(one.saturating_add(other)),
+                (one, other) => one.or(other),
+            },
+        }
+    }
+
+    /// The totals of two parts of a set of rows make up the totals of the whole.
+    pub fn prop_the_totals_of_two_parts_make_up_the_whole(
+        rows: Vec<AttributedRow>,
+        at: usize,
+    ) -> bool {
+        let all: Vec<&AttributedRow> = rows.iter().collect();
+        let (one, other) = all.split_at(at % (all.len() + 1));
+        add_totals(total_rows(one), &total_rows(other)) == total_rows(&all)
+    }
+
+    /// The rows shown for each repository and those shown for none, by why, are
+    /// every row, each once.
+    pub fn prop_the_parts_of_the_overall_report_make_up_the_whole(
+        git: CaseGit,
+        rows: Vec<RowCase>,
+        untagged_by_time: bool,
+    ) -> bool {
+        let works = works_of(&git);
+        let untagged_by_time = untagged_by_time && works.len() == 1;
+        let report = build_overall_report(&gather(works, numbered(&rows), 0, untagged_by_time));
+        let sum = report
+            .repos
+            .iter()
+            .map(|one| &one.report.total)
+            .chain([
+                &report.names_none,
+                &report.names_several,
+                &report.names_uncollected,
+            ])
+            .fold(RowTotals::default(), add_totals);
+        sum == report.overall.total && sum.row_count == rows.len() as u64
+    }
+
+    /// The trials, the accounts and the models of a snapshot each account for the
+    /// rows it is of, and its events are those of its repository.
+    pub fn prop_a_snapshot_accounts_for_its_rows(
+        one: RepoCase,
+        other: RepoCase,
+        rows: Vec<RowCase>,
+        now: u8,
+        events: Vec<(bool, u8)>,
+    ) -> bool {
+        let works = vec![work_of(0, &one), work_of(1, &other)];
+        let facts = gather(works, numbered(&rows), now, false);
+        let timeline = ProcessTimeline {
+            events: events
+                .iter()
+                .map(|(is_other, at)| {
+                    let repo = repo_name(usize::from(*is_other));
+                    ProcessEvent {
+                        id: "event".to_string(),
+                        timestamp: u64::from(*at),
+                        kind: ProcessEventKind::JigChange,
+                        title: format!("a change of {repo}"),
+                        repo,
+                    }
+                })
+                .collect(),
+        };
+        facts.repos().iter().all(|repo| {
+            let view = select_repo(&facts, Some(repo)).expect("collected");
+            let snapshot = build_public_snapshot(&view, 0, &timeline);
+            let whole = add_totals(snapshot.allocated.clone(), &snapshot.unallocated);
+            let by_account = snapshot.by_account.iter().map(|item| &item.totals);
+            let by_model = snapshot.by_model.iter().map(|item| &item.totals);
+            let title = format!("a change of {repo}");
+            snapshot
+                .trials
+                .iter()
+                .map(|trial| trial.row_count)
+                .sum::<u64>()
+                == snapshot.allocated.row_count
+                && by_account.fold(RowTotals::default(), add_totals) == whole
+                && by_model.fold(RowTotals::default(), add_totals) == whole
+                && snapshot.events.iter().all(|event| event.title == title)
+        })
+    }
+
+    /// An `sk-` that follows an ASCII letter or digit is a part of a word, and one at
+    /// the start or after anything else is found.
+    pub fn prop_a_secret_key_prefix_begins_a_word(before: char, words: u8) -> bool {
+        let text = format!("{}{before}sk-x", "task-".repeat(usize::from(words % 3)));
+        detect_leak_pattern(&text).is_some() != before.is_ascii_alphanumeric()
+            && detect_leak_pattern("sk-x") == Some("sk-")
+    }
+
+    /// A commit.
+    #[derive(Debug, Clone)]
+    pub struct CommitCase {
+        /// Makes the number in its subject, or none.
+        pub number: u8,
+        /// Says whether it is a change, a fix or a revert.
+        pub kind: u8,
+        /// When it was made.
+        pub timestamp: u8,
+        /// Has a bit for each file it touches.
+        pub files: u8,
+    }
+
+    /// The commit of `case` at the place `at` of a log.
+    fn commit_of(at: usize, case: &CommitCase) -> GitCommit {
+        let what = ["feat: change", "fix: mend", "Revert it"][usize::from(case.kind % 3)];
+        let subject = match case.number % 4 {
+            0 => what.to_string(),
+            number => format!("{what} (#{number})"),
+        };
+        GitCommit {
+            hash: format!("{at:040x}"),
+            short_hash: format!("{at:07x}"),
+            timestamp: u64::from(case.timestamp),
+            subject,
+            files: ["a.rs", "b.rs", "c.rs"]
+                .into_iter()
+                .enumerate()
+                .filter(|(bit, _)| case.files & (1 << bit) != 0)
+                .map(|(_, file)| file.to_string())
+                .collect(),
+        }
+    }
+
+    fn log_of(cases: &[CommitCase]) -> Vec<GitCommit> {
+        cases
+            .iter()
+            .enumerate()
+            .map(|(at, case)| commit_of(at, case))
+            .collect()
+    }
+
+    fn units_of(commits: &[GitCommit], window: u8, by_file_overlap: bool) -> Vec<WorkUnit> {
+        let window = u64::from(window);
+        build_work_units(
+            &repo_name(0),
+            window,
+            commits,
+            &HashMap::new(),
+            by_file_overlap,
+        )
+        .expect("commits with a hash")
+    }
+
+    /// Every commit is in one work unit, once.
+    pub fn prop_every_commit_is_in_one_unit(
+        log: Vec<CommitCase>,
+        window: u8,
+        by_file_overlap: bool,
+    ) -> bool {
+        let commits = log_of(&log);
+        let units = units_of(&commits, window, by_file_overlap);
+        let mut in_units: Vec<&String> = units.iter().flat_map(|unit| &unit.commits).collect();
+        in_units.sort();
+        // The hashes are numbered in the order of the log.
+        in_units
+            .into_iter()
+            .eq(commits.iter().map(|commit| &commit.short_hash))
+    }
+
+    /// A second fix of the same files, right after the first and for the same issue,
+    /// has no other work reworked than the first had.
+    pub fn prop_a_second_fix_reworks_no_other_unit(
+        log: Vec<CommitCase>,
+        fix: CommitCase,
+        window: u8,
+    ) -> bool {
+        let reworked = |fixes: usize| -> Vec<String> {
+            let mut commits = log_of(&log);
+            for at in 0..fixes {
+                let mut commit = commit_of(log.len() + at, &fix);
+                // A number of its own, so that both fixes are one unit.
+                commit.subject = "fix: mend (#99)".to_string();
+                commits.push(commit);
+            }
+            units_of(&commits, window, false)
+                .into_iter()
+                .filter(|unit| unit.judgement.rework.is_some())
+                .map(|unit| unit.id.key)
+                .collect()
+        };
+        reworked(1) == reworked(2)
+    }
+
+    /// A run that says nothing changes no CI result, wherever it is, and neither does
+    /// one that is older than another observation of the same workflow and commit.
+    pub fn prop_a_ci_result_is_of_the_newest_observations(
+        runs: Vec<(u8, u8, Option<bool>)>,
+        at: usize,
+        extra: (u8, u8),
+        older: bool,
+    ) -> bool {
+        let run_of = |commit: u8, workflow: u8, passed: Option<bool>| CiRun {
+            commit: format!("commit-{}", commit % 3),
+            workflow: u64::from(workflow % 3),
+            passed,
+        };
+        let runs: Vec<CiRun> = runs
+            .into_iter()
+            .map(|(commit, workflow, passed)| run_of(commit, workflow, passed))
+            .collect();
+        let results =
+            |runs: &[CiRun]| -> BTreeMap<String, bool> { ci_by_commit(runs).into_iter().collect() };
+
+        let mut with_silent = runs.clone();
+        with_silent.insert(at % (runs.len() + 1), run_of(extra.0, extra.1, None));
+
+        let mut with_older = runs.clone();
+        let hidden = run_of(extra.0, extra.1, Some(older));
+        if runs.iter().any(|run| {
+            run.passed.is_some() && run.commit == hidden.commit && run.workflow == hidden.workflow
+        }) {
+            with_older.push(hidden);
+        }
+
+        results(&with_silent) == results(&runs) && results(&with_older) == results(&runs)
+    }
+
+    /// A price in quarters of a USD per 1M tokens, which a floating-point number has
+    /// exactly.
+    fn quarters(rates: [u16; 4], cache_write_1h: Option<u16>) -> ModelPrice {
+        let [input, output, cache_read, cache_write] = rates.map(|rate| f64::from(rate) / 4.0);
+        ModelPrice {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h: cache_write_1h.map(|rate| f64::from(rate) / 4.0),
+        }
+    }
+
+    fn counts(kinds: [u32; 4], cache_write_1h: u32) -> TokenCounts {
+        let [input, output, cache_read, cache_write] = kinds.map(u64::from);
+        TokenCounts {
+            input,
+            output,
+            cache_read,
+            cache_write,
+            cache_write_1h: u64::from(cache_write_1h).min(cache_write),
+        }
+    }
+
+    /// No tokens cost nothing, a half is rounded up, and more tokens never cost less.
+    pub fn prop_more_tokens_never_cost_less(
+        rates: [u16; 4],
+        tokens: [u32; 4],
+        more: [u16; 4],
+        half: u32,
+    ) -> bool {
+        let price = quarters(rates, None);
+        let mut larger = tokens;
+        for (count, more) in larger.iter_mut().zip(more) {
+            *count = count.saturating_add(u32::from(more));
+        }
+        let cost = |kinds: [u32; 4]| price.estimate_cost_micros(&counts(kinds, 0));
+        cost([0; 4]) == Some(0)
+            && cost(tokens).is_some()
+            && cost(tokens) <= cost(larger)
+            && quarters([2, 0, 0, 0], None).estimate_cost_micros(&counts([half, 0, 0, 0], 0))
+                == Some(u64::from(half).div_ceil(2))
+    }
+
+    /// When the cache written for an hour has the price of the other, it does not
+    /// matter how much of it there is. With a price of its own, it is that part which
+    /// costs more.
+    pub fn prop_an_equal_price_makes_the_split_of_the_cache_not_matter(
+        rates: [u16; 4],
+        tokens: [u32; 4],
+        one_hour: u32,
+        dearer: u16,
+    ) -> bool {
+        let tokens_split = counts(tokens, one_hour);
+        let tokens_not_split = counts(tokens, 0);
+        let equal = quarters(rates, Some(rates[3]));
+        let own = quarters(rates, Some(rates[3].saturating_add(dearer)));
+        let no_rate = quarters(rates, None);
+        let cost = equal.estimate_cost_micros(&tokens_not_split);
+        equal.estimate_cost_micros(&tokens_split) == cost
+            && no_rate.estimate_cost_micros(&tokens_split) == cost
+            && own.estimate_cost_micros(&tokens_not_split) == cost
+            && own.estimate_cost_micros(&tokens_split) >= cost
+    }
+
+    /// The price of a model holds for the model with a date, and for no other whose
+    /// name begins the same.
+    pub fn prop_only_a_date_may_follow_the_name_of_a_model(number: u8, date: u32) -> bool {
+        let name = format!("model-{number}");
+        let table = PriceTable::new(
+            None,
+            HashMap::from([(name.clone(), quarters([1; 4], None))]),
+        )
+        .expect("valid prices");
+        let date = format!("{:08}", date % 100_000_000);
+        let has_price = |rest: &str| table.lookup(&format!("{name}{rest}")).is_some();
+        has_price("")
+            && has_price(&format!("-{date}"))
+            && ["0", "-large", "-2025", &date]
+                .into_iter()
+                .all(|rest| !has_price(rest))
+            && !has_price(&format!("-{date}0"))
+            && !has_price(&format!("-large-{date}"))
     }
 }

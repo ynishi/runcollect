@@ -9,22 +9,24 @@
 //! section of the library crate doc (`src/lib.rs`).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use runcollect::app::{
-    Clock, EventStore, collect, diagnose, export_runchart, publish_snapshot, record_event,
+    Clock, EventStore, collect, diagnose, diagnose_repo, export_runchart, publish_snapshot,
+    record_event,
 };
-use runcollect::domain::{ProcessEventKind, build_process_timeline, new_process_timeline};
+use runcollect::domain::{
+    CollectedFacts, ProcessEventKind, RepoName, build_process_timeline, new_process_timeline,
+    new_repo_name, select_repo,
+};
 use runcollect::infra::{
-    CollectedBundle, FileSnapshotSink, FixedClock, GitCliSource, JsonlEventStore, JsonlTokenSource,
-    PriceTable, SystemClock, format_doctor_json, format_event_json, format_runchart_jsonl,
-    read_bundle, write_bundle,
+    DEFAULT_FALLBACK_WINDOW_SECS, DEFAULT_REWORK_WINDOW_DAYS, FileSnapshotSink, FixedClock,
+    GitCliSource, GitRepo, JsonlEventStore, JsonlTokenSource, SystemClock, format_doctor_json,
+    format_event_json, format_overall_doctor_json, format_runchart_jsonl, read_bundle,
+    read_price_table, read_repo_list, write_bundle,
 };
-
-const SECS_PER_DAY: u64 = 86_400;
-const DEFAULT_FALLBACK_WINDOW_SECS: u64 = 14_400;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -41,51 +43,63 @@ struct Cli {
 enum Commands {
     /// Collect Git work units and token ledger rows into a normalized bundle.
     Collect {
-        /// Path to the local Git repository.
+        /// Path to the local Git repository, to collect one.
+        #[arg(long, required_unless_present = "repos", conflicts_with = "repos")]
+        repo: Option<PathBuf>,
+        /// Path to a JSON list of repositories, to collect several at once.
         #[arg(long)]
-        repo: PathBuf,
-        /// Repository slug (e.g. `owner/name`); inferred from `origin` if omitted.
-        #[arg(long)]
-        repo_name: Option<String>,
-        /// Optional path to a `tokenprobe` JSONL ledger file.
-        #[arg(long)]
-        ledger: Option<PathBuf>,
-        /// Optional path to a JSON model price table for fallback cost estimation.
+        repos: Option<PathBuf>,
+        /// Name of the repository (e.g. `owner/name`); inferred from `origin` if omitted.
+        #[arg(long, value_parser = new_repo_name, conflicts_with = "repos")]
+        repo_name: Option<RepoName>,
+        /// Path to a `tokenprobe` JSONL ledger file; may be repeated.
+        #[arg(long = "ledger")]
+        ledgers: Vec<PathBuf>,
+        /// Optional path to a JSON model price table, for the rows with no cost.
         #[arg(long)]
         prices: Option<PathBuf>,
         /// Output directory where `bundle.json` will be written.
         #[arg(long)]
         out: PathBuf,
         /// Time-window fallback lookback duration in seconds.
-        #[arg(long, default_value_t = DEFAULT_FALLBACK_WINDOW_SECS)]
+        #[arg(long, default_value_t = DEFAULT_FALLBACK_WINDOW_SECS, conflicts_with = "repos")]
         fallback_window_secs: u64,
         /// Post-merge rework detection window in days.
-        #[arg(long, default_value_t = 7)]
+        #[arg(long, default_value_t = DEFAULT_REWORK_WINDOW_DAYS, conflicts_with = "repos")]
         rework_window_days: u64,
         /// Treat any subsequent commit touching an overlapping file within the rework window as rework.
-        #[arg(long, default_value_t = false)]
+        #[arg(long, default_value_t = false, conflicts_with = "repos")]
         rework_by_file_overlap: bool,
-        /// Query GitHub Actions runs via `gh run list` to populate `ci_first_pass`.
-        #[arg(long, default_value_t = false)]
+        /// Query GitHub Actions runs via `gh run list` for the CI results.
+        #[arg(long, default_value_t = false, conflicts_with = "repos")]
         gh_ci: bool,
+        /// Place rows that name no repository by time, as if all were for this repository.
+        #[arg(long, default_value_t = false, conflicts_with = "repos")]
+        untagged_by_time: bool,
     },
-    /// Export collected work units and ledger into `runchart` JSONL (`v = 1`).
+    /// Export the work units and rows of a repository into `runchart` JSONL (`v = 1`).
     Export {
         /// Input directory containing `bundle.json`.
         #[arg(long = "in")]
         input_dir: PathBuf,
+        /// Repository to export; can be omitted when the bundle has one.
+        #[arg(long, value_parser = new_repo_name)]
+        repo_name: Option<RepoName>,
         /// Optional output JSONL file path; prints to stdout if omitted.
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Generate an allowlist-only, leak-checked public snapshot JSON file.
+    /// Generate an allowlist-only, leak-checked public snapshot JSON file of a repository.
     Snapshot {
         /// Input directory containing `bundle.json`.
         #[arg(long = "in")]
         input_dir: PathBuf,
-        /// Allowed public repository slug(s); may be repeated.
-        #[arg(long = "allow-repo", required = true)]
-        allow_repos: Vec<String>,
+        /// Repository to summarize; can be omitted when the bundle has one.
+        #[arg(long, value_parser = new_repo_name)]
+        repo_name: Option<RepoName>,
+        /// Allowed public repository name(s); may be repeated.
+        #[arg(long = "allow-repo", required = true, value_parser = new_repo_name)]
+        allow_repos: Vec<RepoName>,
         /// Optional path to a process events JSONL file.
         #[arg(long)]
         events: Option<PathBuf>,
@@ -98,11 +112,14 @@ enum Commands {
         #[command(subcommand)]
         command: EventCommands,
     },
-    /// Diagnose attribution coverage and token/cost conservation for a bundle.
+    /// Diagnose the attribution coverage of a bundle.
     Doctor {
         /// Input directory containing `bundle.json`.
         #[arg(long = "in")]
         input_dir: PathBuf,
+        /// Repository to diagnose; the whole bundle if omitted.
+        #[arg(long, value_parser = new_repo_name)]
+        repo_name: Option<RepoName>,
     },
 }
 
@@ -119,9 +136,9 @@ enum EventCommands {
         /// Short non-empty title describing the change.
         #[arg(long)]
         title: String,
-        /// Repository slug to which this event applies.
-        #[arg(long)]
-        repo: String,
+        /// Repository to which this event applies.
+        #[arg(long, value_parser = new_repo_name)]
+        repo: RepoName,
         /// Explicit Unix timestamp in seconds; defaults to current system time.
         #[arg(long)]
         at: Option<u64>,
@@ -145,56 +162,76 @@ impl From<EventKindArg> for ProcessEventKind {
     }
 }
 
+fn load_bundle(input_dir: &Path) -> Result<CollectedFacts> {
+    read_bundle(input_dir)
+        .with_context(|| format!("failed to read bundle from {}", input_dir.display()))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Collect {
             repo,
+            repos,
             repo_name,
-            ledger,
+            ledgers,
             prices,
             out,
             fallback_window_secs,
             rework_window_days,
             rework_by_file_overlap,
             gh_ci,
+            untagged_by_time,
         } => {
-            let resolved_repo = repo_name.unwrap_or_else(|| GitCliSource::infer_repo_name(&repo));
-            let rework_window_secs = rework_window_days.saturating_mul(SECS_PER_DAY);
-            let git_source = GitCliSource::new(&repo, resolved_repo.clone(), rework_window_secs)
-                .with_gh_ci(gh_ci)
-                .with_rework_by_file_overlap(rework_by_file_overlap);
-            let mut token_source = JsonlTokenSource::new(ledger);
+            let git_repos = match (repo, repos) {
+                (_, Some(list)) => read_repo_list(&list)?,
+                (Some(path), None) => {
+                    let name = match repo_name {
+                        Some(name) => name,
+                        None => GitCliSource::infer_repo_name(&path)?,
+                    };
+                    vec![GitRepo {
+                        name,
+                        path,
+                        gh_ci,
+                        rework_window_days,
+                        rework_by_file_overlap,
+                        fallback_window_secs,
+                    }]
+                }
+                (None, None) => bail!("give --repo or --repos"),
+            };
+            let git_source = GitCliSource::new(git_repos);
+            let mut token_source = JsonlTokenSource::new(ledgers);
             if let Some(prices_path) = prices {
-                let table = PriceTable::from_file(&prices_path).with_context(|| {
+                let table = read_price_table(&prices_path).with_context(|| {
                     format!("failed to load price table from {}", prices_path.display())
                 })?;
                 token_source = token_source.with_prices(table);
             }
 
-            let facts = collect(fallback_window_secs, &git_source, &token_source)
+            let facts = collect(untagged_by_time, &SystemClock, &git_source, &token_source)
                 .context("failed to collect work facts")?;
-            let doctor = diagnose(&facts.ledger);
-            let bundle = CollectedBundle {
-                repo: resolved_repo,
-                work_units: facts.work_units,
-                ledger: facts.ledger,
-                doctor,
-            };
-            let bundle_path = write_bundle(&out, &bundle)
+            let bundle_path = write_bundle(&out, &facts)
                 .with_context(|| format!("failed to write bundle in {}", out.display()))?;
             eprintln!(
-                "collected {} work unit(s) and {} ledger row(s) -> {}",
-                bundle.work_units.len(),
-                bundle.ledger.rows.len(),
+                "collected {} repository(ies), {} work unit(s) and {} ledger row(s) -> {}",
+                facts.repos().len(),
+                facts.work_units().len(),
+                facts.ledger().rows.len(),
                 bundle_path.display()
             );
             Ok(())
         }
-        Commands::Export { input_dir, out } => {
-            let bundle = read_bundle(&input_dir)
-                .with_context(|| format!("failed to read bundle from {}", input_dir.display()))?;
-            let export = export_runchart(&bundle.work_units, &bundle.ledger);
+        Commands::Export {
+            input_dir,
+            repo_name,
+            out,
+        } => {
+            let facts = load_bundle(&input_dir)?;
+            let view = select_repo(&facts, repo_name.as_ref())
+                .context("failed to choose a repository (--repo-name)")?;
+            let export = export_runchart(&view);
             let jsonl =
                 format_runchart_jsonl(&export).context("failed to serialize export JSONL")?;
             if let Some(out_path) = out {
@@ -216,16 +253,18 @@ fn main() -> Result<()> {
         }
         Commands::Snapshot {
             input_dir,
+            repo_name,
             allow_repos,
             events,
             out,
         } => {
-            let bundle = read_bundle(&input_dir)
-                .with_context(|| format!("failed to read bundle from {}", input_dir.display()))?;
+            let facts = load_bundle(&input_dir)?;
+            let view = select_repo(&facts, repo_name.as_ref())
+                .context("failed to choose a repository (--repo-name)")?;
             let timeline = match events {
                 Some(events_path) => {
                     let store = JsonlEventStore::new(&events_path);
-                    let raw_events = store.read_events().with_context(|| {
+                    let raw_events = store.read_existing_events().with_context(|| {
                         format!("failed to read events from {}", events_path.display())
                     })?;
                     build_process_timeline(raw_events)
@@ -235,16 +274,8 @@ fn main() -> Result<()> {
             };
             let clock = SystemClock;
             let mut sink = FileSnapshotSink::new(&out);
-            let summary = publish_snapshot(
-                bundle.repo,
-                &bundle.work_units,
-                &bundle.ledger,
-                &timeline,
-                &allow_repos,
-                &clock,
-                &mut sink,
-            )
-            .context("failed to publish public snapshot")?;
+            let summary = publish_snapshot(&view, &timeline, &allow_repos, &clock, &mut sink)
+                .context("failed to publish public snapshot")?;
             eprintln!(
                 "wrote public snapshot for {} ({} work units, {} events) -> {}",
                 summary.repo,
@@ -276,15 +307,21 @@ fn main() -> Result<()> {
                 Ok(())
             }
         },
-        Commands::Doctor { input_dir } => {
-            let bundle = read_bundle(&input_dir)
-                .with_context(|| format!("failed to read bundle from {}", input_dir.display()))?;
-            let report = diagnose(&bundle.ledger);
-            let json = format_doctor_json(&report).context("failed to serialize doctor report")?;
-            print!("{json}");
-            if !report.conservation_ok {
-                bail!("ledger conservation check failed");
+        Commands::Doctor {
+            input_dir,
+            repo_name,
+        } => {
+            let facts = load_bundle(&input_dir)?;
+            let json = match repo_name {
+                Some(name) => {
+                    let view = select_repo(&facts, Some(&name))
+                        .context("failed to choose a repository (--repo-name)")?;
+                    format_doctor_json(&diagnose_repo(&view))
+                }
+                None => format_overall_doctor_json(&diagnose(&facts)),
             }
+            .context("failed to serialize doctor report")?;
+            print!("{json}");
             Ok(())
         }
     }

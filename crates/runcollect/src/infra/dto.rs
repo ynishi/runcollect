@@ -3,6 +3,28 @@
 //! Keeps `runcollect-core` free of serialization dependencies by translating
 //! between core domain structs and serde-annotated exchange payloads at the
 //! `infra` boundary.
+//!
+//! ```text
+//! CollectedFacts <──> bundle.json (v 2)
+//! PublicSnapshot ───> snapshot JSON (v 2)
+//! RunchartExport ─┬─> runchart JSON Lines (v 1)
+//!                 └─> runchart JSON payload (v 2)
+//! ```
+//!
+//! What is absent is written as `null` in the bundle and in the snapshot, so a
+//! reader can tell it from `0` and from an unknown version. In the `runchart`
+//! records it is not written at all: `runchart` counts a missing value or
+//! judgement as missing.
+//!
+//! # Errors
+//!
+//! [`InfraError::BundleVersion`]: the bundle was written by another version of
+//! `runcollect`. Run `collect` again; a bundle is an intermediate file and is
+//! not converted.
+//!
+//! [`InfraError::App`] from [`read_bundle`]: the parts of the bundle do not fit
+//! together ([`new_collected_facts`] says how they must), as in one that was
+//! edited. Run `collect` again.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -11,18 +33,30 @@ use std::path::{Path, PathBuf};
 
 use runcollect_core::app::{AppError, RunchartExport};
 use runcollect_core::domain::{
-    AccountSummary, AttributedRow, AttributionLedger, AttributionMethod, DoctorReport,
-    JudgementFact, ModelSummary, ProcessEvent, ProcessEventKind, PublicEventSummary,
-    PublicSnapshot, PublicTrialSummary, ReviewRound, ReworkFact, RunchartJudgement, RunchartTrial,
-    WorkUnit, WorkUnitId,
+    AccountSummary, AttributedRow, AttributionLedger, CollectedFacts, DoctorReport, DomainError,
+    JudgementFact, MatchedBy, ModelSummary, OverallReport, Placement, ProcessEvent,
+    ProcessEventKind, PublicEventSummary, PublicSnapshot, PublicTrialSummary, RepoName, RepoReport,
+    ReviewRound, ReworkFact, RowTotals, RunchartJudgement, RunchartLens, RunchartTrial, WorkUnit,
+    WorkUnitId, new_collected_facts, new_process_event, new_repo_name, new_work_unit_id,
 };
 use serde::{Deserialize, Serialize};
 
 /// Default filename for the collected bundle inside an output directory.
 pub const BUNDLE_FILE_NAME: &str = "bundle.json";
 
-/// Schema version of the `runchart` JSON export payload.
+/// Schema version of the collected bundle.
+pub const BUNDLE_VERSION: u32 = 2;
+
+/// Schema version of the public snapshot JSON.
+pub const SNAPSHOT_VERSION: u32 = 2;
+
+/// Schema version of the `runchart` JSON Lines ([`format_runchart_jsonl`]), which
+/// `runchart` defines.
 pub const RUNCHART_EXPORT_VERSION: u32 = 1;
+
+/// Schema version of the `runchart` JSON payload ([`format_runchart_json`]). It is
+/// 2 since each judgement is one lens and what is absent is not written.
+pub const RUNCHART_PAYLOAD_VERSION: u32 = 2;
 
 /// Errors returned by `infra` file persistence and serialization helpers.
 #[derive(Debug)]
@@ -31,6 +65,11 @@ pub enum InfraError {
     Io(std::io::Error),
     /// JSON serialization or deserialization failed.
     Json(serde_json::Error),
+    /// The bundle has no version, or another one than [`BUNDLE_VERSION`].
+    BundleVersion {
+        /// The version found, as JSON, if any.
+        found: Option<String>,
+    },
     /// A core domain or application invariant failed.
     App(AppError),
 }
@@ -40,6 +79,16 @@ impl fmt::Display for InfraError {
         match self {
             InfraError::Io(err) => write!(f, "I/O error: {err}"),
             InfraError::Json(err) => write!(f, "JSON error: {err}"),
+            InfraError::BundleVersion { found } => {
+                match found {
+                    Some(found) => write!(f, "the bundle has version {found}")?,
+                    None => write!(f, "the bundle has no version")?,
+                }
+                write!(
+                    f,
+                    ", expected {BUNDLE_VERSION}: run `runcollect collect` again"
+                )
+            }
             InfraError::App(err) => write!(f, "{err}"),
         }
     }
@@ -50,6 +99,7 @@ impl std::error::Error for InfraError {
         match self {
             InfraError::Io(err) => Some(err),
             InfraError::Json(err) => Some(err),
+            InfraError::BundleVersion { .. } => None,
             InfraError::App(err) => Some(err),
         }
     }
@@ -73,27 +123,29 @@ impl From<AppError> for InfraError {
     }
 }
 
-/// Intermediate artifact produced by `collect` and consumed by `export`,
-/// `snapshot`, and `doctor`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollectedBundle {
-    /// Target repository slug (e.g. `owner/repo`).
-    pub repo: String,
-    /// Normalized work units collected from Git history.
-    pub work_units: Vec<WorkUnit>,
-    /// Token attribution ledger conserving all input rows.
-    pub ledger: AttributionLedger,
-    /// Diagnostic summary computed from `ledger`.
-    pub doctor: DoctorReport,
+impl From<DomainError> for InfraError {
+    fn from(err: DomainError) -> Self {
+        InfraError::App(AppError::Domain(err))
+    }
 }
 
+/// The version of a bundle, read before anything else of it.
+#[derive(Debug, Deserialize)]
+struct BundleVersionDto {
+    v: Option<serde_json::Value>,
+}
+
+/// The bundle: [`CollectedFacts`] as `collect` writes it for `export`,
+/// `snapshot` and `doctor`. It holds no totals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CollectedBundleDto {
-    #[serde(default)]
-    repo: String,
+    v: u32,
+    collected_at: u64,
+    prices_version: Option<String>,
+    repos: Vec<String>,
+    untagged_by_time: bool,
     work_units: Vec<WorkUnitDto>,
-    ledger: AttributionLedgerDto,
-    doctor: DoctorReportDto,
+    rows: Vec<AttributedRowDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,9 +169,10 @@ struct ReworkFactDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JudgementFactDto {
-    ci_first_pass: bool,
+    ci_first_pass: Option<bool>,
     review_rounds: Vec<ReviewRoundDto>,
     rework: Option<ReworkFactDto>,
+    rework_settled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,12 +184,24 @@ struct WorkUnitDto {
     judgement: JudgementFactDto,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchedByDto {
+    Mark,
+    Time,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum AttributionMethodDto {
-    ExplicitTag,
-    TimeWindowFallback,
-    Unallocated,
+enum PlacementDto {
+    Unit {
+        repo: String,
+        key: String,
+        by: MatchedByDto,
+    },
+    Unplaced {
+        repos: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,19 +210,23 @@ struct AttributedRowDto {
     account: String,
     model: String,
     tokens: u64,
-    cost_micros: u64,
-    work_unit_key: Option<String>,
-    method: AttributionMethodDto,
+    cost_micros: Option<u64>,
+    placement: PlacementDto,
     timestamp: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AttributionLedgerDto {
-    rows: Vec<AttributedRowDto>,
-    allocated_tokens: u64,
-    unallocated_tokens: u64,
-    allocated_cost_micros: u64,
-    unallocated_cost_micros: u64,
+/// Serde representation of [`RowTotals`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowTotalsDto {
+    /// Number of rows.
+    pub row_count: u64,
+    /// Number of rows with no cost.
+    pub unpriced_rows: u64,
+    /// Sum of tokens.
+    pub tokens: u64,
+    /// Sum of the costs (micro-USD) of the rows that have one, or `null` when
+    /// no row has one.
+    pub cost_micros: Option<u64>,
 }
 
 /// Serde representation of [`DoctorReport`].
@@ -165,7 +234,7 @@ struct AttributionLedgerDto {
 pub struct DoctorReportDto {
     /// Total ledger rows processed.
     pub total_rows: u64,
-    /// Number of rows attributed via explicit tag or time-window fallback.
+    /// Number of rows attributed to a work unit.
     pub allocated_rows: u64,
     /// Number of rows that remained unallocated.
     pub unallocated_rows: u64,
@@ -177,14 +246,50 @@ pub struct DoctorReportDto {
     pub unallocated_tokens: u64,
     /// Unallocated token share in basis points (`0..=10_000`).
     pub unallocated_token_bps: u64,
-    /// Total cost in micro-USD across all rows.
-    pub total_cost_micros: u64,
+    /// Total cost in micro-USD across the rows that have one.
+    pub total_cost_micros: Option<u64>,
     /// Cost in micro-USD attributed to work units.
-    pub allocated_cost_micros: u64,
+    pub allocated_cost_micros: Option<u64>,
     /// Cost in micro-USD left unallocated.
-    pub unallocated_cost_micros: u64,
-    /// Whether running ledger totals match row-level sums.
-    pub conservation_ok: bool,
+    pub unallocated_cost_micros: Option<u64>,
+    /// Number of rows with no cost.
+    pub total_unpriced_rows: u64,
+    /// Number of rows attributed to a work unit that have no cost.
+    pub allocated_unpriced_rows: u64,
+    /// Number of unallocated rows with no cost.
+    pub unallocated_unpriced_rows: u64,
+}
+
+/// Serde representation of [`RepoReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoReportDto {
+    /// The repository.
+    pub repo: String,
+    /// The report of the rows shown for it.
+    #[serde(flatten)]
+    pub report: DoctorReportDto,
+}
+
+/// The rows of an [`OverallReport`] that are shown for no repository, by why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotShownDto {
+    /// They name no repository.
+    pub names_none: RowTotalsDto,
+    /// They name several repositories.
+    pub names_several: RowTotalsDto,
+    /// The one repository they name was not collected.
+    pub names_uncollected: RowTotalsDto,
+}
+
+/// Serde representation of [`OverallReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverallReportDto {
+    /// The report of every row.
+    pub overall: DoctorReportDto,
+    /// The report of each collected repository.
+    pub repos: Vec<RepoReportDto>,
+    /// The rows shown for no repository.
+    pub not_shown: NotShownDto,
 }
 
 /// Serde representation of [`ProcessEventKind`].
@@ -219,12 +324,9 @@ pub struct ProcessEventDto {
 pub struct AccountSummaryDto {
     /// Account label that incurred the usage.
     pub account: String,
-    /// Number of ledger rows attributed to this account.
-    pub row_count: u64,
-    /// Total tokens consumed by this account.
-    pub tokens: u64,
-    /// Total cost in micro-USD incurred by this account.
-    pub cost_micros: u64,
+    /// The totals of its rows.
+    #[serde(flatten)]
+    pub totals: RowTotalsDto,
 }
 
 /// Serde representation of [`ModelSummary`].
@@ -232,12 +334,9 @@ pub struct AccountSummaryDto {
 pub struct ModelSummaryDto {
     /// Model identifier used for the calls.
     pub model: String,
-    /// Number of ledger rows attributed to this model.
-    pub row_count: u64,
-    /// Total tokens consumed by this model.
-    pub tokens: u64,
-    /// Total cost in micro-USD incurred by this model.
-    pub cost_micros: u64,
+    /// The totals of its rows.
+    #[serde(flatten)]
+    pub totals: RowTotalsDto,
 }
 
 /// Serde representation of [`PublicEventSummary`].
@@ -256,41 +355,67 @@ pub struct PublicEventSummaryDto {
 pub struct PublicTrialSummaryDto {
     /// Work-unit key.
     pub work_unit_key: String,
-    /// Unix timestamp (seconds) when the work unit was merged, if merged.
+    /// Unix timestamp (seconds) when the work unit was merged; `null` when it
+    /// is not merged.
     pub merged_at: Option<u64>,
-    /// Elapsed lead time in seconds (`0` when unmerged).
-    pub lead_time_secs: u64,
-    /// Whether CI passed on the first attempt.
-    pub ci_first_pass: bool,
-    /// Whether post-merge rework was recorded.
+    /// Elapsed lead time in seconds; `null` when it is not merged.
+    pub lead_time_secs: Option<u64>,
+    /// Whether CI passed; `null` when no CI result was observed.
+    pub ci_first_pass: Option<bool>,
+    /// Whether post-merge rework was found so far.
     pub had_rework: bool,
+    /// Whether the rework window had ended.
+    pub rework_settled: bool,
+    /// Number of rows attributed to this work unit.
+    pub row_count: u64,
+    /// Number of those rows with no cost.
+    pub unpriced_rows: u64,
     /// Total tokens attributed to this work unit.
     pub allocated_tokens: u64,
-    /// Total cost (micro-USD) attributed to this work unit.
-    pub allocated_cost_micros: u64,
+    /// Total cost (micro-USD) attributed to this work unit; `null` when it has
+    /// no row or a row with no cost.
+    pub allocated_cost_micros: Option<u64>,
 }
 
 /// Serde representation of [`PublicSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicSnapshotDto {
+    /// Schema version ([`SNAPSHOT_VERSION`]).
+    pub v: u32,
     /// Public repository identifier.
     pub repo: String,
     /// Unix timestamp (seconds) when the snapshot was generated.
     pub generated_at: u64,
+    /// Version of the price table given to `collect`; `null` when it has none.
+    pub prices_version: Option<String>,
     /// Total number of work units summarized.
     pub work_unit_count: u64,
-    /// Number of work units whose CI passed on the first attempt.
+    /// Number of work units with an observed CI result.
+    pub ci_observed_count: u64,
+    /// Of `ci_observed_count`, the units whose CI passed.
     pub first_pass_count: u64,
-    /// Number of work units with recorded post-merge rework.
+    /// Number of work units whose rework window had ended.
+    pub rework_observed_count: u64,
+    /// Of `rework_observed_count`, the units with post-merge rework.
     pub rework_count: u64,
+    /// Number of rows attributed to work units.
+    pub allocated_row_count: u64,
+    /// Number of those rows with no cost.
+    pub allocated_unpriced_rows: u64,
     /// Total tokens attributed to work units.
     pub allocated_tokens: u64,
+    /// Cost (micro-USD) of the rows attributed to work units that have one;
+    /// `null` when none has.
+    pub allocated_cost_micros: Option<u64>,
+    /// Number of rows left unallocated.
+    pub unallocated_row_count: u64,
+    /// Number of those rows with no cost.
+    pub unallocated_unpriced_rows: u64,
     /// Total tokens left unallocated.
     pub unallocated_tokens: u64,
-    /// Total cost (micro-USD) attributed to work units.
-    pub allocated_cost_micros: u64,
-    /// Total cost (micro-USD) left unallocated.
-    pub unallocated_cost_micros: u64,
+    /// Cost (micro-USD) of the unallocated rows that have one; `null` when none
+    /// has.
+    pub unallocated_cost_micros: Option<u64>,
     /// Number of process events included in the timeline.
     pub event_count: u64,
     /// Per-account token and cost totals sorted by account name ascending.
@@ -303,7 +428,7 @@ pub struct PublicSnapshotDto {
     pub trials: Vec<PublicTrialSummaryDto>,
 }
 
-/// Serde representation of [`RunchartTrial`].
+/// Serde representation of [`RunchartTrial`]. An absent value is not written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunchartTrialDto {
     /// Repository slug.
@@ -316,33 +441,41 @@ pub struct RunchartTrialDto {
     pub merged_at: Option<u64>,
     /// Elapsed lead time in seconds, if merged.
     pub lead_time_secs: Option<u64>,
-    /// Total tokens attributed to this work unit.
-    pub allocated_tokens: u64,
-    /// Total cost (micro-USD) attributed to this work unit.
-    pub allocated_cost_micros: u64,
+    /// Total tokens attributed to this work unit, if it has a row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocated_tokens: Option<u64>,
+    /// Total cost (micro-USD) attributed to this work unit, if it has a row and
+    /// all its rows have a cost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocated_cost_micros: Option<u64>,
 }
 
-/// Serde representation of [`RunchartJudgement`].
+/// Serde representation of [`RunchartJudgement`]: one lens of one work unit,
+/// with only the fields of that lens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunchartJudgementDto {
     /// Repository slug.
     pub repo: String,
     /// Work-unit key.
     pub work_unit_key: String,
-    /// Whether CI passed on the first attempt.
-    pub ci_first_pass: bool,
+    /// Whether CI passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_first_pass: Option<bool>,
     /// Number of review rounds recorded.
-    pub review_round_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_round_count: Option<u32>,
     /// Total review findings across all rounds.
-    pub total_findings: u32,
-    /// Whether post-merge rework was recorded.
-    pub had_rework: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_findings: Option<u32>,
+    /// Whether post-merge rework was found in the whole window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub had_rework: Option<bool>,
 }
 
-/// Versioned `runchart` JSON exchange payload (`{"v": 1, "trials": [...], "judgements": [...]}`).
+/// Versioned `runchart` JSON exchange payload (`{"v": 2, "trials": [...], "judgements": [...]}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunchartExportPayload {
-    /// Schema version (always `1`).
+    /// Schema version ([`RUNCHART_PAYLOAD_VERSION`]).
     pub v: u32,
     /// Normalized trials for `runchart`.
     pub trials: Vec<RunchartTrialDto>,
@@ -354,7 +487,7 @@ impl RunchartExportPayload {
     /// Convert a [`RunchartExport`] into a versioned serde payload.
     pub fn from_export(export: &RunchartExport) -> Self {
         Self {
-            v: RUNCHART_EXPORT_VERSION,
+            v: RUNCHART_PAYLOAD_VERSION,
             trials: export.trials.iter().map(RunchartTrialDto::from).collect(),
             judgements: export
                 .judgements
@@ -365,21 +498,28 @@ impl RunchartExportPayload {
     }
 }
 
+fn names_to_strings(repos: &[RepoName]) -> Vec<String> {
+    repos.iter().map(ToString::to_string).collect()
+}
+
+fn strings_to_names(repos: &[String]) -> Result<Vec<RepoName>, DomainError> {
+    repos.iter().map(|repo| new_repo_name(repo)).collect()
+}
+
 impl From<&WorkUnitId> for WorkUnitIdDto {
     fn from(v: &WorkUnitId) -> Self {
         Self {
-            repo: v.repo.clone(),
+            repo: v.repo.to_string(),
             key: v.key.clone(),
         }
     }
 }
 
-impl From<WorkUnitIdDto> for WorkUnitId {
-    fn from(v: WorkUnitIdDto) -> Self {
-        Self {
-            repo: v.repo,
-            key: v.key,
-        }
+impl TryFrom<WorkUnitIdDto> for WorkUnitId {
+    type Error = DomainError;
+
+    fn try_from(v: WorkUnitIdDto) -> Result<Self, DomainError> {
+        new_work_unit_id(new_repo_name(&v.repo)?, v.key)
     }
 }
 
@@ -427,6 +567,7 @@ impl From<&JudgementFact> for JudgementFactDto {
             ci_first_pass: v.ci_first_pass,
             review_rounds: v.review_rounds.iter().map(ReviewRoundDto::from).collect(),
             rework: v.rework.as_ref().map(ReworkFactDto::from),
+            rework_settled: v.rework_settled,
         }
     }
 }
@@ -437,6 +578,7 @@ impl From<JudgementFactDto> for JudgementFact {
             ci_first_pass: v.ci_first_pass,
             review_rounds: v.review_rounds.into_iter().map(ReviewRound::from).collect(),
             rework: v.rework.map(ReworkFact::from),
+            rework_settled: v.rework_settled,
         }
     }
 }
@@ -453,35 +595,66 @@ impl From<&WorkUnit> for WorkUnitDto {
     }
 }
 
-impl From<WorkUnitDto> for WorkUnit {
-    fn from(v: WorkUnitDto) -> Self {
-        Self {
-            id: WorkUnitId::from(v.id),
+impl TryFrom<WorkUnitDto> for WorkUnit {
+    type Error = DomainError;
+
+    fn try_from(v: WorkUnitDto) -> Result<Self, DomainError> {
+        Ok(Self {
+            id: WorkUnitId::try_from(v.id)?,
             commits: v.commits,
             started_at: v.started_at,
             merged_at: v.merged_at,
             judgement: JudgementFact::from(v.judgement),
+        })
+    }
+}
+
+impl From<MatchedBy> for MatchedByDto {
+    fn from(v: MatchedBy) -> Self {
+        match v {
+            MatchedBy::Mark => MatchedByDto::Mark,
+            MatchedBy::Time => MatchedByDto::Time,
         }
     }
 }
 
-impl From<&AttributionMethod> for AttributionMethodDto {
-    fn from(v: &AttributionMethod) -> Self {
+impl From<MatchedByDto> for MatchedBy {
+    fn from(v: MatchedByDto) -> Self {
         match v {
-            AttributionMethod::ExplicitTag => AttributionMethodDto::ExplicitTag,
-            AttributionMethod::TimeWindowFallback => AttributionMethodDto::TimeWindowFallback,
-            AttributionMethod::Unallocated => AttributionMethodDto::Unallocated,
+            MatchedByDto::Mark => MatchedBy::Mark,
+            MatchedByDto::Time => MatchedBy::Time,
         }
     }
 }
 
-impl From<AttributionMethodDto> for AttributionMethod {
-    fn from(v: AttributionMethodDto) -> Self {
+impl From<&Placement> for PlacementDto {
+    fn from(v: &Placement) -> Self {
         match v {
-            AttributionMethodDto::ExplicitTag => AttributionMethod::ExplicitTag,
-            AttributionMethodDto::TimeWindowFallback => AttributionMethod::TimeWindowFallback,
-            AttributionMethodDto::Unallocated => AttributionMethod::Unallocated,
+            Placement::Unit { unit, by } => PlacementDto::Unit {
+                repo: unit.repo.to_string(),
+                key: unit.key.clone(),
+                by: MatchedByDto::from(*by),
+            },
+            Placement::Unplaced { repos } => PlacementDto::Unplaced {
+                repos: names_to_strings(repos),
+            },
         }
+    }
+}
+
+impl TryFrom<PlacementDto> for Placement {
+    type Error = DomainError;
+
+    fn try_from(v: PlacementDto) -> Result<Self, DomainError> {
+        Ok(match v {
+            PlacementDto::Unit { repo, key, by } => Placement::Unit {
+                unit: new_work_unit_id(new_repo_name(&repo)?, key)?,
+                by: MatchedBy::from(by),
+            },
+            PlacementDto::Unplaced { repos } => Placement::Unplaced {
+                repos: strings_to_names(&repos)?,
+            },
+        })
     }
 }
 
@@ -493,48 +666,73 @@ impl From<&AttributedRow> for AttributedRowDto {
             model: v.model.clone(),
             tokens: v.tokens,
             cost_micros: v.cost_micros,
-            work_unit_key: v.work_unit_key.clone(),
-            method: AttributionMethodDto::from(&v.method),
+            placement: PlacementDto::from(&v.placement),
             timestamp: v.timestamp,
         }
     }
 }
 
-impl From<AttributedRowDto> for AttributedRow {
-    fn from(v: AttributedRowDto) -> Self {
-        Self {
+impl TryFrom<AttributedRowDto> for AttributedRow {
+    type Error = DomainError;
+
+    fn try_from(v: AttributedRowDto) -> Result<Self, DomainError> {
+        Ok(Self {
             call_id: v.call_id,
             account: v.account,
             model: v.model,
             tokens: v.tokens,
             cost_micros: v.cost_micros,
-            work_unit_key: v.work_unit_key,
-            method: AttributionMethod::from(v.method),
+            placement: Placement::try_from(v.placement)?,
             timestamp: v.timestamp,
+        })
+    }
+}
+
+impl From<&CollectedFacts> for CollectedBundleDto {
+    fn from(v: &CollectedFacts) -> Self {
+        Self {
+            v: BUNDLE_VERSION,
+            collected_at: v.collected_at(),
+            prices_version: v.prices_version().map(ToString::to_string),
+            repos: names_to_strings(v.repos()),
+            untagged_by_time: v.untagged_by_time(),
+            work_units: v.work_units().iter().map(WorkUnitDto::from).collect(),
+            rows: v.ledger().rows.iter().map(AttributedRowDto::from).collect(),
         }
     }
 }
 
-impl From<&AttributionLedger> for AttributionLedgerDto {
-    fn from(v: &AttributionLedger) -> Self {
-        Self {
-            rows: v.rows.iter().map(AttributedRowDto::from).collect(),
-            allocated_tokens: v.allocated_tokens,
-            unallocated_tokens: v.unallocated_tokens,
-            allocated_cost_micros: v.allocated_cost_micros,
-            unallocated_cost_micros: v.unallocated_cost_micros,
-        }
+impl TryFrom<CollectedBundleDto> for CollectedFacts {
+    type Error = DomainError;
+
+    fn try_from(v: CollectedBundleDto) -> Result<Self, DomainError> {
+        new_collected_facts(
+            v.collected_at,
+            v.prices_version,
+            strings_to_names(&v.repos)?,
+            v.untagged_by_time,
+            v.work_units
+                .into_iter()
+                .map(WorkUnit::try_from)
+                .collect::<Result<_, _>>()?,
+            AttributionLedger {
+                rows: v
+                    .rows
+                    .into_iter()
+                    .map(AttributedRow::try_from)
+                    .collect::<Result<_, _>>()?,
+            },
+        )
     }
 }
 
-impl From<AttributionLedgerDto> for AttributionLedger {
-    fn from(v: AttributionLedgerDto) -> Self {
+impl From<&RowTotals> for RowTotalsDto {
+    fn from(v: &RowTotals) -> Self {
         Self {
-            rows: v.rows.into_iter().map(AttributedRow::from).collect(),
-            allocated_tokens: v.allocated_tokens,
-            unallocated_tokens: v.unallocated_tokens,
-            allocated_cost_micros: v.allocated_cost_micros,
-            unallocated_cost_micros: v.unallocated_cost_micros,
+            row_count: v.row_count,
+            unpriced_rows: v.unpriced_rows,
+            tokens: v.tokens,
+            cost_micros: v.cost_micros,
         }
     }
 }
@@ -542,35 +740,42 @@ impl From<AttributionLedgerDto> for AttributionLedger {
 impl From<&DoctorReport> for DoctorReportDto {
     fn from(v: &DoctorReport) -> Self {
         Self {
-            total_rows: v.total_rows,
-            allocated_rows: v.allocated_rows,
-            unallocated_rows: v.unallocated_rows,
-            total_tokens: v.total_tokens,
-            allocated_tokens: v.allocated_tokens,
-            unallocated_tokens: v.unallocated_tokens,
+            total_rows: v.total.row_count,
+            allocated_rows: v.allocated.row_count,
+            unallocated_rows: v.unallocated.row_count,
+            total_tokens: v.total.tokens,
+            allocated_tokens: v.allocated.tokens,
+            unallocated_tokens: v.unallocated.tokens,
             unallocated_token_bps: v.unallocated_token_bps,
-            total_cost_micros: v.total_cost_micros,
-            allocated_cost_micros: v.allocated_cost_micros,
-            unallocated_cost_micros: v.unallocated_cost_micros,
-            conservation_ok: v.conservation_ok,
+            total_cost_micros: v.total.cost_micros,
+            allocated_cost_micros: v.allocated.cost_micros,
+            unallocated_cost_micros: v.unallocated.cost_micros,
+            total_unpriced_rows: v.total.unpriced_rows,
+            allocated_unpriced_rows: v.allocated.unpriced_rows,
+            unallocated_unpriced_rows: v.unallocated.unpriced_rows,
         }
     }
 }
 
-impl From<DoctorReportDto> for DoctorReport {
-    fn from(v: DoctorReportDto) -> Self {
+impl From<&RepoReport> for RepoReportDto {
+    fn from(v: &RepoReport) -> Self {
         Self {
-            total_rows: v.total_rows,
-            allocated_rows: v.allocated_rows,
-            unallocated_rows: v.unallocated_rows,
-            total_tokens: v.total_tokens,
-            allocated_tokens: v.allocated_tokens,
-            unallocated_tokens: v.unallocated_tokens,
-            unallocated_token_bps: v.unallocated_token_bps,
-            total_cost_micros: v.total_cost_micros,
-            allocated_cost_micros: v.allocated_cost_micros,
-            unallocated_cost_micros: v.unallocated_cost_micros,
-            conservation_ok: v.conservation_ok,
+            repo: v.repo.to_string(),
+            report: DoctorReportDto::from(&v.report),
+        }
+    }
+}
+
+impl From<&OverallReport> for OverallReportDto {
+    fn from(v: &OverallReport) -> Self {
+        Self {
+            overall: DoctorReportDto::from(&v.overall),
+            repos: v.repos.iter().map(RepoReportDto::from).collect(),
+            not_shown: NotShownDto {
+                names_none: RowTotalsDto::from(&v.names_none),
+                names_several: RowTotalsDto::from(&v.names_several),
+                names_uncollected: RowTotalsDto::from(&v.names_uncollected),
+            },
         }
     }
 }
@@ -602,20 +807,17 @@ impl From<&ProcessEvent> for ProcessEventDto {
             timestamp: v.timestamp,
             kind: ProcessEventKindDto::from(&v.kind),
             title: v.title.clone(),
-            repo: v.repo.clone(),
+            repo: v.repo.to_string(),
         }
     }
 }
 
-impl From<ProcessEventDto> for ProcessEvent {
-    fn from(v: ProcessEventDto) -> Self {
-        Self {
-            id: v.id,
-            timestamp: v.timestamp,
-            kind: ProcessEventKind::from(v.kind),
-            title: v.title,
-            repo: v.repo,
-        }
+impl TryFrom<ProcessEventDto> for ProcessEvent {
+    type Error = DomainError;
+
+    fn try_from(v: ProcessEventDto) -> Result<Self, DomainError> {
+        let repo = new_repo_name(&v.repo)?;
+        new_process_event(v.id, v.timestamp, v.kind.into(), v.title, repo)
     }
 }
 
@@ -623,21 +825,14 @@ impl From<&AccountSummary> for AccountSummaryDto {
     fn from(v: &AccountSummary) -> Self {
         Self {
             account: v.account.clone(),
-            row_count: v.row_count,
-            tokens: v.tokens,
-            cost_micros: v.cost_micros,
+            totals: RowTotalsDto::from(&v.totals),
         }
     }
 }
 
 impl From<AccountSummary> for AccountSummaryDto {
     fn from(v: AccountSummary) -> Self {
-        Self {
-            account: v.account,
-            row_count: v.row_count,
-            tokens: v.tokens,
-            cost_micros: v.cost_micros,
-        }
+        Self::from(&v)
     }
 }
 
@@ -645,21 +840,14 @@ impl From<&ModelSummary> for ModelSummaryDto {
     fn from(v: &ModelSummary) -> Self {
         Self {
             model: v.model.clone(),
-            row_count: v.row_count,
-            tokens: v.tokens,
-            cost_micros: v.cost_micros,
+            totals: RowTotalsDto::from(&v.totals),
         }
     }
 }
 
 impl From<ModelSummary> for ModelSummaryDto {
     fn from(v: ModelSummary) -> Self {
-        Self {
-            model: v.model,
-            row_count: v.row_count,
-            tokens: v.tokens,
-            cost_micros: v.cost_micros,
-        }
+        Self::from(&v)
     }
 }
 
@@ -675,11 +863,7 @@ impl From<&PublicEventSummary> for PublicEventSummaryDto {
 
 impl From<PublicEventSummary> for PublicEventSummaryDto {
     fn from(v: PublicEventSummary) -> Self {
-        Self {
-            timestamp: v.timestamp,
-            kind: ProcessEventKindDto::from(&v.kind),
-            title: v.title,
-        }
+        Self::from(&v)
     }
 }
 
@@ -691,6 +875,9 @@ impl From<&PublicTrialSummary> for PublicTrialSummaryDto {
             lead_time_secs: v.lead_time_secs,
             ci_first_pass: v.ci_first_pass,
             had_rework: v.had_rework,
+            rework_settled: v.rework_settled,
+            row_count: v.row_count,
+            unpriced_rows: v.unpriced_rows,
             allocated_tokens: v.allocated_tokens,
             allocated_cost_micros: v.allocated_cost_micros,
         }
@@ -699,30 +886,30 @@ impl From<&PublicTrialSummary> for PublicTrialSummaryDto {
 
 impl From<PublicTrialSummary> for PublicTrialSummaryDto {
     fn from(v: PublicTrialSummary) -> Self {
-        Self {
-            work_unit_key: v.work_unit_key,
-            merged_at: v.merged_at,
-            lead_time_secs: v.lead_time_secs,
-            ci_first_pass: v.ci_first_pass,
-            had_rework: v.had_rework,
-            allocated_tokens: v.allocated_tokens,
-            allocated_cost_micros: v.allocated_cost_micros,
-        }
+        Self::from(&v)
     }
 }
 
 impl From<&PublicSnapshot> for PublicSnapshotDto {
     fn from(v: &PublicSnapshot) -> Self {
         Self {
-            repo: v.repo.clone(),
+            v: SNAPSHOT_VERSION,
+            repo: v.repo.to_string(),
             generated_at: v.generated_at,
+            prices_version: v.prices_version.clone(),
             work_unit_count: v.work_unit_count,
+            ci_observed_count: v.ci_observed_count,
             first_pass_count: v.first_pass_count,
+            rework_observed_count: v.rework_observed_count,
             rework_count: v.rework_count,
-            allocated_tokens: v.allocated_tokens,
-            unallocated_tokens: v.unallocated_tokens,
-            allocated_cost_micros: v.allocated_cost_micros,
-            unallocated_cost_micros: v.unallocated_cost_micros,
+            allocated_row_count: v.allocated.row_count,
+            allocated_unpriced_rows: v.allocated.unpriced_rows,
+            allocated_tokens: v.allocated.tokens,
+            allocated_cost_micros: v.allocated.cost_micros,
+            unallocated_row_count: v.unallocated.row_count,
+            unallocated_unpriced_rows: v.unallocated.unpriced_rows,
+            unallocated_tokens: v.unallocated.tokens,
+            unallocated_cost_micros: v.unallocated.cost_micros,
             event_count: v.event_count,
             by_account: v.by_account.iter().map(AccountSummaryDto::from).collect(),
             by_model: v.by_model.iter().map(ModelSummaryDto::from).collect(),
@@ -734,41 +921,14 @@ impl From<&PublicSnapshot> for PublicSnapshotDto {
 
 impl From<PublicSnapshot> for PublicSnapshotDto {
     fn from(v: PublicSnapshot) -> Self {
-        Self {
-            repo: v.repo,
-            generated_at: v.generated_at,
-            work_unit_count: v.work_unit_count,
-            first_pass_count: v.first_pass_count,
-            rework_count: v.rework_count,
-            allocated_tokens: v.allocated_tokens,
-            unallocated_tokens: v.unallocated_tokens,
-            allocated_cost_micros: v.allocated_cost_micros,
-            unallocated_cost_micros: v.unallocated_cost_micros,
-            event_count: v.event_count,
-            by_account: v
-                .by_account
-                .into_iter()
-                .map(AccountSummaryDto::from)
-                .collect(),
-            by_model: v.by_model.into_iter().map(ModelSummaryDto::from).collect(),
-            events: v
-                .events
-                .into_iter()
-                .map(PublicEventSummaryDto::from)
-                .collect(),
-            trials: v
-                .trials
-                .into_iter()
-                .map(PublicTrialSummaryDto::from)
-                .collect(),
-        }
+        Self::from(&v)
     }
 }
 
 impl From<&RunchartTrial> for RunchartTrialDto {
     fn from(v: &RunchartTrial) -> Self {
         Self {
-            repo: v.repo.clone(),
+            repo: v.repo.to_string(),
             work_unit_key: v.work_unit_key.clone(),
             started_at: v.started_at,
             merged_at: v.merged_at,
@@ -781,53 +941,52 @@ impl From<&RunchartTrial> for RunchartTrialDto {
 
 impl From<&RunchartJudgement> for RunchartJudgementDto {
     fn from(v: &RunchartJudgement) -> Self {
-        Self {
-            repo: v.repo.clone(),
+        let mut dto = Self {
+            repo: v.repo.to_string(),
             work_unit_key: v.work_unit_key.clone(),
-            ci_first_pass: v.ci_first_pass,
-            review_round_count: v.review_round_count,
-            total_findings: v.total_findings,
-            had_rework: v.had_rework,
+            ci_first_pass: None,
+            review_round_count: None,
+            total_findings: None,
+            had_rework: None,
+        };
+        match v.lens {
+            RunchartLens::CiFirstPass { passed } => dto.ci_first_pass = Some(passed),
+            RunchartLens::Reviews {
+                round_count,
+                total_findings,
+            } => {
+                dto.review_round_count = Some(round_count);
+                dto.total_findings = Some(total_findings);
+            }
+            RunchartLens::NoRework { had_rework } => dto.had_rework = Some(had_rework),
         }
+        dto
     }
 }
 
-/// Write a [`CollectedBundle`] to `<dir>/bundle.json`.
-pub fn write_bundle(dir: &Path, bundle: &CollectedBundle) -> Result<PathBuf, InfraError> {
+/// Write [`CollectedFacts`] to `<dir>/bundle.json`.
+pub fn write_bundle(dir: &Path, facts: &CollectedFacts) -> Result<PathBuf, InfraError> {
     fs::create_dir_all(dir)?;
     let path = dir.join(BUNDLE_FILE_NAME);
-    let dto = CollectedBundleDto {
-        repo: bundle.repo.clone(),
-        work_units: bundle.work_units.iter().map(WorkUnitDto::from).collect(),
-        ledger: AttributionLedgerDto::from(&bundle.ledger),
-        doctor: DoctorReportDto::from(&bundle.doctor),
-    };
-    let mut json = serde_json::to_string_pretty(&dto)?;
+    let mut json = serde_json::to_string_pretty(&CollectedBundleDto::from(facts))?;
     json.push('\n');
     fs::write(&path, json)?;
     Ok(path)
 }
 
-/// Read a [`CollectedBundle`] from `<dir>/bundle.json`.
-pub fn read_bundle(dir: &Path) -> Result<CollectedBundle, InfraError> {
+/// Read [`CollectedFacts`] from `<dir>/bundle.json`. A bundle of another
+/// version than [`BUNDLE_VERSION`], or of none, is an error.
+pub fn read_bundle(dir: &Path) -> Result<CollectedFacts, InfraError> {
     let path = dir.join(BUNDLE_FILE_NAME);
     let content = fs::read_to_string(&path)?;
+    let version: BundleVersionDto = serde_json::from_str(&content)?;
+    if version.v.as_ref().and_then(serde_json::Value::as_u64) != Some(u64::from(BUNDLE_VERSION)) {
+        return Err(InfraError::BundleVersion {
+            found: version.v.map(|found| found.to_string()),
+        });
+    }
     let dto: CollectedBundleDto = serde_json::from_str(&content)?;
-    let work_units: Vec<WorkUnit> = dto.work_units.into_iter().map(WorkUnit::from).collect();
-    let repo = if !dto.repo.is_empty() {
-        dto.repo
-    } else {
-        work_units
-            .first()
-            .map(|wu| wu.id.repo.clone())
-            .unwrap_or_default()
-    };
-    Ok(CollectedBundle {
-        repo,
-        work_units,
-        ledger: AttributionLedger::from(dto.ledger),
-        doctor: DoctorReport::from(dto.doctor),
-    })
+    Ok(CollectedFacts::try_from(dto)?)
 }
 
 /// Format a Unix timestamp in seconds as an RFC 3339 UTC string
@@ -861,8 +1020,10 @@ struct RunchartTrialLine<'a> {
     unit: &'a str,
     cell: &'static str,
     at: String,
-    cost: f64,
-    duration: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -876,8 +1037,12 @@ struct RunchartJudgementLine<'a> {
 }
 
 /// Serialize a [`RunchartExport`] to `runchart` JSON Lines (`v = 1`),
-/// emitting one `"trial"` line per work unit and two `"judgement"` lines
-/// (`ci_first_pass` and `no_rework`) per judgement.
+/// emitting one `"trial"` line per work unit and one `"judgement"` line per
+/// `ci_first_pass` and `no_rework` lens.
+///
+/// A trial with no cost has no `cost`, and one with no lead time no `duration`.
+/// The review rounds have no line. `cost` is the whole micro-USD divided by a
+/// million, not rounded.
 pub fn format_runchart_jsonl(export: &RunchartExport) -> Result<String, InfraError> {
     let mut out = String::new();
     let mut at_by_unit: HashMap<&str, u64> = HashMap::with_capacity(export.trials.len());
@@ -892,70 +1057,62 @@ pub fn format_runchart_jsonl(export: &RunchartExport) -> Result<String, InfraErr
             unit: trial.work_unit_key.as_str(),
             cell: "collect",
             at: format_unix_rfc3339(ts),
-            cost: trial.allocated_cost_micros as f64 / 1_000_000.0,
-            duration: trial.lead_time_secs.unwrap_or(0),
+            cost: trial
+                .allocated_cost_micros
+                .map(|micros| micros as f64 / 1_000_000.0),
+            duration: trial.lead_time_secs,
         };
         out.push_str(&serde_json::to_string(&line)?);
         out.push('\n');
     }
 
     for judgement in &export.judgements {
+        let (lens, good) = match judgement.lens {
+            RunchartLens::CiFirstPass { passed } => ("ci_first_pass", passed),
+            RunchartLens::NoRework { had_rework } => ("no_rework", !had_rework),
+            RunchartLens::Reviews { .. } => continue,
+        };
         let ts = at_by_unit
             .get(judgement.work_unit_key.as_str())
             .copied()
             .unwrap_or(0);
-        let at = format_unix_rfc3339(ts);
-
-        let ci_line = RunchartJudgementLine {
+        let line = RunchartJudgementLine {
             v: RUNCHART_EXPORT_VERSION,
             kind: "judgement",
-            lens: "ci_first_pass",
+            lens,
             unit: judgement.work_unit_key.as_str(),
-            verdict: if judgement.ci_first_pass {
-                "good"
-            } else {
-                "bad"
-            },
-            at: at.clone(),
+            verdict: if good { "good" } else { "bad" },
+            at: format_unix_rfc3339(ts),
         };
-        out.push_str(&serde_json::to_string(&ci_line)?);
-        out.push('\n');
-
-        let rework_line = RunchartJudgementLine {
-            v: RUNCHART_EXPORT_VERSION,
-            kind: "judgement",
-            lens: "no_rework",
-            unit: judgement.work_unit_key.as_str(),
-            verdict: if judgement.had_rework { "bad" } else { "good" },
-            at,
-        };
-        out.push_str(&serde_json::to_string(&rework_line)?);
+        out.push_str(&serde_json::to_string(&line)?);
         out.push('\n');
     }
 
     Ok(out)
 }
 
-/// Serialize a [`RunchartExport`] to pretty JSON with `"v": 1`.
-pub fn format_runchart_json(export: &RunchartExport) -> Result<String, InfraError> {
-    let payload = RunchartExportPayload::from_export(export);
-    let mut json = serde_json::to_string_pretty(&payload)?;
+fn to_pretty_json<T: Serialize>(dto: &T) -> Result<String, InfraError> {
+    let mut json = serde_json::to_string_pretty(dto)?;
     json.push('\n');
     Ok(json)
 }
 
-/// Serialize a [`DoctorReport`] to pretty JSON.
+/// Serialize a [`RunchartExport`] to pretty JSON with `"v": 2`.
+pub fn format_runchart_json(export: &RunchartExport) -> Result<String, InfraError> {
+    to_pretty_json(&RunchartExportPayload::from_export(export))
+}
+
+/// Serialize the [`DoctorReport`] of one repository to pretty JSON.
 pub fn format_doctor_json(report: &DoctorReport) -> Result<String, InfraError> {
-    let dto = DoctorReportDto::from(report);
-    let mut json = serde_json::to_string_pretty(&dto)?;
-    json.push('\n');
-    Ok(json)
+    to_pretty_json(&DoctorReportDto::from(report))
+}
+
+/// Serialize the [`OverallReport`] of a collection to pretty JSON.
+pub fn format_overall_doctor_json(report: &OverallReport) -> Result<String, InfraError> {
+    to_pretty_json(&OverallReportDto::from(report))
 }
 
 /// Serialize a [`ProcessEvent`] to pretty JSON.
 pub fn format_event_json(event: &ProcessEvent) -> Result<String, InfraError> {
-    let dto = ProcessEventDto::from(event);
-    let mut json = serde_json::to_string_pretty(&dto)?;
-    json.push('\n');
-    Ok(json)
+    to_pretty_json(&ProcessEventDto::from(event))
 }

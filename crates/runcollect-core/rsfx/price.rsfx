@@ -1,0 +1,252 @@
+//! What a call cost: the prices of the models, and the one place a cost is
+//! rounded.
+//!
+//! ```text
+//! PriceTable ──> price of the model ──┐
+//! TokenCounts ────────────────────────┼──> row_cost_micros ──> cost, or none
+//! cost written in the row ────────────┘
+//! ```
+//!
+//! Pure: reading ledgers and price tables is up to the adapter.
+
+use std::collections::HashMap;
+
+use crate::domain::DomainError;
+
+/// The tokens of a call by kind, as they are priced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenCounts {
+    /// Input tokens, without cache.
+    pub input: u64,
+    /// Output tokens.
+    pub output: u64,
+    /// Tokens read from the cache.
+    pub cache_read: u64,
+    /// All tokens written to the cache.
+    pub cache_write: u64,
+    /// The part of `cache_write` that is kept for an hour. The rest is kept for
+    /// five minutes.
+    pub cache_write_1h: u64,
+}
+
+impl TokenCounts {
+    /// All tokens together.
+    pub fn total(&self) -> u64
+        ensures u128::from(result)
+            == [self.input, self.output, self.cache_read, self.cache_write]
+                .into_iter()
+                .map(u128::from)
+                .sum::<u128>()
+                .min(u128::from(u64::MAX))
+    {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+}
+
+/// Per-1M-token USD pricing rates for a single model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPrice {
+    /// USD per 1M input tokens.
+    pub input: f64,
+    /// USD per 1M output tokens.
+    pub output: f64,
+    /// USD per 1M cache-read tokens.
+    pub cache_read: f64,
+    /// USD per 1M cache-write tokens.
+    pub cache_write: f64,
+    /// USD per 1M cache-write tokens kept for an hour; `cache_write` when it is
+    /// not given.
+    pub cache_write_1h: Option<f64>,
+}
+
+/// Round an amount in micro-USD to a whole number, a half up. `None` when it is
+/// negative, not finite, or too large. The one place where a cost is rounded:
+/// the "Rounding" section of the `runcollect` crate doc.
+fn round_micros(micros: f64) -> Option<u64>
+    with {}
+    ensures result.is_none_or(|whole| {
+        let up = whole as f64 - micros;
+        up > -0.5 && up <= 0.5
+    })
+    ensures result.is_some() == (0.0..u64::MAX as f64).contains(&micros)
+{
+    (micros >= 0.0 && micros < u64::MAX as f64).then(|| micros.round() as u64)
+}
+
+/// Micro-USD of an amount in USD, rounded once (the "Rounding" section of the
+/// `runcollect` crate doc). `None` when it is negative, not finite, or too large.
+pub fn usd_to_micros(usd: f64) -> Option<u64>
+    with {}
+    ensures result.is_none_or(|micros| {
+        let exact = usd * 1_000_000.0;
+        (micros as f64 - exact).abs() <= 0.5
+    })
+    ensures result.is_some() || !(0.0..1_000_000_000.0).contains(&usd)
+{
+    round_micros(usd * 1_000_000.0)
+}
+
+impl ModelPrice {
+    /// Estimate the micro-USD cost of `tokens`, rounded once, over all the
+    /// kinds together (the "Rounding" section of the `runcollect` crate doc).
+    /// `None` when the rates give no amount, such as a negative one.
+    ///
+    /// Because rates are expressed in USD per 1M tokens, `tokens * rate`
+    /// directly yields micro-USD (`1 USD = 1_000_000 micros`).
+    pub fn estimate_cost_micros(&self, tokens: &TokenCounts) -> Option<u64>
+        ensures result.is_none_or(|micros| {
+            let one_hour = tokens.cache_write_1h.min(tokens.cache_write);
+            let kinds = [
+                (tokens.cache_write - one_hour, self.cache_write),
+                (one_hour, self.cache_write_1h.unwrap_or(self.cache_write)),
+                (tokens.cache_read, self.cache_read),
+                (tokens.output, self.output),
+                (tokens.input, self.input),
+            ];
+            let exact: f64 = kinds.iter().map(|(count, rate)| *count as f64 * rate).sum();
+            let size: f64 = kinds.iter().map(|(count, rate)| (*count as f64 * rate).abs()).sum();
+            // The kinds are added in another order, so the sums differ by the
+            // error of a floating-point number.
+            (micros as f64 - exact).abs() <= 0.5 + size * 1e-12
+        })
+    {
+        let one_hour = tokens.cache_write_1h.min(tokens.cache_write);
+        let cache_write = match self.cache_write_1h {
+            Some(rate) => {
+                let five_minutes = tokens.cache_write - one_hour;
+                (five_minutes as f64) * self.cache_write + (one_hour as f64) * rate
+            }
+            None => (tokens.cache_write as f64) * self.cache_write,
+        };
+        round_micros(
+            (tokens.input as f64) * self.input
+                + (tokens.output as f64) * self.output
+                + (tokens.cache_read as f64) * self.cache_read
+                + cache_write,
+        )
+    }
+
+    /// Whether every rate is a finite number of 0 or more.
+    fn is_valid(&self) -> bool {
+        [
+            Some(self.input),
+            Some(self.output),
+            Some(self.cache_read),
+            Some(self.cache_write),
+            self.cache_write_1h,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|rate| rate.is_finite() && rate >= 0.0)
+    }
+}
+
+/// Whether `model` is `key` followed by a date, as `-20250929`.
+#[cfg(debug_assertions)]
+fn is_dated(model: &str, key: &str) -> bool
+    with {}
+{
+    model
+        .strip_prefix(key)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Lookup table mapping model identifiers to per-1M-token USD prices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PriceTable {
+    version: Option<String>,
+    models: HashMap<String, ModelPrice>,
+}
+
+impl PriceTable {
+    /// Create a [`PriceTable`] from an explicit map of model identifiers to
+    /// rates. A rate that is negative or not finite is an error, and so is a
+    /// version with nothing in it.
+    pub fn new(
+        version: Option<String>,
+        models: HashMap<String, ModelPrice>,
+    ) -> Result<PriceTable, DomainError>
+        ensures result.is_err() == (version.as_ref().is_some_and(|text| text.trim().is_empty())
+            || models.values().any(|price| !price.is_valid()))
+        ensures result.as_ref().map_or(true, |table| {
+            table.version == version && table.models == models
+        })
+    {
+        if version.as_ref().is_some_and(|text| text.trim().is_empty()) {
+            return Err(DomainError::EmptyField {
+                field: "version".to_string(),
+            });
+        }
+        // The first by name, so that the same table gives the same error.
+        if let Some(model) = models
+            .iter()
+            .filter(|(_, price)| !price.is_valid())
+            .map(|(model, _)| model)
+            .min()
+        {
+            return Err(DomainError::InvalidPrice {
+                model: model.clone(),
+            });
+        }
+        Ok(PriceTable { version, models })
+    }
+
+    /// The version of the table, if it says one.
+    pub fn version(&self) -> Option<&str>
+        ensures result.is_none_or(|version| !version.trim().is_empty())
+    {
+        self.version.as_deref()
+    }
+
+    /// The key of the table whose price holds for `model`: `model` itself, or
+    /// else `model` without the date at its end (`-` and 8 digits). No other
+    /// part is left out, since the rest can name another model.
+    pub fn key_of(&self, model: &str) -> Option<&str>
+        ensures result.is_none_or(|key| key == model || is_dated(model, key))
+        ensures !self.models.contains_key(model) || result == Some(model)
+        ensures result.is_some()
+            || !self.models.keys().any(|key| key == model || is_dated(model, key))
+    {
+        let undated = model
+            .rsplit_once('-')
+            .filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(name, _)| name);
+        self.models
+            .get_key_value(model)
+            .or_else(|| self.models.get_key_value(undated?))
+            .map(|(key, _)| key.as_str())
+    }
+
+    /// The price that holds for `model` ([`PriceTable::key_of`]).
+    pub fn lookup(&self, model: &str) -> Option<&ModelPrice>
+        ensures result.is_some() == self.key_of(model).is_some()
+    {
+        self.models.get(self.key_of(model)?)
+    }
+}
+
+/// The cost of a row in micro-USD: the one `written` in it, or else that of its
+/// `tokens` at `price`. `None` when nothing gives one, that is, when none is
+/// written and the tokens or the price are absent, or the amount is too large
+/// for a number of micro-USD.
+///
+/// A written cost of `0` is a cost.
+pub fn row_cost_micros(
+    written: Option<u64>,
+    tokens: Option<&TokenCounts>,
+    price: Option<&ModelPrice>,
+) -> Option<u64>
+    with {}
+    ensures written.is_none() || result == written
+    ensures written.is_some() || (tokens.is_some() && price.is_some()) || result.is_none()
+    ensures written.is_some()
+        || tokens.zip(price).is_none_or(|(tokens, price)| {
+            result == price.estimate_cost_micros(tokens)
+        })
+{
+    written.or_else(|| price?.estimate_cost_micros(tokens?))
+}

@@ -3,10 +3,13 @@
 //!
 //! Two layers, inner to outer.
 //!
-//! - [`domain`]: the rules and types of the problem (`WorkUnit`,
-//!   `AttributionLedger`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`).
-//!   Pure: no file system, process, environment, network, clock or randomness.
-//!   Those come in as values.
+//! - [`domain`], with [`work`] and [`price`] on it: the rules and types of the
+//!   problem. Pure: no file system, process, environment, network, clock or
+//!   randomness. Those come in as values.
+//!   - [`domain`]: `WorkUnit`, `AttributionLedger`, `CollectedFacts`,
+//!     `RepoView`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`.
+//!   - [`work`]: the work units that a history and its CI runs give.
+//!   - [`price`]: the cost of a call.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -16,7 +19,14 @@
 //! `just rsfx-check` fails when the two differ. rsfx checks which layer uses
 //! which (`#[deps]`) and what a layer may do (`#[allow_effects]`), and
 //! `arch-lint.toml` at the workspace root checks the generated code.
+//!
+//! What a function promises is its `ensures`. A debug build holds it to that at
+//! every call, and `rsfx test` tries it with made-up arguments. The rules over
+//! several functions are the `#[property]` functions, most of them in the module
+//! `properties`, which is there only for tests.
 #![warn(missing_docs)]
+// rsfx keeps the arguments an `ensures` speaks of with `clone`, whatever their type.
+#![allow(clippy::clone_on_copy)]
 
 // `allow_effects` is what a module may do: in `app`, add each port the module
 // declares (a trait marked `#[effect]`), and nothing else.
@@ -24,6 +34,22 @@
 #[deps()]
 pub mod domain;
 
+// In a module with `require_contracts`, every public function has a contract.
+#[allow_effects()]
+#[deps(domain)]
+#[require_contracts]
+pub mod work;
+
+#[allow_effects()]
+#[deps(domain)]
+#[require_contracts]
+pub mod price;
+
 #[allow_effects(TokenSource, GitSource, mut EventStore, mut SnapshotSink, Clock)]
 #[deps(domain)]
 pub mod app;
+
+#[cfg(test)]
+#[allow_effects(TokenSource, GitSource, Clock)]
+#[deps(domain, work, price, app)]
+pub mod properties;
