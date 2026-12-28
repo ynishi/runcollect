@@ -10,6 +10,19 @@
 //!     `RepoView`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`.
 //!   - [`work`]: the work units that a history and its CI runs give.
 //!   - [`price`]: the cost of a call.
+//! - Management accounting, beside the above: costs and events are
+//!   gathered on the same objects and read with registered items.
+//!   - [`object`]: what is counted, and what happened to it.
+//!   - [`item`]: what is an object, an outcome and a measure. Registered, not
+//!     written in the code.
+//!   - [`entry`]: every call, with its one place.
+//!   - [`outcome`]: what the history of an object comes to.
+//!   - [`statement`]: the costs beside the outcomes, and the measures.
+//!   - [`fact`]: what was taken in from the outside, only added to.
+//!   - [`valuation`]: what a call is taken to cost.
+//!   - [`gather`]: which fact is about which object.
+//!   - [`accounts`]: all of it together.
+//!   - [`sample`]: the accounts object by object, for a statistic.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -45,11 +58,70 @@ pub mod work;
 #[require_contracts]
 pub mod price;
 
-#[allow_effects(TokenSource, GitSource, mut EventStore, mut SnapshotSink, Clock)]
-#[deps(domain)]
+// Management accounting. The cost side (`entry`) and the outcome side
+// (`outcome`) do not know each other: they meet only in `statement`.
+#[allow_effects()]
+#[deps()]
+#[require_contracts]
+pub mod object;
+
+#[allow_effects()]
+#[deps(object)]
+#[require_contracts]
+pub mod item;
+
+#[allow_effects()]
+#[deps(object, item)]
+#[require_contracts]
+pub mod entry;
+
+#[allow_effects()]
+#[deps(object, item)]
+#[require_contracts]
+pub mod outcome;
+
+#[allow_effects()]
+#[deps(object, item, entry, outcome)]
+#[require_contracts]
+pub mod statement;
+
+#[allow_effects()]
+#[deps(object, item, entry, price)]
+#[require_contracts]
+pub mod fact;
+
+#[allow_effects()]
+#[deps(object, item)]
+#[require_contracts]
+pub mod valuation;
+
+#[allow_effects()]
+#[deps(object, item, entry, fact, valuation)]
+#[require_contracts]
+pub mod gather;
+
+#[allow_effects()]
+#[deps(object, item, entry, outcome, statement, fact, gather, valuation)]
+#[require_contracts]
+pub mod accounts;
+
+#[allow_effects()]
+#[deps(object, item, statement, outcome, accounts)]
+#[require_contracts]
+pub mod sample;
+
+#[allow_effects(
+    TokenSource, GitSource, mut EventStore, mut SnapshotSink, Clock, FactSource, mut FactStore
+)]
+#[deps(domain, fact)]
 pub mod app;
 
 #[cfg(test)]
 #[allow_effects(TokenSource, GitSource, Clock)]
 #[deps(domain, work, price, app)]
 pub mod properties;
+
+#[cfg(test)]
+#[allow_effects()]
+#[deps(object, item, entry, outcome, statement, valuation)]
+pub mod accounting_properties;

@@ -12,6 +12,19 @@
 //!     `RepoView`, `JudgementFact`, `ProcessEvent`, `PublicSnapshot`.
 //!   - [`work`]: the work units that a history and its CI runs give.
 //!   - [`price`]: the cost of a call.
+//! - Management accounting, beside the above: costs and events are
+//!   gathered on the same objects and read with registered items.
+//!   - [`object`]: what is counted, and what happened to it.
+//!   - [`item`]: what is an object, an outcome and a measure. Registered, not
+//!     written in the code.
+//!   - [`entry`]: every call, with its one place.
+//!   - [`outcome`]: what the history of an object comes to.
+//!   - [`statement`]: the costs beside the outcomes, and the measures.
+//!   - [`fact`]: what was taken in from the outside, only added to.
+//!   - [`valuation`]: what a call is taken to cost.
+//!   - [`gather`]: which fact is about which object.
+//!   - [`accounts`]: all of it together.
+//!   - [`sample`]: the accounts object by object, for a statistic.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -3519,6 +3532,4677 @@ pub mod price {
     }
 }
 
+pub mod object {
+    //! What costs and outcomes are gathered on: an [`ObjectId`], and the
+    //! [`History`] of what happened to it.
+    //!
+    //! ```text
+    //! entry (cost) ──> object <── event (what happened)
+    //! ```
+    //!
+    //! An [`Event`] says that something happened, never whether it was good. What it
+    //! counts as is up to the registered items (`item`).
+
+    use std::collections::BTreeMap;
+
+    /// When something happened, in Unix seconds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct At(pub u64);
+
+    /// What one object is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Unit {
+        /// A pull request.
+        PullRequest,
+        /// An issue.
+        Issue,
+        /// A commit of the default branch.
+        Commit,
+        /// A release.
+        Release,
+    }
+
+    /// An object that costs and events are gathered on.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct ObjectId {
+        /// The repository, by an id that does not change with its name.
+        pub repo: String,
+        /// What it is.
+        pub unit: Unit,
+        /// Which one: a number, a hash or a name.
+        pub key: String,
+    }
+
+    /// What happened, without what came with it. The words a condition is made of.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum EventKind {
+        /// It was opened.
+        Opened,
+        /// It was merged.
+        Merged,
+        /// It was closed, and not by a merge.
+        Closed,
+        /// It was opened again.
+        Reopened,
+        /// Its checks passed.
+        ChecksPassed,
+        /// Its checks failed.
+        ChecksFailed,
+        /// Its change was taken back.
+        Reverted,
+        /// Its change was put in again after it was taken back.
+        Restored,
+        /// Lines it had written were removed.
+        LinesRemoved,
+        /// It was released.
+        Released,
+    }
+
+    impl EventKind {
+        /// The event that undoes this one, if there is one.
+        pub fn undone_by(self) -> Option<EventKind> {
+            #[cfg(debug_assertions)]
+            let __rsfx_self = self.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_undone_by();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result != Some(__rsfx_self),
+                    "{}",
+                    "rsfx ensures failed: result != Some(self)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_undone_by(self) -> Option<EventKind> {
+            match self {
+                EventKind::Closed => Some(EventKind::Reopened),
+                EventKind::Reverted => Some(EventKind::Restored),
+                EventKind::Opened
+                | EventKind::Merged
+                | EventKind::Reopened
+                | EventKind::ChecksPassed
+                | EventKind::ChecksFailed
+                | EventKind::Restored
+                | EventKind::LinesRemoved
+                | EventKind::Released => None,
+            }
+        }
+    }
+
+    /// Something that happened to an object.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Event {
+        /// When.
+        pub at: At,
+        /// What.
+        pub kind: EventKind,
+        /// How many lines, for [`EventKind::LinesRemoved`]. `0` for the others.
+        pub lines: u64,
+        /// The object whose work it was, when that is known.
+        pub by: Option<ObjectId>,
+    }
+
+    /// All that is known to have happened to an object, up to a moment.
+    ///
+    /// Nothing is said of what came after [`History::heard_until`]: it was not
+    /// asked for yet, which is not the same as nothing having happened.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct History {
+        events: Vec<Event>,
+        /// How many lines the object wrote.
+        pub lines_written: u64,
+        heard_until: At,
+    }
+
+    impl History {
+        /// The history of an object that wrote `lines_written` lines, of what
+        /// `happened`, in any order. What is later than `heard_until` is left out.
+        pub fn new(happened: Vec<Event>, lines_written: u64, heard_until: At) -> History {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = heard_until.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = Self::__rsfx_body_new(happened, lines_written, heard_until);
+            #[cfg(debug_assertions)]
+            {
+                let heard_until = __rsfx_kept0;
+                assert!(
+                    result.events().windows(2).all(|two| two[0].at <= two[1].at),
+                    "{}",
+                    "rsfx ensures failed: result.events().windows(2).all(|two| two[0].at <= two[1].at)"
+                );
+                assert!(
+                    result.events().iter().all(|event| event.at <= heard_until),
+                    "{}",
+                    "rsfx ensures failed: result.events().iter().all(|event| event.at <= heard_until)"
+                );
+                assert!(
+                    result.heard_until() == heard_until,
+                    "{}",
+                    "rsfx ensures failed: result.heard_until() == heard_until"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_new(happened: Vec<Event>, lines_written: u64, heard_until: At) -> History {
+            let mut events = happened;
+            events.retain(|event| event.at <= heard_until);
+            events.sort_by_key(|event| event.at);
+            History {
+                events,
+                lines_written,
+                heard_until,
+            }
+        }
+
+        /// The events, the earliest first.
+        pub fn events(&self) -> &[Event] {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_events();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.windows(2).all(|two| two[0].at <= two[1].at),
+                    "{}",
+                    "rsfx ensures failed: result.windows(2).all(|two| two[0].at <= two[1].at)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_events(&self) -> &[Event] {
+            &self.events
+        }
+
+        /// Up to when it was asked what happened.
+        pub fn heard_until(&self) -> At {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_heard_until();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    self.events.iter().all(|event| event.at <= result),
+                    "{}",
+                    "rsfx ensures failed: self.events.iter().all(|event| event.at <= result)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_heard_until(&self) -> At {
+            self.heard_until
+        }
+
+        /// The moment a reading at `now` is of: never later than what was heard.
+        pub fn readable_at(&self, now: At) -> At {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = now.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_readable_at(now);
+            #[cfg(debug_assertions)]
+            {
+                let now = __rsfx_kept0;
+                assert!(result <= now, "{}", "rsfx ensures failed: result <= now");
+                assert!(
+                    result <= self.heard_until(),
+                    "{}",
+                    "rsfx ensures failed: result <= self.heard_until()"
+                );
+                assert!(
+                    result == now || result == self.heard_until(),
+                    "{}",
+                    "rsfx ensures failed: result == now || result == self.heard_until()"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_readable_at(&self, now: At) -> At {
+            now.min(self.heard_until)
+        }
+
+        /// The events up to `now`.
+        pub fn until(&self, now: At) -> &[Event] {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = now.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_until(now);
+            #[cfg(debug_assertions)]
+            {
+                let now = __rsfx_kept0;
+                assert!(
+                    result.iter().all(|event| event.at <= now),
+                    "{}",
+                    "rsfx ensures failed: result.iter().all(|event| event.at <= now)"
+                );
+                assert!(
+                    self.events()[result.len()..]
+                        .iter()
+                        .all(|event| event.at > now),
+                    "{}",
+                    "rsfx ensures failed: self.events()[result.len()..].iter().all(|event| event.at > now)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_until(&self, now: At) -> &[Event] {
+            &self.events[..self.events.partition_point(|event| event.at <= now)]
+        }
+
+        /// Since when `kind` stands at `now`: it happened, and was not undone after
+        /// that. Of several times it happened since it was last undone, the first.
+        pub fn stands_since(&self, kind: EventKind, now: At) -> Option<At> {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = kind.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = now.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_stands_since(kind, now);
+            #[cfg(debug_assertions)]
+            {
+                let kind = __rsfx_kept0;
+                let now = __rsfx_kept1;
+                assert!(
+                    result.is_none_or(|since| since <= now),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|since| since <= now)"
+                );
+                assert!(
+                    result
+                        == self
+                            .until(now)
+                            .rsplit(|event| Some(event.kind) == kind.undone_by())
+                            .next()
+                            .and_then(|since_undone| since_undone
+                                .iter()
+                                .find(|event| event.kind == kind))
+                            .map(|event| event.at),
+                    "{}",
+                    "rsfx ensures failed: result == self\n            .until(now)\n            .rsplit(|event| Some(event.kind) == kind.undone_by())\n            .next()\n            .and_then(|since_undone| since_undone.iter().find(|event| event.kind == kind))\n            .map(|event| event.at)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_stands_since(&self, kind: EventKind, now: At) -> Option<At> {
+            let mut since = None;
+            for event in self.until(now) {
+                if event.kind == kind {
+                    since = since.or(Some(event.at));
+                } else if Some(event.kind) == kind.undone_by() {
+                    since = None;
+                }
+            }
+            since
+        }
+    }
+
+    /// The histories of the objects that are read together.
+    pub type Histories = BTreeMap<ObjectId, History>;
+}
+
+pub mod item {
+    //! The management items: what is an object, what counts as an outcome, and what
+    //! is measured. They are registered and have versions. The code has only the
+    //! words they are made of.
+    //!
+    //! ```text
+    //! ObjectItem  <── of ── OutcomeItem <── of ── MeasureItem
+    //! what is one,          when it is            what is divided
+    //! what ties a cost      recognized, settled,  by what
+    //! to it                 reversed, abandoned
+    //!        └───────────────── ItemBook ──────────────┘   ids stay, versions add up
+    //! ```
+    //!
+    //! What the money was used for (the account of a call) is no item of this book:
+    //! it comes with the call.
+
+    use std::collections::BTreeMap;
+
+    use crate::object::{At, EventKind, History, Unit};
+
+    /// Seconds of a day.
+    const DAY: u64 = 86_400;
+
+    /// A question about the history of an object, made of a closed set of words.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Condition {
+        /// It happened, and was not undone.
+        Happened(EventKind),
+        /// It happened, was not undone, and that many days have gone by.
+        DaysSince(EventKind, u32),
+        /// Of the events of these kinds, the first is of the first kind given.
+        FirstIs(EventKind, Vec<EventKind>),
+        /// All of them hold.
+        All(Vec<Condition>),
+        /// At least one of them holds.
+        Any(Vec<Condition>),
+        /// It does not hold.
+        Not(Box<Condition>),
+    }
+
+    impl Condition {
+        /// Whether every part of it says something: no list in it is empty.
+        pub fn is_well_formed(&self) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_is_well_formed();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result
+                        || !matches!(self, Condition::All(parts) | Condition::Any(parts) if parts.is_empty()),
+                    "{}",
+                    "rsfx ensures failed: !result\n            || !matches!(self, Condition::All(parts) | Condition::Any(parts) if parts.is_empty())"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_is_well_formed(&self) -> bool {
+            match self {
+                Condition::Happened(_) | Condition::DaysSince(_, _) => true,
+                Condition::FirstIs(_, others) => !others.is_empty(),
+                Condition::All(parts) | Condition::Any(parts) => {
+                    !parts.is_empty() && parts.iter().all(Condition::is_well_formed)
+                }
+                Condition::Not(part) => part.is_well_formed(),
+            }
+        }
+
+        /// The kinds of events it speaks of, in the order in which it does.
+        pub fn kinds(&self) -> Vec<EventKind> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_kinds();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !self.is_well_formed() || !result.is_empty(),
+                    "{}",
+                    "rsfx ensures failed: !self.is_well_formed() || !result.is_empty()"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_kinds(&self) -> Vec<EventKind> {
+            match self {
+                Condition::Happened(kind) | Condition::DaysSince(kind, _) => vec![*kind],
+                Condition::FirstIs(kind, others) => {
+                    let mut kinds = vec![*kind];
+                    kinds.extend(others);
+                    kinds
+                }
+                Condition::All(parts) | Condition::Any(parts) => {
+                    parts.iter().flat_map(Condition::kinds).collect()
+                }
+                Condition::Not(part) => part.kinds(),
+            }
+        }
+
+        /// Whether it holds of `history` at the moment `at`. Only what happened up to
+        /// then is looked at, so what comes later never changes the answer.
+        pub fn holds(&self, history: &History, at: At) -> bool {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = at.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_holds(history, at);
+            #[cfg(debug_assertions)]
+            {
+                let at = __rsfx_kept1;
+                assert!(
+                    !result
+                        || !matches!(
+                            self,
+                            Condition::Happened(kind) | Condition::DaysSince(kind, _)
+                                if history.stands_since(*kind, at).is_none()
+                        ),
+                    "{}",
+                    "rsfx ensures failed: !result\n            || !matches!(\n                self,\n                Condition::Happened(kind) | Condition::DaysSince(kind, _)\n                    if history.stands_since(*kind, at).is_none()\n            )"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_holds(&self, history: &History, at: At) -> bool {
+            match self {
+                Condition::Happened(kind) => history.stands_since(*kind, at).is_some(),
+                Condition::DaysSince(kind, days) => history
+                    .stands_since(*kind, at)
+                    .is_some_and(|since| after_days(since, *days) <= at),
+                Condition::FirstIs(kind, others) => history
+                    .until(at)
+                    .iter()
+                    .find(|event| event.kind == *kind || others.contains(&event.kind))
+                    .is_some_and(|event| event.kind == *kind),
+                Condition::All(parts) => parts.iter().all(|part| part.holds(history, at)),
+                Condition::Any(parts) => parts.iter().any(|part| part.holds(history, at)),
+                Condition::Not(part) => !part.holds(history, at),
+            }
+        }
+
+        /// The moments its answer can change by time alone, with no event.
+        pub fn turning_points(&self, history: &History) -> Vec<At> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_turning_points(history);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result
+                        .iter()
+                        .all(|at| history.events().iter().any(|event| event.at <= *at)),
+                    "{}",
+                    "rsfx ensures failed: result.iter().all(|at| history.events().iter().any(|event| event.at <= *at))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_turning_points(&self, history: &History) -> Vec<At> {
+            match self {
+                Condition::Happened(_) | Condition::FirstIs(_, _) => Vec::new(),
+                Condition::DaysSince(kind, days) => history
+                    .events()
+                    .iter()
+                    .filter(|event| event.kind == *kind)
+                    .map(|event| after_days(event.at, *days))
+                    .collect(),
+                Condition::All(parts) | Condition::Any(parts) => parts
+                    .iter()
+                    .flat_map(|part| part.turning_points(history))
+                    .collect(),
+                Condition::Not(part) => part.turning_points(history),
+            }
+        }
+    }
+
+    /// The moment `days` after `since`.
+    fn after_days(since: At, days: u32) -> At {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = since.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_after_days(since, days);
+        #[cfg(debug_assertions)]
+        {
+            let since = __rsfx_kept0;
+            assert!(
+                result >= since,
+                "{}",
+                "rsfx ensures failed: result >= since"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_after_days(since: At, days: u32) -> At {
+        At(since.0.saturating_add(u64::from(days) * DAY))
+    }
+
+    /// What can tie a cost to an object.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Tie {
+        /// A commit the call made or names.
+        Commit,
+        /// The number of a pull request.
+        PullRequest,
+        /// The number of an issue.
+        Issue,
+        /// The next commit made in the session of the call.
+        NextCommit,
+        /// The worktree the call was made in.
+        Worktree,
+        /// The branch the call was made on. A session can go on naming an older one.
+        Branch,
+    }
+
+    /// What one object is, and what ties a cost to it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ObjectItem {
+        /// What one object is.
+        pub unit: Unit,
+        /// What ties a cost to it, the surest first.
+        pub ties: Vec<Tie>,
+    }
+
+    /// How the loss of an outcome is taken.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LossBasis {
+        /// Only a reversal is a loss.
+        ReversalOnly,
+        /// So is the share of its lines that were removed.
+        LinesRemoved,
+    }
+
+    /// What counts as an outcome of an object.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OutcomeItem {
+        /// The item of the objects it is of.
+        pub of: ItemId,
+        /// When it counts as an outcome.
+        pub recognize: Condition,
+        /// When a recognized one is final.
+        pub settle: Condition,
+        /// When a recognized one that is not final is taken back.
+        pub reverse: Condition,
+        /// When one that is not recognized will not come.
+        pub abandon: Condition,
+        /// How its loss is taken.
+        pub loss: LossBasis,
+    }
+
+    /// The state of an outcome, as the conditions of its item have it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum State {
+        /// Not recognized, and not abandoned.
+        Open,
+        /// Recognized, and it can still be reversed.
+        Recognized,
+        /// Final: nothing that happens later changes it.
+        Settled,
+        /// Recognized, and taken back before it was final.
+        Reversed,
+        /// It will not come.
+        Abandoned,
+    }
+
+    /// What is added up.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Sum {
+        /// What the objects cost.
+        Cost,
+        /// What they cost without the loss.
+        Kept,
+        /// How many they are.
+        Count,
+    }
+
+    /// Something that is added up over the objects in some states.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Quantity {
+        /// What is added up.
+        pub sum: Sum,
+        /// The states of the objects it is over.
+        pub states: Vec<State>,
+    }
+
+    /// What is measured.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Measure {
+        /// One quantity over another.
+        Ratio {
+            /// What is divided.
+            over: Quantity,
+            /// What it is divided by.
+            under: Quantity,
+        },
+        /// Good or bad, object by object.
+        Verdict {
+            /// When there is something to judge. Where it does not hold there is no
+            /// verdict, which is not a bad one.
+            judged: Condition,
+            /// When it is good.
+            good: Condition,
+        },
+    }
+
+    /// A measure of the outcomes of an item.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MeasureItem {
+        /// The item of the outcomes it is of.
+        pub of: ItemId,
+        /// What is measured.
+        pub measure: Measure,
+    }
+
+    /// The id of a line of amounts, such as `reported` or `list`.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct LineId(pub String);
+
+    /// What a call is taken to cost. Which one is right depends on what is asked, so
+    /// there can be several.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Valuation {
+        /// Its amount on this line.
+        Priced(LineId),
+        /// Its part of what was charged for the period, by the amounts of this line.
+        Apportioned(LineId),
+        /// Nothing: what was charged is settled apart from the calls.
+        Apart,
+    }
+
+    /// The id of an item. It stays when the name or the definition changes.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct ItemId(pub String);
+
+    /// What an item says.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Definition {
+        /// What an object is.
+        Object(ObjectItem),
+        /// What an outcome is.
+        Outcome(OutcomeItem),
+        /// What is measured.
+        Measure(MeasureItem),
+        /// What a call is taken to cost.
+        Valuation(Valuation),
+    }
+
+    /// One version of an item.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ItemVersion {
+        /// Its name.
+        pub name: String,
+        /// What it says.
+        pub definition: Definition,
+        /// When it was registered.
+        pub at: At,
+    }
+
+    /// Why an item was not registered.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ItemRefused {
+        /// The id or the name is empty.
+        Unnamed,
+        /// An object item without a tie: no cost would ever come to it.
+        NoTie,
+        /// A list in a condition or a quantity is empty.
+        SaysNothing,
+        /// The item it is of is not in the book, is retired, or is of another kind.
+        NotOf(ItemId),
+        /// The id is that of an item of another kind.
+        OtherKind,
+        /// The item is retired.
+        Retired,
+        /// There is no such item.
+        Unknown,
+    }
+
+    /// The versions of one item.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Registered {
+        versions: Vec<ItemVersion>,
+        is_retired: bool,
+    }
+
+    /// Every version of every item. Nothing is taken out of it.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct ItemBook {
+        items: BTreeMap<ItemId, Registered>,
+    }
+
+    impl ItemBook {
+        /// The versions of an item, the first one first. Empty for one that is not
+        /// in the book.
+        pub fn versions(&self, id: &ItemId) -> &[ItemVersion] {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_versions(id);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_empty() != self.items.contains_key(id),
+                    "{}",
+                    "rsfx ensures failed: result.is_empty() != self.items.contains_key(id)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_versions(&self, id: &ItemId) -> &[ItemVersion] {
+            self.items.get(id).map_or(&[], |item| &item.versions)
+        }
+
+        /// The version in use, unless there is none or the item is retired.
+        pub fn current(&self, id: &ItemId) -> Option<&ItemVersion> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_current(id);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|version| self.versions(id).last() == Some(version)),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|version| self.versions(id).last() == Some(version))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_current(&self, id: &ItemId) -> Option<&ItemVersion> {
+            self.items
+                .get(id)
+                .filter(|item| !item.is_retired)
+                .and_then(|item| item.versions.last())
+        }
+
+        /// The items in use with their current version, in the order of their ids.
+        pub fn in_use(&self) -> Vec<(&ItemId, &ItemVersion)> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_in_use();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result
+                        .iter()
+                        .all(|(id, version)| self.current(id) == Some(*version)),
+                    "{}",
+                    "rsfx ensures failed: result.iter().all(|(id, version)| self.current(id) == Some(*version))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_in_use(&self) -> Vec<(&ItemId, &ItemVersion)> {
+            self.items
+                .keys()
+                .filter_map(|id| Some((id, self.current(id)?)))
+                .collect()
+        }
+
+        /// Register an item, or a new version of the one with that id. Gives the
+        /// number of the version, from 1.
+        pub fn register(&mut self, id: ItemId, version: ItemVersion) -> Result<usize, ItemRefused> {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = id.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = version.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_register(id, version);
+            #[cfg(debug_assertions)]
+            {
+                let id = __rsfx_kept0;
+                let version = __rsfx_kept1;
+                assert!(
+                    result
+                        .as_ref()
+                        .map_or(true, |number| self.versions(&id).len() == *number),
+                    "{}",
+                    "rsfx ensures failed: result.as_ref().map_or(true, |number| self.versions(&id).len() == *number)"
+                );
+                assert!(
+                    result
+                        .as_ref()
+                        .map_or(true, |_| self.current(&id) == Some(&version)),
+                    "{}",
+                    "rsfx ensures failed: result.as_ref().map_or(true, |_| self.current(&id) == Some(&version))"
+                );
+                assert!(
+                    result.is_ok()
+                        || self.versions(&id).last() != Some(&version)
+                        || self.items.get(&id).is_some_and(|item| item.is_retired)
+                        || self.check(&id, &version).is_err(),
+                    "{}",
+                    "rsfx ensures failed: result.is_ok() || self.versions(&id).last() != Some(&version)\n            || self.items.get(&id).is_some_and(|item| item.is_retired)\n            || self.check(&id, &version).is_err()"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_register(
+            &mut self,
+            id: ItemId,
+            version: ItemVersion,
+        ) -> Result<usize, ItemRefused> {
+            self.check(&id, &version)?;
+            let item = self.items.entry(id).or_insert_with(|| Registered {
+                versions: Vec::new(),
+                is_retired: false,
+            });
+            item.versions.push(version);
+            Ok(item.versions.len())
+        }
+
+        /// Take an item out of use. Its versions stay.
+        pub fn retire(&mut self, id: &ItemId) -> Result<(), ItemRefused> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_retire(id);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_err()
+                        || (self.current(id).is_none() && !self.versions(id).is_empty()),
+                    "{}",
+                    "rsfx ensures failed: result.is_err() || (self.current(id).is_none() && !self.versions(id).is_empty())"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_retire(&mut self, id: &ItemId) -> Result<(), ItemRefused> {
+            let item = self.items.get_mut(id).ok_or(ItemRefused::Unknown)?;
+            if item.is_retired {
+                return Err(ItemRefused::Retired);
+            }
+            item.is_retired = true;
+            Ok(())
+        }
+
+        /// The one place that says whether an item can be registered.
+        fn check(&self, id: &ItemId, version: &ItemVersion) -> Result<(), ItemRefused> {
+            if id.0.trim().is_empty() || version.name.trim().is_empty() {
+                return Err(ItemRefused::Unnamed);
+            }
+            if let Some(item) = self.items.get(id) {
+                if item.is_retired {
+                    return Err(ItemRefused::Retired);
+                }
+                if item
+                    .versions
+                    .iter()
+                    .any(|old| !same_kind(&old.definition, &version.definition))
+                {
+                    return Err(ItemRefused::OtherKind);
+                }
+            }
+            match &version.definition {
+                Definition::Object(item) if item.ties.is_empty() => Err(ItemRefused::NoTie),
+                Definition::Object(_) | Definition::Valuation(Valuation::Apart) => Ok(()),
+                Definition::Valuation(Valuation::Priced(line) | Valuation::Apportioned(line)) => {
+                    if line.0.trim().is_empty() {
+                        Err(ItemRefused::SaysNothing)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Definition::Outcome(item) => {
+                    let says = [&item.recognize, &item.settle, &item.reverse, &item.abandon];
+                    if !says.iter().all(|condition| condition.is_well_formed()) {
+                        return Err(ItemRefused::SaysNothing);
+                    }
+                    match self.current(&item.of).map(|of| &of.definition) {
+                        Some(Definition::Object(_)) => Ok(()),
+                        _ => Err(ItemRefused::NotOf(item.of.clone())),
+                    }
+                }
+                Definition::Measure(item) => {
+                    let says_something = match &item.measure {
+                        Measure::Ratio { over, under } => {
+                            !over.states.is_empty() && !under.states.is_empty()
+                        }
+                        Measure::Verdict { judged, good } => {
+                            judged.is_well_formed() && good.is_well_formed()
+                        }
+                    };
+                    if !says_something {
+                        return Err(ItemRefused::SaysNothing);
+                    }
+                    match self.current(&item.of).map(|of| &of.definition) {
+                        Some(Definition::Outcome(_)) => Ok(()),
+                        _ => Err(ItemRefused::NotOf(item.of.clone())),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether two definitions are of the same kind of item.
+    fn same_kind(one: &Definition, other: &Definition) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_same_kind(one, other);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result == (std::mem::discriminant(one) == std::mem::discriminant(other)),
+                "{}",
+                "rsfx ensures failed: result == (std::mem::discriminant(one) == std::mem::discriminant(other))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_same_kind(one: &Definition, other: &Definition) -> bool {
+        matches!(
+            (one, other),
+            (Definition::Object(_), Definition::Object(_))
+                | (Definition::Outcome(_), Definition::Outcome(_))
+                | (Definition::Measure(_), Definition::Measure(_))
+                | (Definition::Valuation(_), Definition::Valuation(_))
+        )
+    }
+}
+
+pub mod entry {
+    //! The cost side: every call is an entry, and has one place.
+    //!
+    //! ```text
+    //! Voucher (a call, #[linear]) ──place──> Entry { place }
+    //!   marks ──ties of the object item──> On(object) | Shared(objects) | Outside(why)
+    //!   a move by hand, if one stands ───> before the marks
+    //! ```
+    //!
+    //! A place is worked out again each time and kept nowhere, so a mark that comes
+    //! late puts the call right. What a person moved is kept, as a [`Move`] in a
+    //! [`MoveBook`], and is taken back by another record, never removed.
+    //!
+    //! Nothing here knows of outcomes.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::item::{ObjectItem, Tie};
+
+    use crate::object::{At, ObjectId};
+
+    /// The id of a call.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CallId(pub String);
+
+    /// What the money was used for, as the source of the call has it.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Account(pub String);
+
+    /// Something a call says of the work it was for.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Mark {
+        /// What it can tie the call by.
+        pub tie: Tie,
+        /// The repository, by its id.
+        pub repo: String,
+        /// The number or the hash it gives.
+        pub key: String,
+    }
+
+    /// The time in which a mark leads to an object. A name can be used again: of a
+    /// branch, say, once its pull request has ended.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Span {
+        /// The last moment before it. `None` when it has no beginning.
+        pub after: Option<At>,
+        /// The last moment of it. `None` when it has no end.
+        pub until: Option<At>,
+    }
+
+    impl Span {
+        /// Whether the moment is in it.
+        pub fn holds(&self, at: At) -> bool {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = at.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_holds(at);
+            #[cfg(debug_assertions)]
+            {
+                let at = __rsfx_kept0;
+                assert!(
+                    *self != Span::default() || result,
+                    "{}",
+                    "rsfx ensures failed: *self != Span::default() || result"
+                );
+                assert!(
+                    !result || self.after.is_none_or(|after| after < at),
+                    "{}",
+                    "rsfx ensures failed: !result || self.after.is_none_or(|after| after < at)"
+                );
+                assert!(
+                    !result || self.until.is_none_or(|until| at <= until),
+                    "{}",
+                    "rsfx ensures failed: !result || self.until.is_none_or(|until| at <= until)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_holds(&self, at: At) -> bool {
+            self.after.is_none_or(|after| after < at) && self.until.is_none_or(|until| at <= until)
+        }
+    }
+
+    /// The objects each mark leads to, as far as was heard.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Links {
+        /// The objects of each mark, each with when it leads there.
+        pub objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>>,
+        /// Up to when each repository was asked which objects it has. One that was
+        /// never asked is not there.
+        pub heard: BTreeMap<String, At>,
+    }
+
+    impl Links {
+        /// Whether it was asked, up to `at`, what `mark` leads to. For a mark that
+        /// gives no repository, whether that was asked of all that are there.
+        pub fn has_heard(&self, mark: &Mark, at: At) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_has_heard(mark, at);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result || !self.heard.is_empty(),
+                    "{}",
+                    "rsfx ensures failed: !result || !self.heard.is_empty()"
+                );
+                assert!(
+                    !result || mark.repo.is_empty() || self.heard.contains_key(&mark.repo),
+                    "{}",
+                    "rsfx ensures failed: !result || mark.repo.is_empty() || self.heard.contains_key(&mark.repo)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_has_heard(&self, mark: &Mark, at: At) -> bool {
+            let until = if mark.repo.is_empty() {
+                self.heard.values().min()
+            } else {
+                self.heard.get(&mark.repo)
+            };
+            until.is_some_and(|until| at <= *until)
+        }
+    }
+
+    /// A call that has no place yet. It is given one exactly once.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Voucher {
+        /// The call.
+        pub call: CallId,
+        /// When it was made.
+        pub at: At,
+        /// What it was used for, if that was said.
+        pub account: Option<Account>,
+        /// Its cost in micro-USD by the valuation in use. `None` when that gives
+        /// none, which is not `0`.
+        pub cost_micros: Option<u64>,
+        /// What it says of the work it was for.
+        pub marks: Vec<Mark>,
+    }
+
+    /// Why a call is on no object.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Outside {
+        /// It has no mark that the item ties by.
+        NoMark,
+        /// Its marks lead to no object.
+        NoObject,
+        /// Its marks lead to no object that was heard of, and one of them is of a
+        /// repository that was never asked, or not since the call was made.
+        NotHeard,
+        /// A person put it there.
+        ByHand,
+    }
+
+    /// Where a call is. Never split: a cost for several objects is shared by them,
+    /// as nothing says how much was for which.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Place {
+        /// On one object.
+        On(ObjectId),
+        /// For these objects together.
+        Shared(BTreeSet<ObjectId>),
+        /// On none.
+        Outside(Outside),
+    }
+
+    /// What a place rests on.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Basis {
+        /// A mark of the call.
+        Tie(Tie),
+        /// A move by hand.
+        Hand(MoveId),
+        /// Nothing led anywhere.
+        Nothing,
+    }
+
+    /// A call with its place.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Entry {
+        /// The call.
+        pub call: CallId,
+        /// When it was made.
+        pub at: At,
+        /// What it was used for, if that was said.
+        pub account: Option<Account>,
+        /// Its cost in micro-USD, or `None` when nothing gives it.
+        pub cost_micros: Option<u64>,
+        /// Where it is.
+        pub place: Place,
+        /// What that rests on.
+        pub basis: Basis,
+    }
+
+    /// Costs added up. A call without a cost is counted and not taken as `0`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Amount {
+        /// The known costs, in micro-USD.
+        pub micros: u128,
+        /// How many calls.
+        pub calls: u64,
+        /// How many of them have no cost.
+        pub unpriced: u64,
+    }
+
+    impl Amount {
+        /// The amount with one more call.
+        pub fn with(self, cost_micros: Option<u64>) -> Amount {
+            assert!(
+                self.calls < u64::MAX,
+                "{}",
+                "rsfx requires failed: self.calls < u64::MAX"
+            );
+            assert!(
+                self.unpriced <= self.calls,
+                "{}",
+                "rsfx requires failed: self.unpriced <= self.calls"
+            );
+            assert!(
+                self.micros <= u128::from(u64::MAX) * u128::from(self.calls),
+                "{}",
+                "rsfx requires failed: self.micros <= u128::from(u64::MAX) * u128::from(self.calls)"
+            );
+            #[cfg(debug_assertions)]
+            let __rsfx_self = self.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = cost_micros.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_with(cost_micros);
+            #[cfg(debug_assertions)]
+            {
+                let cost_micros = __rsfx_kept1;
+                assert!(
+                    result.calls == __rsfx_self.calls + 1,
+                    "{}",
+                    "rsfx ensures failed: result.calls == self.calls + 1"
+                );
+                assert!(
+                    result.unpriced == __rsfx_self.unpriced + u64::from(cost_micros.is_none()),
+                    "{}",
+                    "rsfx ensures failed: result.unpriced == self.unpriced + u64::from(cost_micros.is_none())"
+                );
+                assert!(
+                    result.micros == __rsfx_self.micros + u128::from(cost_micros.unwrap_or(0)),
+                    "{}",
+                    "rsfx ensures failed: result.micros == self.micros + u128::from(cost_micros.unwrap_or(0))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_with(self, cost_micros: Option<u64>) -> Amount {
+            Amount {
+                micros: self.micros + u128::from(cost_micros.unwrap_or(0)),
+                calls: self.calls + 1,
+                unpriced: self.unpriced + u64::from(cost_micros.is_none()),
+            }
+        }
+
+        /// Two amounts together.
+        pub fn plus(self, other: Amount) -> Amount {
+            assert!(
+                self.calls <= u64::MAX / 2 && other.calls <= u64::MAX / 2,
+                "{}",
+                "rsfx requires failed: self.calls <= u64::MAX / 2 && other.calls <= u64::MAX / 2"
+            );
+            assert!(
+                self.unpriced <= self.calls && other.unpriced <= other.calls,
+                "{}",
+                "rsfx requires failed: self.unpriced <= self.calls && other.unpriced <= other.calls"
+            );
+            assert!(
+                self.micros <= u128::MAX / 2 && other.micros <= u128::MAX / 2,
+                "{}",
+                "rsfx requires failed: self.micros <= u128::MAX / 2 && other.micros <= u128::MAX / 2"
+            );
+            #[cfg(debug_assertions)]
+            let __rsfx_self = self.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = other.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_plus(other);
+            #[cfg(debug_assertions)]
+            {
+                let other = __rsfx_kept1;
+                assert!(
+                    result.micros == __rsfx_self.micros + other.micros,
+                    "{}",
+                    "rsfx ensures failed: result.micros == self.micros + other.micros"
+                );
+                assert!(
+                    result.calls == __rsfx_self.calls + other.calls,
+                    "{}",
+                    "rsfx ensures failed: result.calls == self.calls + other.calls"
+                );
+                assert!(
+                    result.unpriced == __rsfx_self.unpriced + other.unpriced,
+                    "{}",
+                    "rsfx ensures failed: result.unpriced == self.unpriced + other.unpriced"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_plus(self, other: Amount) -> Amount {
+            Amount {
+                micros: self.micros + other.micros,
+                calls: self.calls + other.calls,
+                unpriced: self.unpriced + other.unpriced,
+            }
+        }
+    }
+
+    /// The entries added up.
+    pub fn total(entries: &[Entry]) -> Amount {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_total(entries);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.calls == entries.len() as u64,
+                "{}",
+                "rsfx ensures failed: result.calls == entries.len() as u64"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_total(entries: &[Entry]) -> Amount {
+        entries
+            .iter()
+            .fold(Amount::default(), |sum, entry| sum.with(entry.cost_micros))
+    }
+
+    /// The id of a record of a [`MoveBook`].
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct MoveId(pub String);
+
+    /// Who did it: the id of a person or a tool.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Actor(pub String);
+
+    /// What a record of a [`MoveBook`] does.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MoveDoes {
+        /// Puts a call somewhere else.
+        Move {
+            /// The call.
+            call: CallId,
+            /// Where it was.
+            from: Place,
+            /// Where it goes.
+            to: Place,
+        },
+        /// Takes a move back.
+        Withdraw(MoveId),
+    }
+
+    /// A record of a correction by hand: what, why, who and when.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Move {
+        /// Its id.
+        pub id: MoveId,
+        /// What it does.
+        pub does: MoveDoes,
+        /// Why.
+        pub reason: String,
+        /// Who did it.
+        pub by: Actor,
+        /// When it was done.
+        pub at: At,
+    }
+
+    /// Why a move was not recorded.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MoveRefused {
+        /// It gives no reason.
+        NoReason,
+        /// The id is already in the book.
+        IdTaken,
+        /// It goes where the call already was.
+        GoesNowhere,
+        /// The move it takes back is not in the book, or was taken back.
+        NothingToWithdraw,
+    }
+
+    /// Every correction by hand, in the order they were made. Only added to.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct MoveBook {
+        records: Vec<Move>,
+    }
+
+    impl MoveBook {
+        /// The records, the first one first.
+        pub fn records(&self) -> &[Move] {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_records();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result
+                        .iter()
+                        .all(|one| result.iter().filter(|old| old.id == one.id).count() == 1),
+                    "{}",
+                    "rsfx ensures failed: result.iter().all(|one| result.iter().filter(|old| old.id == one.id).count() == 1)"
+                );
+                assert!(
+                    result.iter().all(|one| !one.reason.trim().is_empty()),
+                    "{}",
+                    "rsfx ensures failed: result.iter().all(|one| !one.reason.trim().is_empty())"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_records(&self) -> &[Move] {
+            &self.records
+        }
+
+        /// Add a record.
+        pub fn record(&mut self, new: Move) -> Result<(), MoveRefused> {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = new.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_record(new);
+            #[cfg(debug_assertions)]
+            {
+                let new = __rsfx_kept0;
+                assert!(
+                    result.is_err() || self.records().last() == Some(&new),
+                    "{}",
+                    "rsfx ensures failed: result.is_err() || self.records().last() == Some(&new)"
+                );
+                assert!(
+                    result.is_err() || !new.reason.trim().is_empty(),
+                    "{}",
+                    "rsfx ensures failed: result.is_err() || !new.reason.trim().is_empty()"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_record(&mut self, new: Move) -> Result<(), MoveRefused> {
+            if new.reason.trim().is_empty() {
+                return Err(MoveRefused::NoReason);
+            }
+            if self.records.iter().any(|old| old.id == new.id) {
+                return Err(MoveRefused::IdTaken);
+            }
+            match &new.does {
+                MoveDoes::Move { from, to, .. } if from == to => {
+                    return Err(MoveRefused::GoesNowhere);
+                }
+                MoveDoes::Withdraw(id) if !self.stands(id) => {
+                    return Err(MoveRefused::NothingToWithdraw);
+                }
+                MoveDoes::Move { .. } | MoveDoes::Withdraw(_) => {}
+            }
+            self.records.push(new);
+            Ok(())
+        }
+
+        /// Whether a move is in the book and was not taken back.
+        fn stands(&self, id: &MoveId) -> bool {
+            let is_move = |old: &Move| old.id == *id && matches!(old.does, MoveDoes::Move { .. });
+            let withdraws = |old: &Move| matches!(&old.does, MoveDoes::Withdraw(of) if of == id);
+            self.records.iter().any(is_move) && !self.records.iter().any(withdraws)
+        }
+
+        /// Where a person put a call: the last move of it that was not taken back.
+        pub fn standing(&self, of: &CallId) -> Option<(&MoveId, &Place)> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_standing(of);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|(id, _)| self.records().iter().any(|old| old.id == *id)),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|(id, _)| self.records().iter().any(|old| old.id == *id))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_standing(&self, of: &CallId) -> Option<(&MoveId, &Place)> {
+            self.records
+                .iter()
+                .rev()
+                .find_map(|record| match &record.does {
+                    MoveDoes::Move { call, to, .. } if call == of && self.stands(&record.id) => {
+                        Some((&record.id, to))
+                    }
+                    MoveDoes::Move { .. } | MoveDoes::Withdraw(_) => None,
+                })
+        }
+    }
+
+    /// The objects that the marks of one tie lead to at that moment.
+    fn objects_by(
+        tie: Tie,
+        marks: &[Mark],
+        at: At,
+        item: &ObjectItem,
+        links: &Links,
+    ) -> BTreeSet<ObjectId> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_objects_by(tie, marks, at, item, links);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.iter().all(|object| object.unit == item.unit),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|object| object.unit == item.unit)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_objects_by(
+        tie: Tie,
+        marks: &[Mark],
+        at: At,
+        item: &ObjectItem,
+        links: &Links,
+    ) -> BTreeSet<ObjectId> {
+        marks
+            .iter()
+            .filter(|mark| mark.tie == tie)
+            .filter_map(|mark| links.objects.get(mark))
+            .flatten()
+            .filter(|(object, span)| object.unit == item.unit && span.holds(at))
+            .map(|(object, _)| object.clone())
+            .collect()
+    }
+
+    /// Where the marks of a call lead, by the ties of the item in their order. The
+    /// first tie that leads to an object decides.
+    fn place_by_marks(marks: &[Mark], at: At, item: &ObjectItem, links: &Links) -> (Place, Basis) {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = at.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_place_by_marks(marks, at, item, links);
+        #[cfg(debug_assertions)]
+        {
+            let at = __rsfx_kept1;
+            assert!(
+                (match (
+                    &result.0,
+                    item.ties
+                        .iter()
+                        .find(|tie| { !objects_by(**tie, marks, at, item, links).is_empty() })
+                ) {
+                    (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,
+                    (_, None) => false,
+                    (Place::On(object), Some(first)) =>
+                        result.1 == Basis::Tie(*first)
+                            && objects_by(*first, marks, at, item, links)
+                                == BTreeSet::from([object.clone()]),
+                    (Place::Shared(objects), Some(first)) =>
+                        result.1 == Basis::Tie(*first)
+                            && objects.len() > 1
+                            && objects_by(*first, marks, at, item, links) == *objects,
+                }),
+                "{}",
+                "rsfx ensures failed: (match (&result.0, item.ties.iter().find(|tie| {\n        !objects_by(**tie, marks, at, item, links).is_empty()\n    })) {\n        (Place::Outside(_), first) => first.is_none() && result.1 == Basis::Nothing,\n        (_, None) => false,\n        (Place::On(object), Some(first)) => result.1 == Basis::Tie(*first)\n            && objects_by(*first, marks, at, item, links) == BTreeSet::from([object.clone()]),\n        (Place::Shared(objects), Some(first)) => result.1 == Basis::Tie(*first)\n            && objects.len() > 1\n            && objects_by(*first, marks, at, item, links) == *objects,\n    })"
+            );
+            assert!(
+                result.0 != Place::Outside(Outside::NoMark)
+                    || marks.iter().all(|mark| !item.ties.contains(&mark.tie)),
+                "{}",
+                "rsfx ensures failed: result.0 != Place::Outside(Outside::NoMark)\n        || marks.iter().all(|mark| !item.ties.contains(&mark.tie))"
+            );
+            assert!(
+                result.0 != Place::Outside(Outside::NoObject)
+                    || marks
+                        .iter()
+                        .all(|mark| !item.ties.contains(&mark.tie) || links.has_heard(mark, at)),
+                "{}",
+                "rsfx ensures failed: result.0 != Place::Outside(Outside::NoObject)\n        || marks.iter().all(|mark| !item.ties.contains(&mark.tie) || links.has_heard(mark, at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_place_by_marks(
+        marks: &[Mark],
+        at: At,
+        item: &ObjectItem,
+        links: &Links,
+    ) -> (Place, Basis) {
+        for tie in &item.ties {
+            let mut objects = objects_by(*tie, marks, at, item, links);
+            if objects.len() > 1 {
+                return (Place::Shared(objects), Basis::Tie(*tie));
+            }
+            if let Some(object) = objects.pop_first() {
+                return (Place::On(object), Basis::Tie(*tie));
+            }
+        }
+        let mut used = marks
+            .iter()
+            .filter(|mark| item.ties.contains(&mark.tie))
+            .peekable();
+        let why = if used.peek().is_none() {
+            Outside::NoMark
+        } else if used.any(|mark| !links.has_heard(mark, at)) {
+            Outside::NotHeard
+        } else {
+            Outside::NoObject
+        };
+        (Place::Outside(why), Basis::Nothing)
+    }
+
+    /// Give a call its one place. What a person decided comes before its marks.
+    pub fn place(voucher: Voucher, item: &ObjectItem, links: &Links, moves: &MoveBook) -> Entry {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_place(voucher, item, links, moves);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                (match moves.standing(&result.call) {
+                    Some((id, to)) =>
+                        result.place == *to && result.basis == Basis::Hand(id.clone()),
+                    None => !matches!(result.basis, Basis::Hand(_)),
+                }),
+                "{}",
+                "rsfx ensures failed: (match moves.standing(&result.call) {\n        Some((id, to)) => result.place == *to && result.basis == Basis::Hand(id.clone()),\n        None => !matches!(result.basis, Basis::Hand(_)),\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_place(
+        voucher: Voucher,
+        item: &ObjectItem,
+        links: &Links,
+        moves: &MoveBook,
+    ) -> Entry {
+        let Voucher {
+            call,
+            at,
+            account,
+            cost_micros,
+            marks,
+        } = voucher;
+        let (place, basis) = match moves.standing(&call) {
+            Some((id, to)) => (to.clone(), Basis::Hand(id.clone())),
+            None => place_by_marks(&marks, at, item, links),
+        };
+        Entry {
+            call,
+            at,
+            account,
+            cost_micros,
+            place,
+            basis,
+        }
+    }
+}
+
+pub mod outcome {
+    //! The outcome side: what the history of an object comes to, read with an
+    //! outcome item.
+    //!
+    //! ```text
+    //!         recognize            settle
+    //!  Open ────────────> Recognized ────────> Settled   (final: later loss is apart)
+    //!   │ ^                  │   ^
+    //!   │ └ undone   reverse │   │ undone
+    //!   v                    v   │
+    //!  Abandoned           Reversed
+    //! ```
+    //!
+    //! An outcome is read again each time and kept nowhere. It is read as of a
+    //! moment that was heard, so what was not asked for is never read as "nothing
+    //! happened".
+    //!
+    //! Nothing here knows of costs.
+
+    use crate::item::{Condition, LossBasis, OutcomeItem, State};
+
+    use crate::object::{At, EventKind, History, ObjectId};
+
+    /// A part of a whole: `part / whole`, from 0 to 1.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Share {
+        part: u64,
+        whole: u64,
+    }
+
+    impl Share {
+        /// Nothing.
+        pub const NONE: Share = Share { part: 0, whole: 1 };
+        /// All of it.
+        pub const ALL: Share = Share { part: 1, whole: 1 };
+        /// `part` of `whole`, and no more than all of it. Nothing when `whole` is 0.
+        pub fn new(part: u64, whole: u64) -> Share {
+            #[allow(clippy::let_unit_value)]
+            let result = Self::__rsfx_body_new(part, whole);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.of(u128::from(whole)) == u128::from(part.min(whole)),
+                    "{}",
+                    "rsfx ensures failed: result.of(u128::from(whole)) == u128::from(part.min(whole))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_new(part: u64, whole: u64) -> Share {
+            if whole == 0 {
+                Share::NONE
+            } else {
+                Share {
+                    part: part.min(whole),
+                    whole,
+                }
+            }
+        }
+
+        /// This share of an amount, down to a whole number.
+        pub fn of(self, amount: u128) -> u128 {
+            assert!(
+                amount <= u128::from(u64::MAX) * 1_000_000,
+                "{}",
+                "rsfx requires failed: amount <= u128::from(u64::MAX) * 1_000_000"
+            );
+            #[cfg(debug_assertions)]
+            let __rsfx_self = self.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_of(amount);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result <= amount,
+                    "{}",
+                    "rsfx ensures failed: result <= amount"
+                );
+                assert!(
+                    __rsfx_self != Share::ALL || result == amount,
+                    "{}",
+                    "rsfx ensures failed: self != Share::ALL || result == amount"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_of(self, amount: u128) -> u128 {
+            let (part, whole) = (u128::from(self.part), u128::from(self.whole));
+            // Split, so that the product stays in range.
+            amount / whole * part + amount % whole * part / whole
+        }
+    }
+
+    /// A loss that came after the outcome was final. The outcome stays as it is, and
+    /// so does the loss, which is of the time it came: when what was taken back is
+    /// put in again, another one follows with less lost by then, and none is removed.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LateLoss {
+        /// When it came.
+        pub at: At,
+        /// The object whose work caused it, when that is known.
+        pub by: Option<ObjectId>,
+        /// All that is lost up to and with it.
+        pub lost_by_then: Share,
+    }
+
+    /// What the history of an object comes to.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Outcome {
+        /// The state.
+        pub state: State,
+        /// The moment it was read of.
+        pub as_of: At,
+        /// When it first counted as an outcome, for one that does or did until it was
+        /// reversed.
+        pub recognized_at: Option<At>,
+        /// Since when it is final, for one that is.
+        pub settled_at: Option<At>,
+        /// What part of its cost was lost by the time it was final, or until now.
+        pub loss: Share,
+        /// What was lost after it was final, in the order it came.
+        pub late: Vec<LateLoss>,
+    }
+
+    /// The moments up to `as_of` at which what `conditions` say can change, in order.
+    fn moments(history: &History, conditions: &[&Condition], as_of: At) -> Vec<At> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = as_of.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_moments(history, conditions, as_of);
+        #[cfg(debug_assertions)]
+        {
+            let as_of = __rsfx_kept0;
+            assert!(
+                result.windows(2).all(|two| two[0] <= two[1]),
+                "{}",
+                "rsfx ensures failed: result.windows(2).all(|two| two[0] <= two[1])"
+            );
+            assert!(
+                result.iter().all(|at| *at <= as_of),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|at| *at <= as_of)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_moments(history: &History, conditions: &[&Condition], as_of: At) -> Vec<At> {
+        let mut moments: Vec<At> = history
+            .events()
+            .iter()
+            .map(|event| event.at)
+            .chain(
+                conditions
+                    .iter()
+                    .flat_map(|condition| condition.turning_points(history)),
+            )
+            .filter(|at| *at <= as_of)
+            .collect();
+        moments.sort_unstable();
+        moments
+    }
+
+    /// The first moment up to `as_of` at which it counted as an outcome.
+    fn recognized_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept2 = as_of.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_recognized_at(history, item, as_of);
+        #[cfg(debug_assertions)]
+        {
+            let as_of = __rsfx_kept2;
+            assert!(
+                result.is_none_or(|at| at <= as_of && item.recognize.holds(history, at)),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|at| at <= as_of && item.recognize.holds(history, at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_recognized_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
+        let moments = moments(history, &[&item.recognize], as_of);
+        moments
+            .into_iter()
+            .find(|at| item.recognize.holds(history, *at))
+    }
+
+    /// The first moment up to `as_of` at which the outcome was final: recognized,
+    /// settled and not reversed.
+    fn settled_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept2 = as_of.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_settled_at(history, item, as_of);
+        #[cfg(debug_assertions)]
+        {
+            let as_of = __rsfx_kept2;
+            assert!(
+                result.is_none_or(|at| at <= as_of && is_final(history, item, at)),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|at| at <= as_of && is_final(history, item, at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_settled_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
+        let moments = moments(
+            history,
+            &[&item.recognize, &item.settle, &item.reverse],
+            as_of,
+        );
+        moments.into_iter().find(|at| is_final(history, item, *at))
+    }
+
+    fn is_final(history: &History, item: &OutcomeItem, at: At) -> bool {
+        item.recognize.holds(history, at)
+            && item.settle.holds(history, at)
+            && !item.reverse.holds(history, at)
+    }
+
+    /// What is lost at the moment `at`.
+    fn lost(history: &History, item: &OutcomeItem, at: At) -> Share {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept2 = at.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_lost(history, item, at);
+        #[cfg(debug_assertions)]
+        {
+            let at = __rsfx_kept2;
+            assert!(
+                !item.reverse.holds(history, at) || result == Share::ALL,
+                "{}",
+                "rsfx ensures failed: !item.reverse.holds(history, at) || result == Share::ALL"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_lost(history: &History, item: &OutcomeItem, at: At) -> Share {
+        if item.reverse.holds(history, at) {
+            return Share::ALL;
+        }
+        match item.loss {
+            LossBasis::ReversalOnly => Share::NONE,
+            LossBasis::LinesRemoved => {
+                let removed = history
+                    .until(at)
+                    .iter()
+                    .filter(|event| event.kind == EventKind::LinesRemoved)
+                    .fold(0_u64, |sum, event| sum.saturating_add(event.lines));
+                Share::new(removed, history.lines_written)
+            }
+        }
+    }
+
+    /// Read what the history of an object comes to at `now`, or at the last moment
+    /// that was heard when that is earlier.
+    pub fn read(history: &History, item: &OutcomeItem, now: At) -> Outcome {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = now.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_read(history, item, now);
+        #[cfg(debug_assertions)]
+        {
+            let now = __rsfx_kept1;
+            assert!(
+                result.as_of == history.readable_at(now),
+                "{}",
+                "rsfx ensures failed: result.as_of == history.readable_at(now)"
+            );
+            assert!(
+                (result.state == State::Settled) == result.settled_at.is_some(),
+                "{}",
+                "rsfx ensures failed: (result.state == State::Settled) == result.settled_at.is_some()"
+            );
+            assert!(
+                !matches!(result.state, State::Open | State::Abandoned)
+                    || result.recognized_at.is_none(),
+                "{}",
+                "rsfx ensures failed: !matches!(result.state, State::Open | State::Abandoned) || result.recognized_at.is_none()"
+            );
+            assert!(
+                result.settled_at.is_none()
+                    || (result.recognized_at.is_some()
+                        && result.recognized_at <= result.settled_at),
+                "{}",
+                "rsfx ensures failed: result.settled_at.is_none() || (result.recognized_at.is_some() && result.recognized_at <= result.settled_at)"
+            );
+            assert!(
+                result.late.is_empty() || result.state == State::Settled,
+                "{}",
+                "rsfx ensures failed: result.late.is_empty() || result.state == State::Settled"
+            );
+            assert!(
+                result
+                    .late
+                    .iter()
+                    .all(|late| Some(late.at) > result.settled_at),
+                "{}",
+                "rsfx ensures failed: result.late.iter().all(|late| Some(late.at) > result.settled_at)"
+            );
+            assert!(
+                result.state != State::Reversed || result.loss == Share::ALL,
+                "{}",
+                "rsfx ensures failed: result.state != State::Reversed || result.loss == Share::ALL"
+            );
+            assert!(
+                !matches!(result.state, State::Open | State::Abandoned)
+                    || result.loss == Share::NONE,
+                "{}",
+                "rsfx ensures failed: !matches!(result.state, State::Open | State::Abandoned) || result.loss == Share::NONE"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_read(history: &History, item: &OutcomeItem, now: At) -> Outcome {
+        let as_of = history.readable_at(now);
+        if let Some(settled) = settled_at(history, item, as_of) {
+            let loss = lost(history, item, settled);
+            let mut late: Vec<LateLoss> = Vec::new();
+            let mut before = loss;
+            for event in history
+                .until(as_of)
+                .iter()
+                .filter(|event| event.at > settled)
+            {
+                let lost_by_then = lost(history, item, event.at);
+                if lost_by_then != before {
+                    late.push(LateLoss {
+                        at: event.at,
+                        by: event.by.clone(),
+                        lost_by_then,
+                    });
+                    before = lost_by_then;
+                }
+            }
+            let recognized_at = recognized_at(history, item, settled);
+            return Outcome {
+                state: State::Settled,
+                as_of,
+                recognized_at,
+                settled_at: Some(settled),
+                loss,
+                late,
+            };
+        }
+        let state = if item.recognize.holds(history, as_of) {
+            if item.reverse.holds(history, as_of) {
+                State::Reversed
+            } else {
+                State::Recognized
+            }
+        } else if item.abandon.holds(history, as_of) {
+            State::Abandoned
+        } else {
+            State::Open
+        };
+        let loss = match state {
+            State::Recognized | State::Reversed => lost(history, item, as_of),
+            State::Open | State::Abandoned | State::Settled => Share::NONE,
+        };
+        let recognized_at = match state {
+            State::Recognized | State::Reversed => recognized_at(history, item, as_of),
+            State::Open | State::Abandoned | State::Settled => None,
+        };
+        Outcome {
+            state,
+            as_of,
+            recognized_at,
+            settled_at: None,
+            loss,
+            late: Vec::new(),
+        }
+    }
+
+    /// Whether an object is good, or `None` when there is nothing to judge yet.
+    pub fn judge(history: &History, judged: &Condition, good: &Condition, now: At) -> Option<bool> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept2 = now.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_judge(history, judged, good, now);
+        #[cfg(debug_assertions)]
+        {
+            let now = __rsfx_kept2;
+            assert!(
+                result.is_some() == judged.holds(history, history.readable_at(now)),
+                "{}",
+                "rsfx ensures failed: result.is_some() == judged.holds(history, history.readable_at(now))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_judge(
+        history: &History,
+        judged: &Condition,
+        good: &Condition,
+        now: At,
+    ) -> Option<bool> {
+        let as_of = history.readable_at(now);
+        judged
+            .holds(history, as_of)
+            .then(|| good.holds(history, as_of))
+    }
+}
+
+pub mod statement {
+    //! Where costs and outcomes meet: the statement, and the measures taken of it.
+    //!
+    //! ```text
+    //! entries ───┐
+    //!            ├──state──> Statement ──measure──> Figure
+    //! outcomes ──┘           object × account × state × amount, of which loss
+    //! ```
+    //!
+    //! What the money was used for (the account) and what came of it (the state) are
+    //! two columns. Neither is worked out from the other.
+    //!
+    //! # What always holds
+    //!
+    //! - Total = on objects + shared + outside.
+    //! - A loss is a part of a cost that is already in a line, never added to it.
+    //! - A loss after an outcome was final is a line of its own, with its time. It is
+    //!   the loss of that time: the line stays when what was taken back is put in
+    //!   again later, and what was lost once is not lost a second time.
+
+    use std::collections::BTreeMap;
+
+    use crate::entry::{Account, Amount, Entry, Outside, Place, total};
+
+    use crate::item::{Quantity, State, Sum};
+
+    use crate::object::{At, ObjectId};
+
+    use crate::outcome::Outcome;
+
+    /// What was used on an object for one account.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Line {
+        /// The object.
+        pub object: ObjectId,
+        /// What it was used for. `None` when that was not said.
+        pub account: Option<Account>,
+        /// What came of the object.
+        pub state: State,
+        /// What was used.
+        pub amount: Amount,
+        /// The part of `amount` that was lost, in micro-USD.
+        pub loss_micros: u128,
+    }
+
+    /// A loss of an outcome that was already final.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LateLine {
+        /// When it came.
+        pub at: At,
+        /// The object whose cost was lost.
+        pub object: ObjectId,
+        /// The object whose work caused it, when that is known.
+        pub by: Option<ObjectId>,
+        /// How much of the cost of `object` was lost then, in micro-USD.
+        pub loss_micros: u128,
+    }
+
+    /// All the costs, by what came of them.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Statement {
+        /// The state of every object, those without a cost included.
+        pub states: BTreeMap<ObjectId, State>,
+        /// What was used on objects.
+        pub lines: Vec<Line>,
+        /// What was lost after it was final.
+        pub late: Vec<LateLine>,
+        /// What was used for several objects together.
+        pub shared: Amount,
+        /// What was used for no object, by why.
+        pub outside: BTreeMap<Outside, Amount>,
+        /// All of it.
+        pub total: Amount,
+    }
+
+    impl Statement {
+        /// Whether everything that was used is in it once.
+        pub fn balances(&self) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_balances();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result
+                        || self
+                            .lines
+                            .iter()
+                            .all(|line| line.amount.calls <= self.total.calls),
+                    "{}",
+                    "rsfx ensures failed: !result || self.lines.iter().all(|line| line.amount.calls <= self.total.calls)"
+                );
+                assert!(
+                    !result || self.shared.calls <= self.total.calls,
+                    "{}",
+                    "rsfx ensures failed: !result || self.shared.calls <= self.total.calls"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_balances(&self) -> bool {
+            let on_objects = self.lines.iter().map(|line| line.amount);
+            let outside = self.outside.values().copied();
+            let sum = on_objects.chain(outside).fold(self.shared, Amount::plus);
+            sum == self.total
+        }
+    }
+
+    /// An entry is on an object that has no outcome: its history was not given.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NoOutcome(pub ObjectId);
+
+    /// Put the costs beside what came of them.
+    pub fn state(
+        entries: &[Entry],
+        outcomes: &BTreeMap<ObjectId, Outcome>,
+    ) -> Result<Statement, NoOutcome> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_state(entries, outcomes);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.as_ref().map_or(true, Statement::balances),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, Statement::balances)"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |made| made.total == total(entries)),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| made.total == total(entries))"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |made| made.states.len() == outcomes.len()),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| made.states.len() == outcomes.len())"
+            );
+            assert!(
+                result.as_ref().map_or(true, |made| {
+                    made.lines
+                        .iter()
+                        .all(|line| line.loss_micros <= line.amount.micros)
+                }),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.lines.iter().all(|line| line.loss_micros <= line.amount.micros)\n    })"
+            );
+            assert!(
+                result.is_ok()
+                    || entries.iter().any(|entry| {
+                        matches!(&entry.place, Place::On(object) if !outcomes.contains_key(object))
+                    }),
+                "{}",
+                "rsfx ensures failed: result.is_ok() || entries.iter().any(|entry| {\n        matches!(&entry.place, Place::On(object) if !outcomes.contains_key(object))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_state(
+        entries: &[Entry],
+        outcomes: &BTreeMap<ObjectId, Outcome>,
+    ) -> Result<Statement, NoOutcome> {
+        let mut on: BTreeMap<&ObjectId, BTreeMap<&Option<Account>, Amount>> = BTreeMap::new();
+        let mut shared = Amount::default();
+        let mut outside: BTreeMap<Outside, Amount> = BTreeMap::new();
+        for entry in entries {
+            let sum = match &entry.place {
+                Place::On(object) => on
+                    .entry(object)
+                    .or_default()
+                    .entry(&entry.account)
+                    .or_default(),
+                Place::Shared(_) => &mut shared,
+                Place::Outside(why) => outside.entry(*why).or_default(),
+            };
+            *sum = sum.with(entry.cost_micros);
+        }
+
+        let mut lines = Vec::new();
+        let mut late = Vec::new();
+        for (object, accounts) in on {
+            let outcome = outcomes
+                .get(object)
+                .ok_or_else(|| NoOutcome(object.clone()))?;
+            // The loss is taken of the running sum, so that the lines of an object
+            // lose exactly the share of its whole cost, with nothing lost to rounding.
+            let mut cost = 0_u128;
+            for (account, amount) in accounts {
+                let before = outcome.loss.of(cost);
+                cost += amount.micros;
+                lines.push(Line {
+                    object: object.clone(),
+                    account: account.clone(),
+                    state: outcome.state,
+                    amount,
+                    loss_micros: outcome.loss.of(cost) - before,
+                });
+            }
+            let mut lost = outcome.loss.of(cost);
+            for loss in &outcome.late {
+                let by_then = loss.lost_by_then.of(cost);
+                if by_then > lost {
+                    late.push(LateLine {
+                        at: loss.at,
+                        object: object.clone(),
+                        by: loss.by.clone(),
+                        loss_micros: by_then - lost,
+                    });
+                    lost = by_then;
+                }
+            }
+        }
+        Ok(Statement {
+            states: outcomes
+                .iter()
+                .map(|(id, outcome)| (id.clone(), outcome.state))
+                .collect(),
+            lines,
+            late,
+            shared,
+            outside,
+            total: total(entries),
+        })
+    }
+
+    /// One quantity over another. Dividing them is up to the reader, who also sees
+    /// what they leave out.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Figure {
+        /// What is divided: micro-USD, or a count.
+        pub over: u128,
+        /// What `over` is.
+        pub over_is: Sum,
+        /// What it is divided by.
+        pub under: u128,
+        /// What `under` is.
+        pub under_is: Sum,
+        /// How many calls of the objects it is over have no cost.
+        pub unpriced_calls: u64,
+        /// How many of the objects it is over have no call at all.
+        pub objects_without_calls: u64,
+    }
+
+    /// A quantity of a statement.
+    fn quantity(statement: &Statement, what: &Quantity) -> u128 {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_quantity(statement, what);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                what.sum == Sum::Count || result <= statement.total.micros,
+                "{}",
+                "rsfx ensures failed: what.sum == Sum::Count || result <= statement.total.micros"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_quantity(statement: &Statement, what: &Quantity) -> u128 {
+        let lines = || {
+            statement
+                .lines
+                .iter()
+                .filter(|line| what.states.contains(&line.state))
+        };
+        match what.sum {
+            Sum::Cost => lines().map(|line| line.amount.micros).sum(),
+            Sum::Kept => lines()
+                .map(|line| line.amount.micros - line.loss_micros)
+                .sum(),
+            Sum::Count => statement
+                .states
+                .values()
+                .filter(|state| what.states.contains(state))
+                .count() as u128,
+        }
+    }
+
+    /// Take a ratio of a statement.
+    pub fn measure(statement: &Statement, over: &Quantity, under: &Quantity) -> Figure {
+        assert!(
+            statement.balances(),
+            "{}",
+            "rsfx requires failed: statement.balances()"
+        );
+        assert!(
+            statement
+                .lines
+                .iter()
+                .all(|line| line.loss_micros <= line.amount.micros),
+            "{}",
+            "rsfx requires failed: statement.lines.iter().all(|line| line.loss_micros <= line.amount.micros)"
+        );
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_measure(statement, over, under);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.over_is == over.sum && result.under_is == under.sum,
+                "{}",
+                "rsfx ensures failed: result.over_is == over.sum && result.under_is == under.sum"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_measure(statement: &Statement, over: &Quantity, under: &Quantity) -> Figure {
+        let is_in = |state: &State| over.states.contains(state) || under.states.contains(state);
+        let unpriced_calls = statement
+            .lines
+            .iter()
+            .filter(|line| is_in(&line.state))
+            .map(|line| line.amount.unpriced)
+            .sum();
+        let objects_without_calls = statement
+            .states
+            .iter()
+            .filter(|(id, state)| {
+                is_in(state) && !statement.lines.iter().any(|line| line.object == **id)
+            })
+            .count() as u64;
+        Figure {
+            over: quantity(statement, over),
+            over_is: over.sum,
+            under: quantity(statement, under),
+            under_is: under.sum,
+            unpriced_calls,
+            objects_without_calls,
+        }
+    }
+}
+
+pub mod fact {
+    //! What was taken in from the outside: facts, each a value with a key, kept in
+    //! a [`FactBook`] that is only added to.
+    //!
+    //! ```text
+    //! git, GitHub, ledger ──> Intake ──take──> FactBook ──as_of──> what was known then
+    //!                                 New | Same | Version | Conflict
+    //! ```
+    //!
+    //! Everything after this is worked out from the book. Nothing asks the outside
+    //! again, so the same book gives the same numbers.
+    //!
+    //! A fact has a part that is fixed and a part that can change at its source. A
+    //! new value of what can change is a new version beside the old one. Another
+    //! value of what is fixed is a conflict: it is not taken in, and it is reported.
+
+    use std::collections::BTreeMap;
+
+    use crate::entry::{Account, CallId, Mark};
+
+    use crate::item::LineId;
+
+    use crate::object::At;
+
+    use crate::price::TokenCounts;
+
+    /// What came of a pull request so far.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum PullEnd {
+        /// It is open.
+        Open,
+        /// It was merged.
+        Merged {
+            /// When.
+            at: At,
+            /// The commit it is on the default branch.
+            commit: String,
+        },
+        /// It was closed without a merge.
+        Closed {
+            /// When.
+            at: At,
+        },
+    }
+
+    /// What a rebase leaves of a commit while its hash changes. It is there to tell
+    /// that two commits are one, and nothing is read out of the subject.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct Authored {
+        /// When its author made it.
+        pub at: At,
+        /// The first line of its message.
+        pub subject: String,
+    }
+
+    /// Something that is so outside, as its source told it. What it means for an
+    /// outcome is not said here.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Fact {
+        /// A commit of the default branch. All of it is fixed. What its author made
+        /// can become known.
+        Commit {
+            /// The repository.
+            repo: String,
+            /// Its full hash.
+            hash: String,
+            /// When it was made.
+            at: At,
+            /// How many lines it wrote.
+            lines_written: u64,
+            /// What its author made. `None` when that was not asked for.
+            authored: Option<Authored>,
+        },
+        /// A commit removed lines another one had written. All of it is fixed.
+        LinesRemoved {
+            /// The repository.
+            repo: String,
+            /// The commit that removed them.
+            by: String,
+            /// The commit that had written them.
+            of: String,
+            /// How many.
+            lines: u64,
+        },
+        /// A commit says it takes another one back. All of it is fixed.
+        Reverted {
+            /// The repository.
+            repo: String,
+            /// The commit that says so.
+            by: String,
+            /// The commit it takes back.
+            of: String,
+        },
+        /// A run of checks that ended with a verdict. All of it is fixed.
+        Checked {
+            /// The repository.
+            repo: String,
+            /// The run.
+            run: u64,
+            /// Which attempt of it, from 1.
+            attempt: u32,
+            /// The branch it was of.
+            branch: String,
+            /// The commit it was of.
+            commit: String,
+            /// When it began.
+            at: At,
+            /// Whether it passed.
+            passed: bool,
+        },
+        /// A pull request. When it was opened is fixed.
+        Pull {
+            /// The repository.
+            repo: String,
+            /// Its number.
+            number: u64,
+            /// When it was opened.
+            opened_at: At,
+            /// When its source last changed it.
+            updated_at: At,
+            /// Its branch.
+            branch: String,
+            /// Its commits, by full hash.
+            commits: Vec<String>,
+            /// What the authors of its commits made, by full hash. A commit it was
+            /// not asked for is not there.
+            authored: BTreeMap<String, Authored>,
+            /// The issues it closes.
+            closes: Vec<u64>,
+            /// What came of it.
+            end: PullEnd,
+        },
+        /// A call. Its account, its marks and its amounts can change, the rest is
+        /// fixed. Tokens that were not known can become known.
+        Call {
+            /// Its id.
+            call: CallId,
+            /// When it was made.
+            at: At,
+            /// The session it was made in.
+            session: String,
+            /// The model.
+            model: String,
+            /// Its tokens, when they are known.
+            tokens: Option<TokenCounts>,
+            /// Its amounts in micro-USD, by the line its source gives them on. A line
+            /// that gives none is not there.
+            lines: BTreeMap<LineId, u64>,
+            /// What it was used for, if that was said.
+            account: Option<Account>,
+            /// What it says of the work it was for.
+            marks: Vec<Mark>,
+        },
+        /// A commit was made in a session. The time can become a better one.
+        SessionCommit {
+            /// The session.
+            session: String,
+            /// The hash, as it was given: most often a short one.
+            commit: String,
+            /// When.
+            at: At,
+        },
+    }
+
+    /// What a fact is about. Two facts with one key speak of the same thing.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum FactKey {
+        /// A commit: its repository and hash.
+        Commit(String, String),
+        /// Lines removed: the repository, by which commit and of which.
+        LinesRemoved(String, String, String),
+        /// A commit taken back: the repository, by which commit and which.
+        Reverted(String, String, String),
+        /// An attempt of a run: its repository, the run and the attempt.
+        Checked(String, u64, u32),
+        /// A pull request: its repository and number.
+        Pull(String, u64),
+        /// A call.
+        Call(CallId),
+        /// A commit of a session.
+        SessionCommit(String, String),
+    }
+
+    impl Fact {
+        /// What it is about.
+        pub fn key(&self) -> FactKey {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_key();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    matches!(self, Fact::Call { .. }) == matches!(result, FactKey::Call(_)),
+                    "{}",
+                    "rsfx ensures failed: matches!(self, Fact::Call { .. }) == matches!(result, FactKey::Call(_))"
+                );
+                assert!(
+                    matches!(self, Fact::Pull { .. }) == matches!(result, FactKey::Pull(_, _)),
+                    "{}",
+                    "rsfx ensures failed: matches!(self, Fact::Pull { .. }) == matches!(result, FactKey::Pull(_, _))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_key(&self) -> FactKey {
+            match self {
+                Fact::Commit { repo, hash, .. } => FactKey::Commit(repo.clone(), hash.clone()),
+                Fact::LinesRemoved { repo, by, of, .. } => {
+                    FactKey::LinesRemoved(repo.clone(), by.clone(), of.clone())
+                }
+                Fact::Reverted { repo, by, of } => {
+                    FactKey::Reverted(repo.clone(), by.clone(), of.clone())
+                }
+                Fact::Checked {
+                    repo, run, attempt, ..
+                } => FactKey::Checked(repo.clone(), *run, *attempt),
+                Fact::Pull { repo, number, .. } => FactKey::Pull(repo.clone(), *number),
+                Fact::Call { call, .. } => FactKey::Call(call.clone()),
+                Fact::SessionCommit {
+                    session, commit, ..
+                } => FactKey::SessionCommit(session.clone(), commit.clone()),
+            }
+        }
+
+        /// Whether `told` can be a later value of this fact: what is fixed in it is
+        /// the same.
+        pub fn can_become(&self, told: &Fact) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_can_become(told);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result || self.key() == told.key(),
+                    "{}",
+                    "rsfx ensures failed: !result || self.key() == told.key()"
+                );
+                assert!(
+                    self != told || result,
+                    "{}",
+                    "rsfx ensures failed: self != told || result"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_can_become(&self, told: &Fact) -> bool {
+            match (self, told) {
+                (
+                    Fact::Commit {
+                        repo,
+                        hash,
+                        at,
+                        lines_written,
+                        authored,
+                    },
+                    Fact::Commit {
+                        repo: repo_told,
+                        hash: hash_told,
+                        at: at_told,
+                        lines_written: lines_told,
+                        authored: authored_told,
+                    },
+                ) => {
+                    (repo, hash, at, lines_written) == (repo_told, hash_told, at_told, lines_told)
+                        && (authored.is_none() || authored == authored_told)
+                }
+                (
+                    Fact::Pull {
+                        repo,
+                        number,
+                        opened_at,
+                        ..
+                    },
+                    Fact::Pull {
+                        repo: repo_told,
+                        number: number_told,
+                        opened_at: opened_told,
+                        ..
+                    },
+                ) => (repo, number, opened_at) == (repo_told, number_told, opened_told),
+                (
+                    Fact::Call {
+                        call,
+                        at,
+                        session,
+                        model,
+                        tokens,
+                        ..
+                    },
+                    Fact::Call {
+                        call: call_told,
+                        at: at_told,
+                        session: session_told,
+                        model: model_told,
+                        tokens: tokens_told,
+                        ..
+                    },
+                ) => {
+                    (call, at, session, model) == (call_told, at_told, session_told, model_told)
+                        && (tokens.is_none() || tokens == tokens_told)
+                }
+                (Fact::SessionCommit { .. }, Fact::SessionCommit { .. }) => {
+                    self.key() == told.key()
+                }
+                _ => self == told,
+            }
+        }
+    }
+
+    /// What came of an attempt of a run of checks.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RunEnd {
+        /// It has not ended.
+        NotYet,
+        /// It ended and says nothing of the code: it was skipped, say, or cancelled.
+        NoVerdict,
+        /// It ended, and passed or not.
+        Verdict(bool),
+    }
+
+    /// An attempt of a run of checks as its source tells it, ended or not.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Run {
+        /// The repository.
+        pub repo: String,
+        /// The run.
+        pub run: u64,
+        /// Which attempt of it, from 1.
+        pub attempt: u32,
+        /// The branch it was of.
+        pub branch: String,
+        /// The commit it was of.
+        pub commit: String,
+        /// When it began.
+        pub at: At,
+        /// What came of it.
+        pub end: RunEnd,
+    }
+
+    /// The commit a run was of, on its branch.
+    fn commit_of(run: &Run) -> (&str, &str, &str) {
+        (run.repo.as_str(), run.branch.as_str(), run.commit.as_str())
+    }
+
+    /// When the checks of each commit began, on each branch.
+    fn begun(runs: &[Run]) -> BTreeMap<(&str, &str, &str), At> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_begun(runs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                runs.iter()
+                    .all(|run| result.get(&commit_of(run)).is_some_and(|at| *at <= run.at)),
+                "{}",
+                "rsfx ensures failed: runs.iter().all(|run| result.get(&commit_of(run)).is_some_and(|at| *at <= run.at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_begun(runs: &[Run]) -> BTreeMap<(&str, &str, &str), At> {
+        let mut begun: BTreeMap<(&str, &str, &str), At> = BTreeMap::new();
+        for run in runs {
+            let first = begun.entry(commit_of(run)).or_insert(run.at);
+            *first = run.at.min(*first);
+        }
+        begun
+    }
+
+    /// The verdicts that can be taken in of `runs`, which are all that were asked for.
+    ///
+    /// Which checks of a branch were the first to end must not decide which count as
+    /// its first ones. So while a run has not ended, nothing is taken of its commit
+    /// on that branch, nor of one whose checks began at the same time or later. Those
+    /// are to be asked for again. Only a first attempt is waited for: when there is a
+    /// second one, the first has ended.
+    pub fn checks_to_take(runs: &[Run]) -> Vec<Fact> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_checks_to_take(runs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.len() <= runs.len(),
+                "{}",
+                "rsfx ensures failed: result.len() <= runs.len()"
+            );
+            assert!(
+                result.iter().all(|fact| match fact {
+                    Fact::Checked {
+                        repo,
+                        branch,
+                        commit,
+                        ..
+                    } => !runs.iter().any(|run| {
+                        run.attempt == 1
+                            && run.end == RunEnd::NotYet
+                            && commit_of(run) == (repo.as_str(), branch.as_str(), commit.as_str())
+                    }),
+                    _ => false,
+                }),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|fact| match fact {\n        Fact::Checked { repo, branch, commit, .. } => !runs.iter().any(|run| {\n            run.attempt == 1\n                && run.end == RunEnd::NotYet\n                && commit_of(run) == (repo.as_str(), branch.as_str(), commit.as_str())\n        }),\n        _ => false,\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_checks_to_take(runs: &[Run]) -> Vec<Fact> {
+        let begun = begun(runs);
+        let begun_at = |run: &Run| begun.get(&commit_of(run)).copied().unwrap_or(run.at);
+        // Of each branch, since when it is waited for.
+        let mut waits: BTreeMap<(&str, &str), At> = BTreeMap::new();
+        for run in runs
+            .iter()
+            .filter(|run| run.attempt == 1 && run.end == RunEnd::NotYet)
+        {
+            let since = begun_at(run);
+            let first = waits
+                .entry((run.repo.as_str(), run.branch.as_str()))
+                .or_insert(since);
+            *first = since.min(*first);
+        }
+        let mut taken = Vec::new();
+        for run in runs {
+            let RunEnd::Verdict(passed) = run.end else {
+                continue;
+            };
+            let waited_for = waits.get(&(run.repo.as_str(), run.branch.as_str()));
+            if waited_for.is_some_and(|since| *since <= begun_at(run)) {
+                continue;
+            }
+            taken.push(Fact::Checked {
+                repo: run.repo.clone(),
+                run: run.run,
+                attempt: run.attempt,
+                branch: run.branch.clone(),
+                commit: run.commit.clone(),
+                at: run.at,
+                passed,
+            });
+        }
+        taken
+    }
+
+    /// What is asked for at once, and heard up to a moment as a whole.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Stream {
+        /// The commits of the default branch of a repository, and what they did to
+        /// the lines of others.
+        Commits(String),
+        /// The pull requests of a repository.
+        Pulls(String),
+        /// The checks of a repository.
+        Checks(String),
+        /// The calls and the commits of the sessions.
+        Ledger,
+    }
+
+    /// One time a stream was asked, and all of its answer. An answer that broke off
+    /// is no intake.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Intake {
+        /// What was asked for.
+        pub stream: Stream,
+        /// When it was asked.
+        pub heard_at: At,
+        /// The answer.
+        pub facts: Vec<Fact>,
+    }
+
+    /// What a fact is to a book.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Heard {
+        /// Nothing is held of what it is about.
+        New,
+        /// It is what is held.
+        Same,
+        /// It is a new value of what is held.
+        Version,
+        /// It says something else of what is fixed.
+        Conflict,
+    }
+
+    /// A fact that was not taken in, beside the one that is held.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Conflict {
+        /// The one that is held.
+        pub held: Fact,
+        /// The one that was told.
+        pub told: Fact,
+    }
+
+    /// What came of an intake.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Taken {
+        /// The intake with only what it added: to take this in again comes to the
+        /// same book.
+        pub added: Intake,
+        /// How many facts were new.
+        pub new: usize,
+        /// How many were a new value of one that was held.
+        pub versions: usize,
+        /// How many were held already.
+        pub same: usize,
+        /// Those that were not taken in.
+        pub conflicts: Vec<Conflict>,
+    }
+
+    /// A value of a fact, and when it was heard.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Version {
+        heard_at: At,
+        fact: Fact,
+    }
+
+    /// Every fact that was taken in, with all its versions. Nothing is changed in it
+    /// or taken out of it.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct FactBook {
+        held: BTreeMap<FactKey, Vec<Version>>,
+        /// When each stream was asked, the earliest first.
+        heard: BTreeMap<Stream, Vec<At>>,
+    }
+
+    impl FactBook {
+        /// The value in use of what `key` is about: the last one that was heard.
+        pub fn get(&self, key: &FactKey) -> Option<&Fact> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_get(key);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|fact| fact.key() == *key),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|fact| fact.key() == *key)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_get(&self, key: &FactKey) -> Option<&Fact> {
+            self.held
+                .get(key)
+                .and_then(|versions| versions.last())
+                .map(|version| &version.fact)
+        }
+
+        /// The values in use, in the order of their keys.
+        pub fn facts(&self) -> impl Iterator<Item = &Fact> {
+            assert!(
+                self.held.values().all(|versions| !versions.is_empty()),
+                "{}",
+                "rsfx requires failed: self.held.values().all(|versions| !versions.is_empty())"
+            );
+            self.held
+                .values()
+                .filter_map(|versions| versions.last())
+                .map(|version| &version.fact)
+        }
+
+        /// Up to when a stream was heard. `None` when it was never asked, which is
+        /// not the same as it having nothing.
+        pub fn heard_until(&self, stream: &Stream) -> Option<At> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_heard_until(stream);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|last| {
+                        self.heard
+                            .get(stream)
+                            .into_iter()
+                            .flatten()
+                            .all(|asked| *asked <= last)
+                    }),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|last| {\n            self.heard.get(stream).into_iter().flatten().all(|asked| *asked <= last)\n        })"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_heard_until(&self, stream: &Stream) -> Option<At> {
+            self.heard
+                .get(stream)
+                .and_then(|asked| asked.last())
+                .copied()
+        }
+
+        /// What a fact is to this book. The one place that says so.
+        pub fn receives(&self, told: &Fact) -> Heard {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_receives(told);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    (result == Heard::New) == self.get(&told.key()).is_none(),
+                    "{}",
+                    "rsfx ensures failed: (result == Heard::New) == self.get(&told.key()).is_none()"
+                );
+                assert!(
+                    (result == Heard::Same) == (self.get(&told.key()) == Some(told)),
+                    "{}",
+                    "rsfx ensures failed: (result == Heard::Same) == (self.get(&told.key()) == Some(told))"
+                );
+                assert!(
+                    (result == Heard::Conflict)
+                        == self
+                            .get(&told.key())
+                            .is_some_and(|held| !held.can_become(told)),
+                    "{}",
+                    "rsfx ensures failed: (result == Heard::Conflict)\n            == self.get(&told.key()).is_some_and(|held| !held.can_become(told))"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_receives(&self, told: &Fact) -> Heard {
+            match self.get(&told.key()) {
+                None => Heard::New,
+                Some(held) if held == told => Heard::Same,
+                Some(held) if held.can_become(told) => Heard::Version,
+                Some(_) => Heard::Conflict,
+            }
+        }
+
+        /// Take an answer in.
+        pub fn take(&mut self, intake: Intake) -> Taken {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_take(intake);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    self.heard_until(&result.added.stream) >= Some(result.added.heard_at),
+                    "{}",
+                    "rsfx ensures failed: self.heard_until(&result.added.stream) >= Some(result.added.heard_at)"
+                );
+                assert!(
+                    result.added.facts.len() == result.new + result.versions,
+                    "{}",
+                    "rsfx ensures failed: result.added.facts.len() == result.new + result.versions"
+                );
+                assert!(
+                    result
+                        .added
+                        .facts
+                        .iter()
+                        .all(|fact| self.get(&fact.key()).is_some()),
+                    "{}",
+                    "rsfx ensures failed: result.added.facts.iter().all(|fact| self.get(&fact.key()).is_some())"
+                );
+                assert!(
+                    result
+                        .conflicts
+                        .iter()
+                        .all(|conflict| conflict.held.key() == conflict.told.key()),
+                    "{}",
+                    "rsfx ensures failed: result.conflicts.iter().all(|conflict| conflict.held.key() == conflict.told.key())"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_take(&mut self, intake: Intake) -> Taken {
+            let Intake {
+                stream,
+                heard_at,
+                facts,
+            } = intake;
+            let mut taken = Taken {
+                added: Intake {
+                    stream: stream.clone(),
+                    heard_at,
+                    facts: Vec::new(),
+                },
+                new: 0,
+                versions: 0,
+                same: 0,
+                conflicts: Vec::new(),
+            };
+            for told in facts {
+                match self.receives(&told) {
+                    Heard::New => taken.new += 1,
+                    Heard::Version => taken.versions += 1,
+                    Heard::Same => {
+                        taken.same += 1;
+                        continue;
+                    }
+                    Heard::Conflict => {
+                        if let Some(held) = self.get(&told.key()).cloned() {
+                            taken.conflicts.push(Conflict { held, told });
+                        }
+                        continue;
+                    }
+                }
+                let versions = self.held.entry(told.key()).or_default();
+                versions.push(Version {
+                    heard_at,
+                    fact: told.clone(),
+                });
+                taken.added.facts.push(told);
+            }
+            let asked = self.heard.entry(stream).or_default();
+            asked.insert(
+                asked.partition_point(|before| *before <= heard_at),
+                heard_at,
+            );
+            taken
+        }
+
+        /// The book as it was at `moment`: only what was heard up to then. Before a
+        /// stream was first asked, nothing of it was known, however old it is.
+        pub fn as_of(&self, moment: At) -> FactBook {
+            #[cfg(debug_assertions)]
+            let __rsfx_kept0 = moment.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_as_of(moment);
+            #[cfg(debug_assertions)]
+            {
+                let moment = __rsfx_kept0;
+                assert!(
+                    result
+                        .heard
+                        .values()
+                        .flatten()
+                        .all(|asked| *asked <= moment),
+                    "{}",
+                    "rsfx ensures failed: result.heard.values().flatten().all(|asked| *asked <= moment)"
+                );
+                assert!(
+                    result
+                        .held
+                        .values()
+                        .flatten()
+                        .all(|version| version.heard_at <= moment),
+                    "{}",
+                    "rsfx ensures failed: result.held.values().flatten().all(|version| version.heard_at <= moment)"
+                );
+                assert!(
+                    result.held.values().all(|versions| !versions.is_empty()),
+                    "{}",
+                    "rsfx ensures failed: result.held.values().all(|versions| !versions.is_empty())"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_as_of(&self, moment: At) -> FactBook {
+            let mut held = BTreeMap::new();
+            for (key, versions) in &self.held {
+                let until: Vec<Version> = versions
+                    .iter()
+                    .filter(|version| version.heard_at <= moment)
+                    .cloned()
+                    .collect();
+                if !until.is_empty() {
+                    held.insert(key.clone(), until);
+                }
+            }
+            let mut heard = BTreeMap::new();
+            for (stream, asked) in &self.heard {
+                let until: Vec<At> = asked
+                    .iter()
+                    .filter(|asked| **asked <= moment)
+                    .copied()
+                    .collect();
+                if !until.is_empty() {
+                    heard.insert(stream.clone(), until);
+                }
+            }
+            FactBook { held, heard }
+        }
+    }
+}
+
+pub mod valuation {
+    //! What a call costs, by a registered valuation.
+    //!
+    //! ```text
+    //! lines of a call (reported, list price, …) ──┐
+    //!                                             ├──value──> cost of each call
+    //! charges (a fee for a period) ───────────────┘           + what is settled apart
+    //! ```
+    //!
+    //! A call can have an amount on several lines, each with its own basis. They are
+    //! never mixed: a valuation reads one line, and a call with nothing on it has no
+    //! cost there, whatever the other lines say.
+    //!
+    //! - [`Valuation::Priced`]: the amounts of a line as they are. With list prices it
+    //!   says how the work did, whatever was paid.
+    //! - [`Valuation::Apportioned`]: what was charged for a period, given to the calls
+    //!   of that period by their amounts on a line. All of it adds up to the charges.
+    //! - [`Valuation::Apart`]: a call costs nothing, and the charges are settled in one
+    //!   sum beside the calls.
+
+    use std::collections::BTreeMap;
+
+    use crate::item::{LineId, Valuation};
+
+    use crate::object::At;
+
+    /// A call as it is valued.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Priced {
+        /// When it was made.
+        pub at: At,
+        /// Its model.
+        pub model: String,
+        /// Its amounts in micro-USD, by line. A line that gives none is not there.
+        pub lines: BTreeMap<LineId, u64>,
+    }
+
+    /// What was charged for a period, whatever was used in it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Charge {
+        /// The first moment it is for.
+        pub from: At,
+        /// The first moment it is no longer for.
+        pub until: At,
+        /// How the names of the models it is for begin. Empty for every model.
+        pub models: Vec<String>,
+        /// How much, in micro-USD.
+        pub micros: u64,
+    }
+
+    impl Charge {
+        /// Whether it is for this call.
+        pub fn covers(&self, call: &Priced) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_covers(call);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result || (self.from <= call.at && call.at < self.until),
+                    "{}",
+                    "rsfx ensures failed: !result || (self.from <= call.at && call.at < self.until)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_covers(&self, call: &Priced) -> bool {
+            self.from <= call.at
+                && call.at < self.until
+                && (self.models.is_empty()
+                    || self
+                        .models
+                        .iter()
+                        .any(|model| call.model.starts_with(model.as_str())))
+        }
+    }
+
+    /// What the calls cost.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Valued {
+        /// The cost of each call in micro-USD, in their order. `None` where the
+        /// valuation gives none, which is not `0`.
+        pub costs: Vec<Option<u64>>,
+        /// What was charged and is on no call, in micro-USD.
+        pub apart: u128,
+    }
+
+    /// All the charges together.
+    fn charged(charges: &[Charge]) -> u128 {
+        charges.iter().map(|charge| u128::from(charge.micros)).sum()
+    }
+
+    /// `part / whole` of `micros`, down to a whole number.
+    fn share(micros: u64, part: u128, whole: u128) -> u64 {
+        assert!(
+            part <= whole && whole > 0,
+            "{}",
+            "rsfx requires failed: part <= whole && whole > 0"
+        );
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_share(micros, part, whole);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result <= micros,
+                "{}",
+                "rsfx ensures failed: result <= micros"
+            );
+            assert!(
+                part != whole || result == micros,
+                "{}",
+                "rsfx ensures failed: part != whole || result == micros"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_share(micros: u64, part: u128, whole: u128) -> u64 {
+        // Make the parts small enough for the product.
+        let shift = 64_u32.saturating_sub(whole.leading_zeros());
+        let (part, whole) = (part >> shift, whole >> shift);
+        u64::try_from(u128::from(micros) * part / whole).unwrap_or(micros)
+    }
+
+    /// Say what each call costs.
+    pub fn value(calls: &[Priced], charges: &[Charge], by: &Valuation) -> Valued {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_value(calls, charges, by);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.costs.len() == calls.len(),
+                "{}",
+                "rsfx ensures failed: result.costs.len() == calls.len()"
+            );
+            assert!(
+                (match by {
+                    Valuation::Priced(line) =>
+                        result.apart == 0
+                            && calls
+                                .iter()
+                                .zip(&result.costs)
+                                .all(|(call, cost)| call.lines.get(line) == cost.as_ref()),
+                    Valuation::Apportioned(_) =>
+                        charged(charges)
+                            == result.apart
+                                + result
+                                    .costs
+                                    .iter()
+                                    .flatten()
+                                    .map(|cost| u128::from(*cost))
+                                    .sum::<u128>(),
+                    Valuation::Apart =>
+                        result.apart == charged(charges)
+                            && result.costs.iter().all(|cost| *cost == Some(0)),
+                }),
+                "{}",
+                "rsfx ensures failed: (match by {\n        Valuation::Priced(line) => result.apart == 0\n            && calls.iter().zip(&result.costs).all(|(call, cost)| call.lines.get(line) == cost.as_ref()),\n        Valuation::Apportioned(_) => charged(charges)\n            == result.apart + result.costs.iter().flatten().map(|cost| u128::from(*cost)).sum::<u128>(),\n        Valuation::Apart => result.apart == charged(charges)\n            && result.costs.iter().all(|cost| *cost == Some(0)),\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_value(calls: &[Priced], charges: &[Charge], by: &Valuation) -> Valued {
+        match by {
+            Valuation::Priced(line) => Valued {
+                costs: calls
+                    .iter()
+                    .map(|call| call.lines.get(line).copied())
+                    .collect(),
+                apart: 0,
+            },
+            Valuation::Apart => Valued {
+                costs: vec![Some(0); calls.len()],
+                apart: charged(charges),
+            },
+            Valuation::Apportioned(line) => {
+                let mut costs: Vec<Option<u64>> = vec![None; calls.len()];
+                let mut apart = 0_u128;
+                for charge in charges {
+                    let weight = |call: &Priced| {
+                        call.lines
+                            .get(line)
+                            .filter(|_| charge.covers(call))
+                            .copied()
+                            .map(u128::from)
+                    };
+                    let whole: u128 = calls.iter().filter_map(|call| weight(call)).sum();
+                    if whole == 0 {
+                        apart += u128::from(charge.micros);
+                        continue;
+                    }
+                    // Each gets what the running sum grew by, so nothing is lost to
+                    // rounding.
+                    let mut sum = 0_u128;
+                    for (call, cost) in calls.iter().zip(&mut costs) {
+                        let Some(weight) = weight(call) else { continue };
+                        let before = share(charge.micros, sum, whole);
+                        sum += weight;
+                        let given = share(charge.micros, sum, whole) - before;
+                        match cost.unwrap_or(0).checked_add(given) {
+                            Some(all) => *cost = Some(all),
+                            None => apart += u128::from(given),
+                        }
+                    }
+                }
+                Valued { costs, apart }
+            }
+        }
+    }
+}
+
+pub mod gather {
+    //! From facts to what the accounting reads: the calls with their marks, the
+    //! objects the marks lead to, and what happened to each object.
+    //!
+    //! ```text
+    //! FactBook ──┬──> vouchers   every call, priced, with its marks
+    //!            ├──> links      mark ──> objects
+    //!            └──> histories  object ──> events
+    //! ```
+    //!
+    //! It says which fact is about which object, and nothing of what counts.
+    //!
+    //! # Whose a commit is, and since when
+    //!
+    //! - A call for a commit is for every pull request that has it.
+    //! - What a commit did (the lines it wrote or removed, what it took back) is of
+    //!   the pull request that put it on the default branch first. It happened when
+    //!   that was merged, or when the commit was made if that is later: a commit can
+    //!   be much older than the merge. One that no pull request put there happened
+    //!   when it was made.
+    //! - A rebase gives a commit a new hash. When a pull request was merged by one,
+    //!   its commits are found on the default branch by when their author made them
+    //!   and by their subject. Where these are not known, or are not the same, they
+    //!   are not tied.
+    //!
+    //! # What was taken back
+    //!
+    //! - What a pull request does to its own lines and commits is no loss of it.
+    //! - To take something back removes its lines too. That is one loss and not two:
+    //!   it is the event [`EventKind::Reverted`] alone, so nothing of it is left once
+    //!   it is put in again before the outcome was final.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::entry::{Links, Mark, Span, Voucher};
+
+    use crate::fact::{Authored, Fact, FactBook, PullEnd, Stream};
+
+    use crate::item::{Definition, Measure, Tie, Valuation};
+
+    use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
+
+    use crate::valuation::{Charge, Priced, value};
+
+    /// What the accounting reads.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Gathered {
+        /// Every call.
+        pub vouchers: Vec<Voucher>,
+        /// Where marks lead.
+        pub links: Links,
+        /// What happened to every object.
+        pub histories: Histories,
+        /// What was charged and is on no call, in micro-USD.
+        pub apart: u128,
+    }
+
+    /// How the calls are valued: the valuation, and what it reads beside the facts.
+    #[derive(Debug, Clone)]
+    pub struct Terms<'a> {
+        /// The valuation.
+        pub by: &'a Valuation,
+        /// What was charged for periods.
+        pub charges: &'a [Charge],
+    }
+
+    /// There are no facts yet to gather objects of this unit from.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct NotGathered(pub Unit);
+
+    /// Something an item speaks of that no fact tells of. Read with it, an object
+    /// could stay open for ever.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NoSource {
+        /// No objects of this unit are gathered.
+        Unit(Unit),
+        /// No fact says that this happened.
+        Event(EventKind),
+    }
+
+    /// Whether there are facts to gather objects of this unit from.
+    fn is_gathered(unit: Unit) -> bool {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = unit.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_is_gathered(unit);
+        #[cfg(debug_assertions)]
+        {
+            let unit = __rsfx_kept0;
+            assert!(
+                result == (unit == Unit::PullRequest),
+                "{}",
+                "rsfx ensures failed: result == (unit == Unit::PullRequest)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_is_gathered(unit: Unit) -> bool {
+        match unit {
+            Unit::PullRequest => true,
+            Unit::Issue | Unit::Commit | Unit::Release => false,
+        }
+    }
+
+    /// Whether some fact says that this happened to an object.
+    fn is_told(kind: EventKind) -> bool {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = kind.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_is_told(kind);
+        #[cfg(debug_assertions)]
+        {
+            let kind = __rsfx_kept0;
+            assert!(
+                result != matches!(kind, EventKind::Reopened | EventKind::Released),
+                "{}",
+                "rsfx ensures failed: result != matches!(kind, EventKind::Reopened | EventKind::Released)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_is_told(kind: EventKind) -> bool {
+        match kind {
+            EventKind::Opened
+            | EventKind::Merged
+            | EventKind::Closed
+            | EventKind::ChecksPassed
+            | EventKind::ChecksFailed
+            | EventKind::Reverted
+            | EventKind::Restored
+            | EventKind::LinesRemoved => true,
+            EventKind::Reopened | EventKind::Released => false,
+        }
+    }
+
+    /// The first thing an item speaks of that no fact tells of, if there is one.
+    pub fn without_source(definition: &Definition) -> Option<NoSource> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_without_source(definition);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|what| match what {
+                    NoSource::Unit(unit) => !is_gathered(unit),
+                    NoSource::Event(kind) => !is_told(kind),
+                }),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|what| match what {\n        NoSource::Unit(unit) => !is_gathered(unit),\n        NoSource::Event(kind) => !is_told(kind),\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_without_source(definition: &Definition) -> Option<NoSource> {
+        let conditions = match definition {
+            Definition::Object(item) => {
+                return (!is_gathered(item.unit)).then_some(NoSource::Unit(item.unit));
+            }
+            Definition::Outcome(item) => {
+                vec![&item.recognize, &item.settle, &item.reverse, &item.abandon]
+            }
+            Definition::Measure(item) => match &item.measure {
+                Measure::Ratio { .. } => Vec::new(),
+                Measure::Verdict { judged, good } => vec![judged, good],
+            },
+            Definition::Valuation(_) => Vec::new(),
+        };
+        conditions
+            .into_iter()
+            .flat_map(|condition| condition.kinds())
+            .find(|kind| !is_told(*kind))
+            .map(NoSource::Event)
+    }
+
+    /// The commits of the pull requests, by repository and full hash, and what is
+    /// known of each.
+    struct Commits<'a> {
+        /// The numbers of the pull requests that have it.
+        holders: BTreeMap<(&'a str, &'a str), BTreeSet<u64>>,
+        /// When the pull request that put it on the default branch first was merged,
+        /// and its number.
+        landed: BTreeMap<(&'a str, &'a str), (At, u64)>,
+        /// When it was made, for one of the default branch.
+        made: BTreeMap<(&'a str, &'a str), At>,
+        /// The commits it takes back.
+        takes_back: BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>,
+    }
+
+    impl Commits<'_> {
+        /// The object whose work a commit of the default branch is.
+        fn object(&self, repo: &str, hash: &str) -> Option<ObjectId> {
+            self.landed
+                .get(&(repo, hash))
+                .map(|(_, number)| pull_id(repo, *number))
+        }
+
+        /// Since when a commit is on the default branch.
+        fn entered_at(&self, repo: &str, hash: &str) -> Option<At> {
+            let made = self.made.get(&(repo, hash)).copied()?;
+            Some(
+                self.landed
+                    .get(&(repo, hash))
+                    .map_or(made, |(merged_at, _)| made.max(*merged_at)),
+            )
+        }
+
+        /// The commits that a commit takes back.
+        fn taken_back_by(&self, repo: &str, hash: &str) -> Vec<String> {
+            let taken = self.takes_back.get(&(repo, hash)).into_iter().flatten();
+            taken.map(|of| (*of).to_string()).collect()
+        }
+    }
+
+    /// Gather the objects of `unit`, with the calls valued by `terms`.
+    pub fn gather(book: &FactBook, unit: Unit, terms: &Terms<'_>) -> Result<Gathered, NotGathered> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = unit.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_gather(book, unit, terms);
+        #[cfg(debug_assertions)]
+        {
+            let unit = __rsfx_kept1;
+            assert!(
+                result.is_ok() == (unit == Unit::PullRequest),
+                "{}",
+                "rsfx ensures failed: result.is_ok() == (unit == Unit::PullRequest)"
+            );
+            assert!(
+                result.as_ref().map_or(true, |made| {
+                    made.vouchers.len()
+                        == book
+                            .facts()
+                            .filter(|fact| matches!(fact, Fact::Call { .. }))
+                            .count()
+                }),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.vouchers.len()\n            == book.facts().filter(|fact| matches!(fact, Fact::Call { .. })).count()\n    })"
+            );
+            assert!(
+                result.as_ref().map_or(true, |made| {
+                    made.links
+                        .objects
+                        .values()
+                        .flat_map(BTreeMap::keys)
+                        .all(|object| made.histories.contains_key(object))
+                }),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.links.objects.values().flat_map(BTreeMap::keys).all(|object| made.histories.contains_key(object))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_gather(
+        book: &FactBook,
+        unit: Unit,
+        terms: &Terms<'_>,
+    ) -> Result<Gathered, NotGathered> {
+        if !is_gathered(unit) {
+            return Err(NotGathered(unit));
+        }
+        let commits = commits_of_pulls(book);
+        let names = by_name(book);
+        let histories = histories(book, &commits, &names);
+        let (vouchers, apart) = vouchers(book, terms);
+        let links = links(book, &commits, names, &vouchers);
+        Ok(Gathered {
+            vouchers,
+            links,
+            histories,
+            apart,
+        })
+    }
+
+    fn pull_id(repo: &str, number: u64) -> ObjectId {
+        ObjectId {
+            repo: repo.to_string(),
+            unit: Unit::PullRequest,
+            key: number.to_string(),
+        }
+    }
+
+    /// The commits of the default branch by what their author made, the first one made
+    /// first.
+    type ByAuthor<'a> = BTreeMap<(&'a str, &'a Authored), Vec<(At, &'a str)>>;
+
+    /// The commits of every pull request, those it was merged as included.
+    fn commits_of_pulls(book: &FactBook) -> Commits<'_> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_commits_of_pulls(book);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.landed.iter().all(|(commit, (_, number))| {
+                    result
+                        .holders
+                        .get(commit)
+                        .is_some_and(|holders| holders.contains(number))
+                }),
+                "{}",
+                "rsfx ensures failed: result.landed.iter().all(|(commit, (_, number))| {\n        result.holders.get(commit).is_some_and(|holders| holders.contains(number))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_commits_of_pulls(book: &FactBook) -> Commits<'_> {
+        let mut made: BTreeMap<(&str, &str), At> = BTreeMap::new();
+        let mut takes_back: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        let mut by_author: ByAuthor<'_> = BTreeMap::new();
+        for fact in book.facts() {
+            match fact {
+                Fact::Commit {
+                    repo,
+                    hash,
+                    at,
+                    authored,
+                    ..
+                } => {
+                    made.insert((repo.as_str(), hash.as_str()), *at);
+                    if let Some(authored) = authored {
+                        let same = by_author.entry((repo.as_str(), authored)).or_default();
+                        same.push((*at, hash.as_str()));
+                    }
+                }
+                Fact::Reverted { repo, by, of } => {
+                    takes_back
+                        .entry((repo.as_str(), by.as_str()))
+                        .or_default()
+                        .insert(of.as_str());
+                }
+                _ => {}
+            }
+        }
+        for same in by_author.values_mut() {
+            same.sort_unstable();
+        }
+
+        let mut holders: BTreeMap<(&str, &str), BTreeSet<u64>> = BTreeMap::new();
+        let mut landed: BTreeMap<(&str, &str), (At, u64)> = BTreeMap::new();
+        for fact in book.facts() {
+            let Fact::Pull {
+                repo,
+                number,
+                commits,
+                authored,
+                end,
+                ..
+            } = fact
+            else {
+                continue;
+            };
+            let mut its: BTreeSet<&str> = commits.iter().map(String::as_str).collect();
+            let mut merged_at = None;
+            if let PullEnd::Merged { at, commit } = end {
+                its.extend(rebased(repo, commit, authored, &by_author));
+                its.insert(commit.as_str());
+                // One that was merged into another branch put nothing on the default one.
+                if made.contains_key(&(repo.as_str(), commit.as_str())) {
+                    merged_at = Some(*at);
+                }
+            }
+            for hash in its {
+                holders
+                    .entry((repo.as_str(), hash))
+                    .or_default()
+                    .insert(*number);
+                if let Some(at) = merged_at {
+                    let first = landed.entry((repo.as_str(), hash)).or_insert((at, *number));
+                    *first = (at, *number).min(*first);
+                }
+            }
+        }
+        Commits {
+            holders,
+            landed,
+            made,
+            takes_back,
+        }
+    }
+
+    /// The commits of the default branch that a rebase made of those of a pull
+    /// request, which are given with what their authors made. None when it was not
+    /// merged by a rebase: then the commit it was merged as is no other form of one
+    /// of its own.
+    ///
+    /// Of commits that are the same, as many are taken as the pull request has, the
+    /// first ones first. One that comes later was brought there by something else.
+    fn rebased<'a>(
+        repo: &'a str,
+        merged_as: &str,
+        authored: &'a BTreeMap<String, Authored>,
+        by_author: &ByAuthor<'a>,
+    ) -> BTreeSet<&'a str> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_rebased(repo, merged_as, authored, by_author);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_empty() || result.contains(merged_as),
+                "{}",
+                "rsfx ensures failed: result.is_empty() || result.contains(merged_as)"
+            );
+            assert!(
+                result.len() <= authored.len(),
+                "{}",
+                "rsfx ensures failed: result.len() <= authored.len()"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_rebased<'a>(
+        repo: &'a str,
+        merged_as: &str,
+        authored: &'a BTreeMap<String, Authored>,
+        by_author: &ByAuthor<'a>,
+    ) -> BTreeSet<&'a str> {
+        let mut times: BTreeMap<&'a Authored, usize> = BTreeMap::new();
+        for one in authored.values() {
+            *times.entry(one).or_default() += 1;
+        }
+        let mut made: BTreeSet<&'a str> = BTreeSet::new();
+        for (one, times) in times {
+            let same = by_author.get(&(repo, one)).into_iter().flatten();
+            made.extend(same.take(times).map(|(_, hash)| *hash));
+        }
+        if made.contains(merged_as) {
+            made
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// Every call with its marks, and the mark of the next commit of its session.
+    fn vouchers(book: &FactBook, terms: &Terms<'_>) -> (Vec<Voucher>, u128) {
+        let valued = value(&priced(book), terms.charges, terms.by);
+        let mut costs = valued.costs.into_iter();
+        let mut made: BTreeMap<&str, Vec<(At, &str)>> = BTreeMap::new();
+        for fact in book.facts() {
+            if let Fact::SessionCommit {
+                session,
+                commit,
+                at,
+            } = fact
+            {
+                made.entry(session).or_default().push((*at, commit));
+            }
+        }
+        for commits in made.values_mut() {
+            commits.sort_unstable();
+        }
+        let mut vouchers = Vec::new();
+        for fact in book.facts() {
+            if let Fact::Call {
+                call,
+                at,
+                session,
+                account,
+                marks,
+                ..
+            } = fact
+            {
+                let next = made.get(session.as_str()).and_then(|commits| {
+                    commits.get(commits.partition_point(|(made_at, _)| made_at < at))
+                });
+                let mut marks = marks.clone();
+                marks.extend(next.map(|(_, commit)| Mark {
+                    tie: Tie::NextCommit,
+                    repo: String::new(),
+                    key: (*commit).to_string(),
+                }));
+                vouchers.push(Voucher {
+                    call: call.clone(),
+                    at: *at,
+                    account: account.clone(),
+                    cost_micros: costs.next().flatten(),
+                    marks,
+                });
+            }
+        }
+        (vouchers, valued.apart)
+    }
+
+    /// The amounts of every call, line by line. One line never fills in for another.
+    fn priced(book: &FactBook) -> Vec<Priced> {
+        book.facts()
+            .filter_map(|fact| match fact {
+                Fact::Call {
+                    at, model, lines, ..
+                } => Some(Priced {
+                    at: *at,
+                    model: model.clone(),
+                    lines: lines.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The objects the marks of the calls lead to, with those of `names` among them.
+    fn links(book: &FactBook, commits: &Commits<'_>, names: Names, vouchers: &[Voucher]) -> Links {
+        let mut objects = names;
+        let always = Span::default();
+        for fact in book.facts() {
+            if let Fact::Pull {
+                repo,
+                number,
+                closes,
+                ..
+            } = fact
+            {
+                let id = pull_id(repo, *number);
+                let by_number = |tie, number: u64| Mark {
+                    tie,
+                    repo: repo.clone(),
+                    key: number.to_string(),
+                };
+                objects
+                    .entry(by_number(Tie::PullRequest, *number))
+                    .or_default()
+                    .insert(id.clone(), always);
+                for issue in closes {
+                    objects
+                        .entry(by_number(Tie::Issue, *issue))
+                        .or_default()
+                        .insert(id.clone(), always);
+                }
+            }
+        }
+        // A mark most often gives a short hash: every commit that begins with it.
+        let mut by_hash: Vec<(&str, ObjectId)> = Vec::new();
+        for ((repo, hash), numbers) in &commits.holders {
+            by_hash.extend(numbers.iter().map(|number| (*hash, pull_id(repo, *number))));
+        }
+        by_hash.sort_unstable();
+        let given: BTreeSet<&Mark> = vouchers
+            .iter()
+            .flat_map(|voucher| &voucher.marks)
+            .filter(|mark| {
+                matches!(mark.tie, Tie::Commit | Tie::NextCommit) && !mark.key.is_empty()
+            })
+            .collect();
+        for mark in given {
+            let from = by_hash.partition_point(|(hash, _)| *hash < mark.key.as_str());
+            let found: BTreeMap<ObjectId, Span> = by_hash[from..]
+                .iter()
+                .take_while(|(hash, _)| hash.starts_with(&mark.key))
+                .map(|(_, object)| (object.clone(), always))
+                .collect();
+            if !found.is_empty() {
+                objects.insert(mark.clone(), found);
+            }
+        }
+        Links {
+            objects,
+            heard: heard(book, vouchers),
+        }
+    }
+
+    /// The name of the worktree of a branch: what follows the last `/` of it.
+    fn worktree_of(name: &str) -> &str {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_worktree_of(name);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                !result.contains('/'),
+                "{}",
+                "rsfx ensures failed: !result.contains('/')"
+            );
+            assert!(
+                name.rfind('/').map_or(0, |at| at + 1) + result.len() == name.len(),
+                "{}",
+                "rsfx ensures failed: name.rfind('/').map_or(0, |at| at + 1) + result.len() == name.len()"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_worktree_of(name: &str) -> &str {
+        name.rsplit('/').next().unwrap_or(name)
+    }
+
+    /// A pull request that has a name: when it was opened, and when it ended.
+    type Named = (ObjectId, At, Option<At>);
+
+    /// When a name is that of each of the pull requests that have it: until that one
+    /// ended, and from when the last one ended that had it before.
+    ///
+    /// What was made before a pull request was opened is most often for it. So while
+    /// two that have one name are not one after the other, the name leads to both.
+    fn spans_of(named: &[Named]) -> BTreeMap<ObjectId, Span> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_spans_of(named);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                named.iter().all(|(id, _, _)| result.contains_key(id)),
+                "{}",
+                "rsfx ensures failed: named.iter().all(|(id, _, _)| result.contains_key(id))"
+            );
+            assert!(
+                result
+                    .iter()
+                    .all(|(id, span)| named.iter().any(|(of, opened, ended)| {
+                        of == id
+                            && span.until == *ended
+                            && span.after.is_none_or(|after| after <= *opened)
+                    })),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(id, span)| named.iter().any(|(of, opened, ended)| {\n        of == id && span.until == *ended && span.after.is_none_or(|after| after <= *opened)\n    }))"
+            );
+            assert!(
+                result.values().all(|span| {
+                    span.after
+                        .is_none_or(|after| named.iter().any(|(_, _, ended)| *ended == Some(after)))
+                }),
+                "{}",
+                "rsfx ensures failed: result.values().all(|span| {\n        span.after.is_none_or(|after| named.iter().any(|(_, _, ended)| *ended == Some(after)))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_spans_of(named: &[Named]) -> BTreeMap<ObjectId, Span> {
+        named
+            .iter()
+            .map(|(id, opened, until)| {
+                let before = named.iter().filter_map(|(_, _, ended)| *ended);
+                let after = before
+                    .filter(|ended| ended <= opened && Some(*ended) != *until)
+                    .max();
+                (
+                    id.clone(),
+                    Span {
+                        after,
+                        until: *until,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Where names lead, and when. For calls and for checks alike, this alone says
+    /// which pull request a name was that of at a moment.
+    type Names = BTreeMap<Mark, BTreeMap<ObjectId, Span>>;
+
+    /// Where the names of branches and of their worktrees lead.
+    fn by_name(book: &FactBook) -> Names {
+        let mut named: BTreeMap<Mark, Vec<Named>> = BTreeMap::new();
+        for fact in book.facts() {
+            if let Fact::Pull {
+                repo,
+                number,
+                opened_at,
+                branch,
+                end,
+                ..
+            } = fact
+            {
+                let ended = match end {
+                    PullEnd::Open => None,
+                    PullEnd::Merged { at, .. } | PullEnd::Closed { at } => Some(*at),
+                };
+                let names = [
+                    (Tie::Branch, branch.as_str()),
+                    (Tie::Worktree, worktree_of(branch)),
+                ];
+                for (tie, name) in names.into_iter().filter(|(_, name)| !name.is_empty()) {
+                    let mark = Mark {
+                        tie,
+                        repo: repo.clone(),
+                        key: name.to_string(),
+                    };
+                    named.entry(mark).or_default().push((
+                        pull_id(repo, *number),
+                        *opened_at,
+                        ended,
+                    ));
+                }
+            }
+        }
+        named
+            .into_iter()
+            .map(|(mark, named)| (mark, spans_of(&named)))
+            .collect()
+    }
+
+    /// Up to when each repository was heard that there is a fact of or that a mark
+    /// names. One that a mark names and that was never asked is not there.
+    fn heard(book: &FactBook, vouchers: &[Voucher]) -> BTreeMap<String, At> {
+        let of_facts: BTreeSet<&str> = book
+            .facts()
+            .filter_map(|fact| match fact {
+                Fact::Pull { repo, .. } | Fact::Commit { repo, .. } => Some(repo.as_str()),
+                _ => None,
+            })
+            .collect();
+        let of_marks: BTreeSet<&str> = vouchers
+            .iter()
+            .flat_map(|voucher| &voucher.marks)
+            .map(|mark| mark.repo.as_str())
+            .filter(|repo| !repo.is_empty())
+            .collect();
+        let mut heard = BTreeMap::new();
+        for repo in of_marks {
+            if let Some(until) = heard_of(book, repo) {
+                heard.insert(repo.to_string(), until);
+            }
+        }
+        for repo in of_facts {
+            heard.insert(repo.to_string(), heard_of(book, repo).unwrap_or(At(0)));
+        }
+        heard
+    }
+
+    /// The moment up to which all of a repository was heard: the earliest of its
+    /// streams. `None` when one of them was never asked.
+    fn heard_of(book: &FactBook, repo: &str) -> Option<At> {
+        let repo = repo.to_string();
+        [
+            Stream::Commits(repo.clone()),
+            Stream::Pulls(repo.clone()),
+            Stream::Checks(repo),
+        ]
+        .iter()
+        .map(|stream| book.heard_until(stream))
+        .min()
+        .flatten()
+    }
+
+    /// The first attempt of a run of checks: the commit it was of, when it began and
+    /// whether it passed.
+    type FirstAttempt<'a> = (&'a str, At, bool);
+
+    /// The checks of each commit together: when the first of them began, and whether
+    /// all that have a verdict passed. Of `runs`, which are of one branch, only those
+    /// that began within `span` are looked at.
+    fn checks_within(runs: &[FirstAttempt<'_>], span: Span) -> Vec<(At, bool)> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = span.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_checks_within(runs, span);
+        #[cfg(debug_assertions)]
+        {
+            let span = __rsfx_kept1;
+            assert!(
+                result.len() <= runs.len(),
+                "{}",
+                "rsfx ensures failed: result.len() <= runs.len()"
+            );
+            assert!(
+                result.iter().all(|(at, _)| span.holds(*at)),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(at, _)| span.holds(*at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_checks_within(runs: &[FirstAttempt<'_>], span: Span) -> Vec<(At, bool)> {
+        let mut of: BTreeMap<&str, (At, bool)> = BTreeMap::new();
+        for (commit, at, passed) in runs {
+            if span.holds(*at) {
+                let seen = of.entry(*commit).or_insert((*at, *passed));
+                *seen = (seen.0.min(*at), seen.1 && *passed);
+            }
+        }
+        of.into_values().collect()
+    }
+
+    /// What was taken back and what was put in again, each with the object it
+    /// happened to, in the order in which the commits were made. When a pull request
+    /// brings both in at one moment, that order says what stands.
+    fn reverts(commits: &Commits<'_>) -> Vec<(ObjectId, Event)> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_reverts(commits);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .iter()
+                    .all(|(object, event)| event.by.as_ref() != Some(object)),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(object, event)| event.by.as_ref() != Some(object))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_reverts(commits: &Commits<'_>) -> Vec<(ObjectId, Event)> {
+        let mut in_order: Vec<(At, bool, &str, &str)> = Vec::new();
+        for ((repo, by), taken) in &commits.takes_back {
+            if let Some(made) = commits.made.get(&(*repo, *by)) {
+                // In one second, what takes a revert back comes after that revert.
+                let is_second = taken
+                    .iter()
+                    .any(|of| commits.takes_back.contains_key(&(*repo, *of)));
+                in_order.push((*made, is_second, *repo, *by));
+            }
+        }
+        in_order.sort_unstable();
+
+        let mut happened = Vec::new();
+        for (_, _, repo, by) in in_order {
+            let Some(at) = commits.entered_at(repo, by) else {
+                continue;
+            };
+            let cause = commits.object(repo, by);
+            let mut told: Vec<(String, EventKind)> = Vec::new();
+            for of in commits.taken_back_by(repo, by) {
+                // To take back what took something back is to put it in again.
+                let first = commits.taken_back_by(repo, &of);
+                told.push((of, EventKind::Reverted));
+                told.extend(first.into_iter().map(|first| (first, EventKind::Restored)));
+            }
+            for (of, kind) in told {
+                if let Some(object) = commits.object(repo, &of)
+                    && cause.as_ref() != Some(&object)
+                {
+                    happened.push((
+                        object,
+                        Event {
+                            at,
+                            kind,
+                            lines: 0,
+                            by: cause.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        happened
+    }
+
+    /// What happened to every pull request.
+    fn histories(book: &FactBook, commits: &Commits<'_>, names: &Names) -> Histories {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_histories(book, commits, names);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .values()
+                    .all(|history| history.events().iter().all(|event| is_told(event.kind))),
+                "{}",
+                "rsfx ensures failed: result.values().all(|history| history.events().iter().all(|event| is_told(event.kind)))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_histories(book: &FactBook, commits: &Commits<'_>, names: &Names) -> Histories {
+        let mut events: BTreeMap<ObjectId, Vec<Event>> = BTreeMap::new();
+        let mut lines: BTreeMap<ObjectId, u64> = BTreeMap::new();
+        let mut checks: BTreeMap<(&str, &str), Vec<FirstAttempt<'_>>> = BTreeMap::new();
+        for fact in book.facts() {
+            if let Fact::Checked {
+                repo,
+                attempt: 1,
+                branch,
+                commit,
+                at,
+                passed,
+                ..
+            } = fact
+            {
+                let of = checks.entry((repo.as_str(), branch.as_str())).or_default();
+                of.push((commit.as_str(), *at, *passed));
+            }
+        }
+        let simple = |at: At, kind: EventKind| Event {
+            at,
+            kind,
+            lines: 0,
+            by: None,
+        };
+
+        for fact in book.facts() {
+            match fact {
+                Fact::Pull {
+                    repo,
+                    number,
+                    opened_at,
+                    branch,
+                    end,
+                    ..
+                } => {
+                    let id = pull_id(repo, *number);
+                    let mark = Mark {
+                        tie: Tie::Branch,
+                        repo: repo.clone(),
+                        key: branch.clone(),
+                    };
+                    let span = names
+                        .get(&mark)
+                        .and_then(|objects| objects.get(&id))
+                        .copied();
+                    let of = events.entry(id).or_default();
+                    of.push(simple(*opened_at, EventKind::Opened));
+                    match end {
+                        PullEnd::Open => {}
+                        PullEnd::Merged { at, .. } => of.push(simple(*at, EventKind::Merged)),
+                        PullEnd::Closed { at } => of.push(simple(*at, EventKind::Closed)),
+                    }
+                    let runs = checks.get(&(repo.as_str(), branch.as_str()));
+                    if let (Some(runs), Some(span)) = (runs, span) {
+                        for (at, passed) in checks_within(runs, span) {
+                            let kind = if passed {
+                                EventKind::ChecksPassed
+                            } else {
+                                EventKind::ChecksFailed
+                            };
+                            of.push(simple(at, kind));
+                        }
+                    }
+                }
+                Fact::Commit {
+                    repo,
+                    hash,
+                    lines_written,
+                    ..
+                } => {
+                    if let Some(object) = commits.object(repo, hash) {
+                        let sum = lines.entry(object).or_default();
+                        *sum = sum.saturating_add(*lines_written);
+                    }
+                }
+                Fact::LinesRemoved {
+                    repo,
+                    by,
+                    of,
+                    lines,
+                } => {
+                    let cause = commits.object(repo, by);
+                    let Some(object) = commits.object(repo, of) else {
+                        continue;
+                    };
+                    let Some(at) = commits.entered_at(repo, by) else {
+                        continue;
+                    };
+                    let takes_it_back = commits
+                        .taken_back_by(repo, by)
+                        .iter()
+                        .any(|taken| commits.object(repo, taken).as_ref() == Some(&object));
+                    if cause.as_ref() != Some(&object) && !takes_it_back {
+                        let removed = Event {
+                            at,
+                            kind: EventKind::LinesRemoved,
+                            lines: *lines,
+                            by: cause,
+                        };
+                        events.entry(object).or_default().push(removed);
+                    }
+                }
+                Fact::Reverted { .. }
+                | Fact::Checked { .. }
+                | Fact::Call { .. }
+                | Fact::SessionCommit { .. } => {}
+            }
+        }
+        for (object, event) in reverts(commits) {
+            events.entry(object).or_default().push(event);
+        }
+        events
+            .into_iter()
+            .map(|(id, events)| {
+                let written = lines.get(&id).copied().unwrap_or(0);
+                let heard = heard_of(book, &id.repo).unwrap_or(At(0));
+                (id, History::new(events, written, heard))
+            })
+            .collect()
+    }
+}
+
+pub mod accounts {
+    //! The whole of the accounting: from a book of facts and the registered items to
+    //! a statement and its measures.
+    //!
+    //! ```text
+    //! FactBook ──gather──> place ──┐
+    //!                              ├──> state ──> measure
+    //!             read outcomes ───┘
+    //! ```
+
+    use std::collections::BTreeMap;
+
+    use crate::entry::{Entry, MoveBook, place};
+
+    use crate::fact::FactBook;
+
+    use crate::gather::{Gathered, NotGathered, Terms, gather};
+
+    use crate::item::{Definition, ItemBook, ItemId, Measure};
+
+    use crate::object::{At, ObjectId};
+
+    use crate::outcome::{Outcome, judge, read};
+
+    use crate::statement::{Figure, NoOutcome, Statement, measure, state};
+
+    use crate::valuation::Charge;
+
+    /// What a measure item gave.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Measured {
+        /// One quantity over another.
+        Ratio(Figure),
+        /// Good or bad of every object there was something to judge of.
+        Verdicts(BTreeMap<ObjectId, bool>),
+    }
+
+    /// An item that was used, and which version of it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Used {
+        /// The item.
+        pub id: ItemId,
+        /// The name it has in that version.
+        pub name: String,
+        /// Its version, from 1.
+        pub version: usize,
+    }
+
+    /// The accounts by one outcome item.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Accounts {
+        /// The object item.
+        pub object: Used,
+        /// The outcome item.
+        pub outcome: Used,
+        /// The valuation item: what a call was taken to cost.
+        pub valuation: Used,
+        /// What was charged and is on no call, in micro-USD. It is not in the
+        /// statement.
+        pub apart: u128,
+        /// Every call with its place.
+        pub entries: Vec<Entry>,
+        /// What came of every object.
+        pub outcomes: BTreeMap<ObjectId, Outcome>,
+        /// The costs beside the outcomes.
+        pub statement: Statement,
+        /// What each measure item of the outcome gave.
+        pub measures: Vec<(Used, Measured)>,
+    }
+
+    /// Why there are no accounts.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NoAccounts {
+        /// There is no outcome item with this id in use.
+        NoOutcomeItem(ItemId),
+        /// The object item it is of is not in use.
+        NoObjectItem(ItemId),
+        /// There is no valuation item with this id in use.
+        NoValuationItem(ItemId),
+        /// Objects of this unit cannot be gathered yet.
+        NotGathered(NotGathered),
+        /// A call is on an object with no outcome.
+        NoOutcome(NoOutcome),
+    }
+
+    /// What the accounts are read with.
+    #[derive(Debug, Clone)]
+    pub struct Reading<'a> {
+        /// The outcome item.
+        pub by: &'a ItemId,
+        /// The valuation item.
+        pub valued: &'a ItemId,
+        /// What was charged for periods.
+        pub charges: &'a [Charge],
+        /// The moment they are of.
+        pub now: At,
+    }
+
+    /// Draw up the accounts.
+    pub fn draw_up(
+        book: &FactBook,
+        items: &ItemBook,
+        moves: &MoveBook,
+        reading: &Reading<'_>,
+    ) -> Result<Accounts, NoAccounts> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_draw_up(book, items, moves, reading);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |made| made.statement.balances()),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| made.statement.balances())"
+            );
+            assert!(
+                result
+                    .as_ref()
+                    .map_or(true, |made| made.outcome.id == *reading.by),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| made.outcome.id == *reading.by)"
+            );
+            assert!(
+                result.as_ref().map_or(true, |made| {
+                    made.outcomes
+                        .values()
+                        .all(|outcome| outcome.as_of <= reading.now)
+                }),
+                "{}",
+                "rsfx ensures failed: result.as_ref().map_or(true, |made| {\n        made.outcomes.values().all(|outcome| outcome.as_of <= reading.now)\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_draw_up(
+        book: &FactBook,
+        items: &ItemBook,
+        moves: &MoveBook,
+        reading: &Reading<'_>,
+    ) -> Result<Accounts, NoAccounts> {
+        let Reading {
+            by,
+            valued,
+            charges,
+            now,
+        } = *reading;
+        let used = |id: &ItemId| Used {
+            id: id.clone(),
+            name: items
+                .current(id)
+                .map_or_else(String::new, |item| item.name.clone()),
+            version: items.versions(id).len(),
+        };
+        let Some(Definition::Outcome(outcome)) = items.current(by).map(|item| &item.definition)
+        else {
+            return Err(NoAccounts::NoOutcomeItem(by.clone()));
+        };
+        let Some(Definition::Object(object)) =
+            items.current(&outcome.of).map(|item| &item.definition)
+        else {
+            return Err(NoAccounts::NoObjectItem(outcome.of.clone()));
+        };
+        let Some(Definition::Valuation(valuation)) =
+            items.current(valued).map(|item| &item.definition)
+        else {
+            return Err(NoAccounts::NoValuationItem(valued.clone()));
+        };
+        let terms = Terms {
+            by: valuation,
+            charges,
+        };
+        let Gathered {
+            vouchers,
+            links,
+            histories,
+            apart,
+        } = gather(book, object.unit, &terms).map_err(NoAccounts::NotGathered)?;
+        let entries: Vec<Entry> = vouchers
+            .into_iter()
+            .map(|voucher| place(voucher, object, &links, moves))
+            .collect();
+        let outcomes: BTreeMap<ObjectId, Outcome> = histories
+            .iter()
+            .map(|(id, history)| (id.clone(), read(history, outcome, now)))
+            .collect();
+        let statement = state(&entries, &outcomes).map_err(NoAccounts::NoOutcome)?;
+
+        let mut measures = Vec::new();
+        for (id, item) in items.in_use() {
+            let Definition::Measure(item) = &item.definition else {
+                continue;
+            };
+            if item.of != *by {
+                continue;
+            }
+            let measured = match &item.measure {
+                Measure::Ratio { over, under } => Measured::Ratio(measure(&statement, over, under)),
+                Measure::Verdict { judged, good } => Measured::Verdicts(
+                    histories
+                        .iter()
+                        .filter_map(|(id, history)| {
+                            judge(history, judged, good, now).map(|is_good| (id.clone(), is_good))
+                        })
+                        .collect(),
+                ),
+            };
+            measures.push((used(id), measured));
+        }
+        Ok(Accounts {
+            object: used(&outcome.of),
+            outcome: used(by),
+            valuation: used(valued),
+            apart,
+            entries,
+            outcomes,
+            statement,
+            measures,
+        })
+    }
+}
+
+pub mod sample {
+    //! The accounts object by object, as a statistic takes them: one sample for each
+    //! object that counted as an outcome.
+    //!
+    //! ```text
+    //! Accounts ──samples──> object, when, cost, loss, verdicts ──> runchart
+    //! ```
+    //!
+    //! No rate, interval or comparison is worked out here.
+
+    use std::collections::BTreeMap;
+
+    use crate::accounts::{Accounts, Measured};
+
+    use crate::item::{ItemId, State};
+
+    use crate::object::{At, ObjectId};
+
+    /// Why the cost of a sample is not known. It is not `0`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Unknown {
+        /// No call is on it.
+        NoCall,
+        /// Some call on it has no amount.
+        Unpriced,
+    }
+
+    /// What an object cost, in micro-USD.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Costs {
+        /// What was used.
+        pub cost: u128,
+        /// The part of it that was lost by the time it was final, or until now.
+        pub lost: u128,
+        /// The part of it that was lost after it was final. It takes nothing from the
+        /// outcome.
+        pub lost_late: u128,
+    }
+
+    /// An object that counted as an outcome.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Sample {
+        /// The object.
+        pub object: ObjectId,
+        /// When it counted first.
+        pub at: At,
+        /// What came of it.
+        pub state: State,
+        /// What it cost, or why that is not known.
+        pub costs: Result<Costs, Unknown>,
+        /// Good or bad, by each measure item that judges it.
+        pub verdicts: BTreeMap<ItemId, bool>,
+    }
+
+    /// The samples of the accounts, in the order in which they counted.
+    pub fn samples(accounts: &Accounts) -> Vec<Sample> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_samples(accounts);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.len()
+                    == accounts
+                        .outcomes
+                        .values()
+                        .filter(|outcome| outcome.recognized_at.is_some())
+                        .count(),
+                "{}",
+                "rsfx ensures failed: result.len()\n        == accounts.outcomes.values().filter(|outcome| outcome.recognized_at.is_some()).count()"
+            );
+            assert!(
+                result.windows(2).all(|two| two[0].at <= two[1].at),
+                "{}",
+                "rsfx ensures failed: result.windows(2).all(|two| two[0].at <= two[1].at)"
+            );
+            assert!(
+                result.iter().all(|sample| {
+                    sample.costs.is_err()
+                        || sample
+                            .costs
+                            .is_ok_and(|costs| costs.lost + costs.lost_late <= costs.cost)
+                }),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|sample| {\n        sample.costs.is_err() || sample.costs.is_ok_and(|costs| costs.lost + costs.lost_late <= costs.cost)\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_samples(accounts: &Accounts) -> Vec<Sample> {
+        let mut samples: Vec<Sample> = accounts
+            .outcomes
+            .iter()
+            .filter_map(|(object, outcome)| {
+                Some(Sample {
+                    object: object.clone(),
+                    at: outcome.recognized_at?,
+                    state: outcome.state,
+                    costs: costs_of(accounts, object),
+                    verdicts: verdicts_of(accounts, object),
+                })
+            })
+            .collect();
+        samples.sort_by_key(|sample| sample.at);
+        samples
+    }
+
+    fn costs_of(accounts: &Accounts, object: &ObjectId) -> Result<Costs, Unknown> {
+        let lines = || {
+            accounts
+                .statement
+                .lines
+                .iter()
+                .filter(|line| line.object == *object)
+        };
+        if lines().next().is_none() {
+            return Err(Unknown::NoCall);
+        }
+        if lines().any(|line| line.amount.unpriced > 0) {
+            return Err(Unknown::Unpriced);
+        }
+        let late = accounts
+            .statement
+            .late
+            .iter()
+            .filter(|line| line.object == *object);
+        Ok(Costs {
+            cost: lines().map(|line| line.amount.micros).sum(),
+            lost: lines().map(|line| line.loss_micros).sum(),
+            lost_late: late.map(|line| line.loss_micros).sum(),
+        })
+    }
+
+    fn verdicts_of(accounts: &Accounts, object: &ObjectId) -> BTreeMap<ItemId, bool> {
+        accounts
+            .measures
+            .iter()
+            .filter_map(|(used, measured)| match measured {
+                Measured::Verdicts(verdicts) => Some((used.id.clone(), *verdicts.get(object)?)),
+                Measured::Ratio(_) => None,
+            })
+            .collect()
+    }
+}
+
 pub mod app {
     //! Use cases and external port traits for `runcollect`.
     //!
@@ -3549,6 +8233,8 @@ pub mod app {
 
     use std::fmt;
 
+    use crate::fact::{FactBook, Intake, Taken};
+
     use crate::domain::{
         ClearedSnapshot, CollectedFacts, DoctorReport, DomainError, OverallReport, ProcessEvent,
         ProcessEventKind, ProcessTimeline, PublicSnapshot, RepoName, RepoView, RepoWork,
@@ -3572,6 +8258,8 @@ pub mod app {
         EventStore(String),
         /// The public snapshot sink port failed.
         SnapshotSink(String),
+        /// The store of the facts that were taken in failed.
+        FactStore(String),
     }
 
     impl fmt::Display for AppError {
@@ -3582,6 +8270,7 @@ pub mod app {
                 AppError::GitSource(msg) => write!(f, "git source error: {msg}"),
                 AppError::EventStore(msg) => write!(f, "event store error: {msg}"),
                 AppError::SnapshotSink(msg) => write!(f, "snapshot sink error: {msg}"),
+                AppError::FactStore(msg) => write!(f, "fact store error: {msg}"),
             }
         }
     }
@@ -3615,6 +8304,22 @@ pub mod app {
     pub trait GitSource {
         /// Read the normalized work units of each target repository.
         fn read_repos(&self) -> Result<Vec<RepoWork>, AppError>;
+    }
+
+    /// Port for asking the outside what is so.
+    pub trait FactSource {
+        /// Ask every stream once. `book` has what was heard before, so that what is
+        /// fixed and held need not be asked for again. An answer that breaks off is
+        /// an error, never a shorter answer.
+        fn ask(&self, book: &FactBook) -> Result<Vec<Intake>, AppError>;
+    }
+
+    /// Port for keeping what was taken in.
+    pub trait FactStore {
+        /// Every intake that was kept, in the order it was kept.
+        fn read(&self) -> Result<Vec<Intake>, AppError>;
+        /// Keep one more. It is kept whole or not at all.
+        fn append(&mut self, intake: &Intake) -> Result<(), AppError>;
     }
 
     /// Port for reading and appending timestamped process events.
@@ -3734,6 +8439,30 @@ pub mod app {
     /// Pure diagnostic summary of the attribution coverage of one repository.
     pub fn diagnose_repo(view: &RepoView) -> DoctorReport {
         build_doctor_report(view.ledger())
+    }
+
+    /// The book that `intakes` make, in their order.
+    pub fn book_of(intakes: Vec<Intake>) -> FactBook {
+        let mut book = FactBook::default();
+        for intake in intakes {
+            book.take(intake);
+        }
+        book
+    }
+
+    /// Ask the outside, and keep what is new. Gives what came of each stream.
+    pub fn take_in(
+        __eff_FactSource: &dyn FactSource,
+        __eff_FactStore: &mut dyn FactStore,
+    ) -> Result<Vec<Taken>, AppError> {
+        let mut book = book_of(__eff_FactStore.read()?);
+        let mut all = Vec::new();
+        for intake in __eff_FactSource.ask(&book)? {
+            let taken = book.take(intake);
+            __eff_FactStore.append(&taken.added)?;
+            all.push(taken);
+        }
+        Ok(all)
     }
 }
 
@@ -4424,5 +9153,480 @@ pub mod properties {
                 .all(|rest| !has_price(rest))
             && !has_price(&format!("-{date}0"))
             && !has_price(&format!("-large-{date}"))
+    }
+}
+
+#[cfg(test)]
+pub mod accounting_properties {
+    //! The rules of management accounting that hold over several functions, tried by
+    //! `rsfx test`. There only for tests.
+    //!
+    //! The arguments are small numbers, so that calls meet objects and events meet
+    //! the windows of the items.
+
+    use std::collections::BTreeMap;
+
+    use crate::entry::{
+        Account, Actor, CallId, Entry, Links, Mark, Move, MoveBook, MoveDoes, MoveId, Outside,
+        Place, Span, Voucher, place, total,
+    };
+
+    use crate::item::{
+        Condition, ItemId, LineId, LossBasis, ObjectItem, OutcomeItem, State, Tie, Valuation,
+    };
+
+    use crate::object::{At, Event, EventKind, History, ObjectId, Unit};
+
+    use crate::outcome::{Outcome, read};
+
+    use crate::statement::state;
+
+    use crate::valuation::{Charge, Priced, value};
+
+    const DAY: u64 = 86_400;
+
+    fn object(n: u8) -> ObjectId {
+        ObjectId {
+            repo: "r".to_string(),
+            unit: Unit::PullRequest,
+            key: (n % 3).to_string(),
+        }
+    }
+
+    fn mark(tie: Tie, n: u8) -> Mark {
+        Mark {
+            tie,
+            repo: "r".to_string(),
+            key: n.to_string(),
+        }
+    }
+
+    /// Pull requests, tied by commits first and then by number.
+    fn pull_requests() -> ObjectItem {
+        ObjectItem {
+            unit: Unit::PullRequest,
+            ties: vec![Tie::Commit, Tie::PullRequest],
+        }
+    }
+
+    /// Merged counts, and is final after `days`.
+    fn delivery(days: u8) -> OutcomeItem {
+        OutcomeItem {
+            of: ItemId("pr".to_string()),
+            recognize: Condition::Happened(EventKind::Merged),
+            settle: Condition::DaysSince(EventKind::Merged, u32::from(days % 5)),
+            reverse: Condition::Happened(EventKind::Reverted),
+            abandon: Condition::Happened(EventKind::Closed),
+            loss: LossBasis::LinesRemoved,
+        }
+    }
+
+    /// Commits 0 to 5 lead to an object each, and 6 to two. The numbers lead to the
+    /// object of that number.
+    fn links() -> Links {
+        let to = |objects: &[u8]| -> BTreeMap<ObjectId, Span> {
+            objects
+                .iter()
+                .map(|n| (object(*n), Span::default()))
+                .collect()
+        };
+        let mut objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>> = BTreeMap::new();
+        for n in 0..6 {
+            objects.insert(mark(Tie::Commit, n), to(&[n]));
+        }
+        objects.insert(mark(Tie::Commit, 6), to(&[0, 1]));
+        for n in 0..3 {
+            objects.insert(mark(Tie::PullRequest, n), to(&[n]));
+        }
+        Links {
+            objects,
+            heard: BTreeMap::from([("r".to_string(), At(100))]),
+        }
+    }
+
+    /// A call.
+    #[derive(Debug, Clone)]
+    pub struct CallCase {
+        /// Its cost.
+        pub cost: Option<u32>,
+        /// Its account.
+        pub account: Option<bool>,
+        /// The commits it names.
+        pub commits: Vec<u8>,
+        /// The pull request it names.
+        pub number: Option<u8>,
+        /// When it was made.
+        pub at: u8,
+    }
+
+    fn placed(cases: &[CallCase], moves: &MoveBook) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        for (idx, case) in cases.iter().enumerate() {
+            let mut marks: Vec<Mark> = case
+                .commits
+                .iter()
+                .map(|n| mark(Tie::Commit, n % 9))
+                .collect();
+            marks.extend(case.number.map(|n| mark(Tie::PullRequest, n % 5)));
+            let voucher = Voucher {
+                call: CallId(idx.to_string()),
+                at: At(u64::from(case.at)),
+                account: case.account.map(|a| Account(a.to_string())),
+                cost_micros: case.cost.map(u64::from),
+                marks,
+            };
+            entries.push(place(voucher, &pull_requests(), &links(), moves));
+        }
+        entries
+    }
+
+    /// Something that happened, a number of half days in.
+    #[derive(Debug, Clone)]
+    pub struct EventCase {
+        /// Which kind.
+        pub kind: u8,
+        /// When.
+        pub half_days: u8,
+        /// How many lines.
+        pub lines: u8,
+    }
+
+    fn event(case: &EventCase) -> Event {
+        let kind = match case.kind % 7 {
+            0 | 1 => EventKind::Merged,
+            2 => EventKind::Reverted,
+            3 => EventKind::Restored,
+            4 => EventKind::LinesRemoved,
+            5 => EventKind::Closed,
+            _ => EventKind::Reopened,
+        };
+        let lines = if kind == EventKind::LinesRemoved {
+            u64::from(case.lines)
+        } else {
+            0
+        };
+        Event {
+            at: At(u64::from(case.half_days % 24) * DAY / 2),
+            kind,
+            lines,
+            by: None,
+        }
+    }
+
+    fn history(cases: &[EventCase], written: u8, heard: u8) -> History {
+        let heard_until = At(u64::from(heard % 24) * DAY / 2);
+        History::new(
+            cases.iter().map(event).collect(),
+            u64::from(written),
+            heard_until,
+        )
+    }
+
+    /// Every call comes out once with its cost, wherever it goes, and the statement
+    /// has all of it.
+    pub fn prop_nothing_is_lost_or_counted_twice(
+        calls: Vec<CallCase>,
+        events: Vec<EventCase>,
+        written: u8,
+        days: u8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result =
+            __rsfx_body_prop_nothing_is_lost_or_counted_twice(calls, events, written, days);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_nothing_is_lost_or_counted_twice(
+        calls: Vec<CallCase>,
+        events: Vec<EventCase>,
+        written: u8,
+        days: u8,
+    ) -> bool {
+        let entries = placed(&calls, &MoveBook::default());
+        let outcome = read(
+            &history(&events, written, 23),
+            &delivery(days),
+            At(u64::MAX),
+        );
+        let outcomes: BTreeMap<ObjectId, Outcome> =
+            (0..3).map(|n| (object(n), outcome.clone())).collect();
+        let Ok(made) = state(&entries, &outcomes) else {
+            return false;
+        };
+        let given: u128 = calls
+            .iter()
+            .filter_map(|call| call.cost)
+            .map(u128::from)
+            .sum();
+        let unpriced = calls.iter().filter(|call| call.cost.is_none()).count() as u64;
+        made.balances()
+            && made.total.micros == given
+            && made.total.unpriced == unpriced
+            && made.total.calls == calls.len() as u64
+    }
+
+    /// The lines of an object lose exactly the share of its cost, however many
+    /// accounts it is over, and with what came late never more than all of it.
+    pub fn prop_a_loss_is_a_part_of_the_cost(
+        calls: Vec<CallCase>,
+        events: Vec<EventCase>,
+        written: u8,
+        days: u8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_prop_a_loss_is_a_part_of_the_cost(calls, events, written, days);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_a_loss_is_a_part_of_the_cost(
+        calls: Vec<CallCase>,
+        events: Vec<EventCase>,
+        written: u8,
+        days: u8,
+    ) -> bool {
+        let entries = placed(&calls, &MoveBook::default());
+        let outcome = read(
+            &history(&events, written, 23),
+            &delivery(days),
+            At(u64::MAX),
+        );
+        let outcomes: BTreeMap<ObjectId, Outcome> =
+            (0..3).map(|n| (object(n), outcome.clone())).collect();
+        let Ok(made) = state(&entries, &outcomes) else {
+            return false;
+        };
+        (0..3).map(object).all(|id| {
+            let lines = || made.lines.iter().filter(|line| line.object == id);
+            let cost: u128 = lines().map(|line| line.amount.micros).sum();
+            let lost: u128 = lines().map(|line| line.loss_micros).sum();
+            let late = made.late.iter().filter(|line| line.object == id);
+            let late: u128 = late.map(|line| line.loss_micros).sum();
+            lost == outcome.loss.of(cost) && lost + late <= cost
+        })
+    }
+
+    /// Once final, an outcome stays as it is, whatever happens and is heard later.
+    pub fn prop_what_is_final_stays(
+        before: Vec<EventCase>,
+        after: Vec<EventCase>,
+        written: u8,
+        heard: u8,
+        days: u8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_prop_what_is_final_stays(before, after, written, heard, days);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_what_is_final_stays(
+        before: Vec<EventCase>,
+        after: Vec<EventCase>,
+        written: u8,
+        heard: u8,
+        days: u8,
+    ) -> bool {
+        let item = delivery(days);
+        let first = history(&before, written, heard);
+        let was = read(&first, &item, At(u64::MAX));
+        let later = after
+            .iter()
+            .map(event)
+            .filter(|event| event.at > first.heard_until());
+        let events = first.events().iter().cloned().chain(later).collect();
+        let is = read(
+            &History::new(events, u64::from(written), At(u64::MAX)),
+            &item,
+            At(u64::MAX),
+        );
+        was.state != State::Settled
+            || (is.state == State::Settled
+                && is.settled_at == was.settled_at
+                && is.loss == was.loss
+                && is.late.starts_with(&was.late))
+    }
+
+    /// A reading of an earlier moment is the same however much was heard since.
+    pub fn prop_the_past_reads_the_same(
+        events: Vec<EventCase>,
+        written: u8,
+        now: u8,
+        days: u8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_prop_the_past_reads_the_same(events, written, now, days);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_the_past_reads_the_same(
+        events: Vec<EventCase>,
+        written: u8,
+        now: u8,
+        days: u8,
+    ) -> bool {
+        let now = now % 24;
+        let at = At(u64::from(now) * DAY / 2);
+        let item = delivery(days);
+        let then = read(&history(&events, written, now), &item, at);
+        then == read(&history(&events, written, 23), &item, at)
+    }
+
+    /// A move by hand changes the place of that call only, and taking it back gives
+    /// what was there before. Both are kept, and the total never changes.
+    pub fn prop_a_move_taken_back_leaves_only_its_record(
+        calls: Vec<CallCase>,
+        which: u8,
+        to: u8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_prop_a_move_taken_back_leaves_only_its_record(calls, which, to);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_a_move_taken_back_leaves_only_its_record(
+        calls: Vec<CallCase>,
+        which: u8,
+        to: u8,
+    ) -> bool {
+        let mut moves = MoveBook::default();
+        let before = placed(&calls, &moves);
+        let idx = usize::from(which) % calls.len().max(1);
+        let Some(entry) = before.get(idx) else {
+            return true;
+        };
+        let to = if to % 4 == 3 {
+            Place::Outside(Outside::ByHand)
+        } else {
+            Place::On(object(to))
+        };
+        let record = |id: &str, does: MoveDoes| Move {
+            id: MoveId(id.to_string()),
+            does,
+            reason: "it was for that".to_string(),
+            by: Actor("someone".to_string()),
+            at: At(1),
+        };
+        let does = MoveDoes::Move {
+            call: entry.call.clone(),
+            from: entry.place.clone(),
+            to: to.clone(),
+        };
+        if moves.record(record("a", does)).is_err() {
+            return entry.place == to;
+        }
+        let moved = placed(&calls, &moves);
+        let others_stay = moved.iter().zip(&before).enumerate().all(|(n, (is, was))| {
+            if n == idx { is.place == to } else { is == was }
+        });
+        let taken_back = moves.record(record("b", MoveDoes::Withdraw(MoveId("a".to_string()))));
+        others_stay
+            && total(&moved) == total(&before)
+            && taken_back.is_ok()
+            && placed(&calls, &moves) == before
+            && moves.records().len() == 2
+    }
+
+    /// A charge for a few days, for one of two makers or for both.
+    #[derive(Debug, Clone)]
+    pub struct ChargeCase {
+        /// Its first day.
+        pub from: u8,
+        /// For how many days.
+        pub days: u8,
+        /// For which maker.
+        pub maker: Option<bool>,
+        /// How much.
+        pub micros: u16,
+    }
+
+    /// A fee given to the calls is given to those it is for, in full, and a call has
+    /// no part of it when it has nothing on the line that is read, whatever is on
+    /// another one.
+    pub fn prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(
+        calls: Vec<(u8, bool, Option<u8>)>,
+        charges: Vec<ChargeCase>,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result =
+            __rsfx_body_prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(calls, charges);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(
+        calls: Vec<(u8, bool, Option<u8>)>,
+        charges: Vec<ChargeCase>,
+    ) -> bool {
+        let line = |name: &str| LineId(name.to_string());
+        let maker = |is_one: bool| if is_one { "one-" } else { "two-" };
+        let calls: Vec<Priced> = calls
+            .iter()
+            .map(|(day, is_one, list)| {
+                let mut lines = BTreeMap::from([(line("reported"), 9)]);
+                lines.extend(list.map(|list| (line("list"), u64::from(list))));
+                let model = format!("{}m", maker(*is_one));
+                Priced {
+                    at: At(u64::from(day % 8)),
+                    model,
+                    lines,
+                }
+            })
+            .collect();
+        let charges: Vec<Charge> = charges
+            .iter()
+            .map(|case| Charge {
+                from: At(u64::from(case.from % 8)),
+                until: At(u64::from(case.from % 8) + u64::from(case.days % 4)),
+                models: case
+                    .maker
+                    .map(|is_one| maker(is_one).to_string())
+                    .into_iter()
+                    .collect(),
+                micros: u64::from(case.micros),
+            })
+            .collect();
+        let list = |call: &Priced| call.lines.get(&line("list")).copied();
+        let is_for = |charge: &Charge, call: &Priced| list(call).is_some() && charge.covers(call);
+        let made = value(&calls, &charges, &Valuation::Apportioned(line("list")));
+        let on_calls: u64 = made.costs.iter().flatten().sum();
+        let left: u64 = charges
+            .iter()
+            .filter(|charge| {
+                calls
+                    .iter()
+                    .filter(|call| is_for(charge, call))
+                    .filter_map(|call| list(call))
+                    .sum::<u64>()
+                    == 0
+            })
+            .map(|charge| charge.micros)
+            .sum();
+        let all: u64 = charges.iter().map(|charge| charge.micros).sum();
+        let only_those = calls.iter().zip(&made.costs).all(|(call, cost)| {
+            cost.unwrap_or(0) == 0 || charges.iter().any(|charge| is_for(charge, call))
+        });
+        on_calls + left == all && made.apart == u128::from(left) && only_those
     }
 }

@@ -1,0 +1,530 @@
+//! What was taken in from the outside: facts, each a value with a key, kept in
+//! a [`FactBook`] that is only added to.
+//!
+//! ```text
+//! git, GitHub, ledger ──> Intake ──take──> FactBook ──as_of──> what was known then
+//!                                 New | Same | Version | Conflict
+//! ```
+//!
+//! Everything after this is worked out from the book. Nothing asks the outside
+//! again, so the same book gives the same numbers.
+//!
+//! A fact has a part that is fixed and a part that can change at its source. A
+//! new value of what can change is a new version beside the old one. Another
+//! value of what is fixed is a conflict: it is not taken in, and it is reported.
+
+use std::collections::BTreeMap;
+
+use crate::entry::{Account, CallId, Mark};
+use crate::item::LineId;
+use crate::object::At;
+use crate::price::TokenCounts;
+
+/// What came of a pull request so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullEnd {
+    /// It is open.
+    Open,
+    /// It was merged.
+    Merged {
+        /// When.
+        at: At,
+        /// The commit it is on the default branch.
+        commit: String,
+    },
+    /// It was closed without a merge.
+    Closed {
+        /// When.
+        at: At,
+    },
+}
+
+/// What a rebase leaves of a commit while its hash changes. It is there to tell
+/// that two commits are one, and nothing is read out of the subject.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Authored {
+    /// When its author made it.
+    pub at: At,
+    /// The first line of its message.
+    pub subject: String,
+}
+
+/// Something that is so outside, as its source told it. What it means for an
+/// outcome is not said here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fact {
+    /// A commit of the default branch. All of it is fixed. What its author made
+    /// can become known.
+    Commit {
+        /// The repository.
+        repo: String,
+        /// Its full hash.
+        hash: String,
+        /// When it was made.
+        at: At,
+        /// How many lines it wrote.
+        lines_written: u64,
+        /// What its author made. `None` when that was not asked for.
+        authored: Option<Authored>,
+    },
+    /// A commit removed lines another one had written. All of it is fixed.
+    LinesRemoved {
+        /// The repository.
+        repo: String,
+        /// The commit that removed them.
+        by: String,
+        /// The commit that had written them.
+        of: String,
+        /// How many.
+        lines: u64,
+    },
+    /// A commit says it takes another one back. All of it is fixed.
+    Reverted {
+        /// The repository.
+        repo: String,
+        /// The commit that says so.
+        by: String,
+        /// The commit it takes back.
+        of: String,
+    },
+    /// A run of checks that ended with a verdict. All of it is fixed.
+    Checked {
+        /// The repository.
+        repo: String,
+        /// The run.
+        run: u64,
+        /// Which attempt of it, from 1.
+        attempt: u32,
+        /// The branch it was of.
+        branch: String,
+        /// The commit it was of.
+        commit: String,
+        /// When it began.
+        at: At,
+        /// Whether it passed.
+        passed: bool,
+    },
+    /// A pull request. When it was opened is fixed.
+    Pull {
+        /// The repository.
+        repo: String,
+        /// Its number.
+        number: u64,
+        /// When it was opened.
+        opened_at: At,
+        /// When its source last changed it.
+        updated_at: At,
+        /// Its branch.
+        branch: String,
+        /// Its commits, by full hash.
+        commits: Vec<String>,
+        /// What the authors of its commits made, by full hash. A commit it was
+        /// not asked for is not there.
+        authored: BTreeMap<String, Authored>,
+        /// The issues it closes.
+        closes: Vec<u64>,
+        /// What came of it.
+        end: PullEnd,
+    },
+    /// A call. Its account, its marks and its amounts can change, the rest is
+    /// fixed. Tokens that were not known can become known.
+    Call {
+        /// Its id.
+        call: CallId,
+        /// When it was made.
+        at: At,
+        /// The session it was made in.
+        session: String,
+        /// The model.
+        model: String,
+        /// Its tokens, when they are known.
+        tokens: Option<TokenCounts>,
+        /// Its amounts in micro-USD, by the line its source gives them on. A line
+        /// that gives none is not there.
+        lines: BTreeMap<LineId, u64>,
+        /// What it was used for, if that was said.
+        account: Option<Account>,
+        /// What it says of the work it was for.
+        marks: Vec<Mark>,
+    },
+    /// A commit was made in a session. The time can become a better one.
+    SessionCommit {
+        /// The session.
+        session: String,
+        /// The hash, as it was given: most often a short one.
+        commit: String,
+        /// When.
+        at: At,
+    },
+}
+
+/// What a fact is about. Two facts with one key speak of the same thing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FactKey {
+    /// A commit: its repository and hash.
+    Commit(String, String),
+    /// Lines removed: the repository, by which commit and of which.
+    LinesRemoved(String, String, String),
+    /// A commit taken back: the repository, by which commit and which.
+    Reverted(String, String, String),
+    /// An attempt of a run: its repository, the run and the attempt.
+    Checked(String, u64, u32),
+    /// A pull request: its repository and number.
+    Pull(String, u64),
+    /// A call.
+    Call(CallId),
+    /// A commit of a session.
+    SessionCommit(String, String),
+}
+
+impl Fact {
+    /// What it is about.
+    pub fn key(&self) -> FactKey
+        ensures matches!(self, Fact::Call { .. }) == matches!(result, FactKey::Call(_))
+        ensures matches!(self, Fact::Pull { .. }) == matches!(result, FactKey::Pull(_, _))
+    {
+        match self {
+            Fact::Commit { repo, hash, .. } => FactKey::Commit(repo.clone(), hash.clone()),
+            Fact::LinesRemoved { repo, by, of, .. } => {
+                FactKey::LinesRemoved(repo.clone(), by.clone(), of.clone())
+            }
+            Fact::Reverted { repo, by, of } => {
+                FactKey::Reverted(repo.clone(), by.clone(), of.clone())
+            }
+            Fact::Checked { repo, run, attempt, .. } => {
+                FactKey::Checked(repo.clone(), *run, *attempt)
+            }
+            Fact::Pull { repo, number, .. } => FactKey::Pull(repo.clone(), *number),
+            Fact::Call { call, .. } => FactKey::Call(call.clone()),
+            Fact::SessionCommit { session, commit, .. } => {
+                FactKey::SessionCommit(session.clone(), commit.clone())
+            }
+        }
+    }
+
+    /// Whether `told` can be a later value of this fact: what is fixed in it is
+    /// the same.
+    pub fn can_become(&self, told: &Fact) -> bool
+        ensures !result || self.key() == told.key()
+        ensures self != told || result
+    {
+        match (self, told) {
+            (
+                Fact::Commit { repo, hash, at, lines_written, authored },
+                Fact::Commit {
+                    repo: repo_told,
+                    hash: hash_told,
+                    at: at_told,
+                    lines_written: lines_told,
+                    authored: authored_told,
+                },
+            ) => {
+                (repo, hash, at, lines_written) == (repo_told, hash_told, at_told, lines_told)
+                    && (authored.is_none() || authored == authored_told)
+            }
+            (
+                Fact::Pull { repo, number, opened_at, .. },
+                Fact::Pull { repo: repo_told, number: number_told, opened_at: opened_told, .. },
+            ) => (repo, number, opened_at) == (repo_told, number_told, opened_told),
+            (
+                Fact::Call { call, at, session, model, tokens, .. },
+                Fact::Call {
+                    call: call_told,
+                    at: at_told,
+                    session: session_told,
+                    model: model_told,
+                    tokens: tokens_told,
+                    ..
+                },
+            ) => {
+                (call, at, session, model) == (call_told, at_told, session_told, model_told)
+                    && (tokens.is_none() || tokens == tokens_told)
+            }
+            (Fact::SessionCommit { .. }, Fact::SessionCommit { .. }) => self.key() == told.key(),
+            _ => self == told,
+        }
+    }
+}
+
+/// What came of an attempt of a run of checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// It has not ended.
+    NotYet,
+    /// It ended and says nothing of the code: it was skipped, say, or cancelled.
+    NoVerdict,
+    /// It ended, and passed or not.
+    Verdict(bool),
+}
+
+/// An attempt of a run of checks as its source tells it, ended or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    /// The repository.
+    pub repo: String,
+    /// The run.
+    pub run: u64,
+    /// Which attempt of it, from 1.
+    pub attempt: u32,
+    /// The branch it was of.
+    pub branch: String,
+    /// The commit it was of.
+    pub commit: String,
+    /// When it began.
+    pub at: At,
+    /// What came of it.
+    pub end: RunEnd,
+}
+
+/// The commit a run was of, on its branch.
+fn commit_of(run: &Run) -> (&str, &str, &str)
+    with {}
+{
+    (run.repo.as_str(), run.branch.as_str(), run.commit.as_str())
+}
+
+/// When the checks of each commit began, on each branch.
+fn begun(runs: &[Run]) -> BTreeMap<(&str, &str, &str), At>
+    with {}
+    ensures runs.iter().all(|run| result.get(&commit_of(run)).is_some_and(|at| *at <= run.at))
+{
+    let mut begun: BTreeMap<(&str, &str, &str), At> = BTreeMap::new();
+    for run in runs {
+        let first = begun.entry(commit_of(run)).or_insert(run.at);
+        *first = run.at.min(*first);
+    }
+    begun
+}
+
+/// The verdicts that can be taken in of `runs`, which are all that were asked for.
+///
+/// Which checks of a branch were the first to end must not decide which count as
+/// its first ones. So while a run has not ended, nothing is taken of its commit
+/// on that branch, nor of one whose checks began at the same time or later. Those
+/// are to be asked for again. Only a first attempt is waited for: when there is a
+/// second one, the first has ended.
+pub fn checks_to_take(runs: &[Run]) -> Vec<Fact>
+    with {}
+    ensures result.len() <= runs.len()
+    ensures result.iter().all(|fact| match fact {
+        Fact::Checked { repo, branch, commit, .. } => !runs.iter().any(|run| {
+            run.attempt == 1
+                && run.end == RunEnd::NotYet
+                && commit_of(run) == (repo.as_str(), branch.as_str(), commit.as_str())
+        }),
+        _ => false,
+    })
+{
+    let begun = begun(runs);
+    let begun_at = |run: &Run| begun.get(&commit_of(run)).copied().unwrap_or(run.at);
+    // Of each branch, since when it is waited for.
+    let mut waits: BTreeMap<(&str, &str), At> = BTreeMap::new();
+    for run in runs.iter().filter(|run| run.attempt == 1 && run.end == RunEnd::NotYet) {
+        let since = begun_at(run);
+        let first = waits.entry((run.repo.as_str(), run.branch.as_str())).or_insert(since);
+        *first = since.min(*first);
+    }
+    let mut taken = Vec::new();
+    for run in runs {
+        let RunEnd::Verdict(passed) = run.end else { continue };
+        let waited_for = waits.get(&(run.repo.as_str(), run.branch.as_str()));
+        if waited_for.is_some_and(|since| *since <= begun_at(run)) {
+            continue;
+        }
+        taken.push(Fact::Checked {
+            repo: run.repo.clone(),
+            run: run.run,
+            attempt: run.attempt,
+            branch: run.branch.clone(),
+            commit: run.commit.clone(),
+            at: run.at,
+            passed,
+        });
+    }
+    taken
+}
+
+/// What is asked for at once, and heard up to a moment as a whole.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stream {
+    /// The commits of the default branch of a repository, and what they did to
+    /// the lines of others.
+    Commits(String),
+    /// The pull requests of a repository.
+    Pulls(String),
+    /// The checks of a repository.
+    Checks(String),
+    /// The calls and the commits of the sessions.
+    Ledger,
+}
+
+/// One time a stream was asked, and all of its answer. An answer that broke off
+/// is no intake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Intake {
+    /// What was asked for.
+    pub stream: Stream,
+    /// When it was asked.
+    pub heard_at: At,
+    /// The answer.
+    pub facts: Vec<Fact>,
+}
+
+/// What a fact is to a book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// Nothing is held of what it is about.
+    New,
+    /// It is what is held.
+    Same,
+    /// It is a new value of what is held.
+    Version,
+    /// It says something else of what is fixed.
+    Conflict,
+}
+
+/// A fact that was not taken in, beside the one that is held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The one that is held.
+    pub held: Fact,
+    /// The one that was told.
+    pub told: Fact,
+}
+
+/// What came of an intake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    /// The intake with only what it added: to take this in again comes to the
+    /// same book.
+    pub added: Intake,
+    /// How many facts were new.
+    pub new: usize,
+    /// How many were a new value of one that was held.
+    pub versions: usize,
+    /// How many were held already.
+    pub same: usize,
+    /// Those that were not taken in.
+    pub conflicts: Vec<Conflict>,
+}
+
+/// A value of a fact, and when it was heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    heard_at: At,
+    fact: Fact,
+}
+
+/// Every fact that was taken in, with all its versions. Nothing is changed in it
+/// or taken out of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FactBook {
+    held: BTreeMap<FactKey, Vec<Version>>,
+    /// When each stream was asked, the earliest first.
+    heard: BTreeMap<Stream, Vec<At>>,
+}
+
+impl FactBook {
+    /// The value in use of what `key` is about: the last one that was heard.
+    pub fn get(&self, key: &FactKey) -> Option<&Fact>
+        ensures result.is_none_or(|fact| fact.key() == *key)
+    {
+        self.held.get(key).and_then(|versions| versions.last()).map(|version| &version.fact)
+    }
+
+    /// The values in use, in the order of their keys.
+    pub fn facts(&self) -> impl Iterator<Item = &Fact>
+        requires self.held.values().all(|versions| !versions.is_empty())
+    {
+        self.held.values().filter_map(|versions| versions.last()).map(|version| &version.fact)
+    }
+
+    /// Up to when a stream was heard. `None` when it was never asked, which is
+    /// not the same as it having nothing.
+    pub fn heard_until(&self, stream: &Stream) -> Option<At>
+        ensures result.is_none_or(|last| {
+            self.heard.get(stream).into_iter().flatten().all(|asked| *asked <= last)
+        })
+    {
+        self.heard.get(stream).and_then(|asked| asked.last()).copied()
+    }
+
+    /// What a fact is to this book. The one place that says so.
+    pub fn receives(&self, told: &Fact) -> Heard
+        ensures (result == Heard::New) == self.get(&told.key()).is_none()
+        ensures (result == Heard::Same) == (self.get(&told.key()) == Some(told))
+        ensures (result == Heard::Conflict)
+            == self.get(&told.key()).is_some_and(|held| !held.can_become(told))
+    {
+        match self.get(&told.key()) {
+            None => Heard::New,
+            Some(held) if held == told => Heard::Same,
+            Some(held) if held.can_become(told) => Heard::Version,
+            Some(_) => Heard::Conflict,
+        }
+    }
+
+    /// Take an answer in.
+    pub fn take(&mut self, intake: Intake) -> Taken
+        ensures self.heard_until(&result.added.stream) >= Some(result.added.heard_at)
+        ensures result.added.facts.len() == result.new + result.versions
+        ensures result.added.facts.iter().all(|fact| self.get(&fact.key()).is_some())
+        ensures result.conflicts.iter().all(|conflict| conflict.held.key() == conflict.told.key())
+    {
+        let Intake { stream, heard_at, facts } = intake;
+        let mut taken = Taken {
+            added: Intake { stream: stream.clone(), heard_at, facts: Vec::new() },
+            new: 0,
+            versions: 0,
+            same: 0,
+            conflicts: Vec::new(),
+        };
+        for told in facts {
+            match self.receives(&told) {
+                Heard::New => taken.new += 1,
+                Heard::Version => taken.versions += 1,
+                Heard::Same => {
+                    taken.same += 1;
+                    continue;
+                }
+                Heard::Conflict => {
+                    if let Some(held) = self.get(&told.key()).cloned() {
+                        taken.conflicts.push(Conflict { held, told });
+                    }
+                    continue;
+                }
+            }
+            let versions = self.held.entry(told.key()).or_default();
+            versions.push(Version { heard_at, fact: told.clone() });
+            taken.added.facts.push(told);
+        }
+        let asked = self.heard.entry(stream).or_default();
+        asked.insert(asked.partition_point(|before| *before <= heard_at), heard_at);
+        taken
+    }
+
+    /// The book as it was at `moment`: only what was heard up to then. Before a
+    /// stream was first asked, nothing of it was known, however old it is.
+    pub fn as_of(&self, moment: At) -> FactBook
+        ensures result.heard.values().flatten().all(|asked| *asked <= moment)
+        ensures result.held.values().flatten().all(|version| version.heard_at <= moment)
+        ensures result.held.values().all(|versions| !versions.is_empty())
+    {
+        let mut held = BTreeMap::new();
+        for (key, versions) in &self.held {
+            let until: Vec<Version> =
+                versions.iter().filter(|version| version.heard_at <= moment).cloned().collect();
+            if !until.is_empty() {
+                held.insert(key.clone(), until);
+            }
+        }
+        let mut heard = BTreeMap::new();
+        for (stream, asked) in &self.heard {
+            let until: Vec<At> = asked.iter().filter(|asked| **asked <= moment).copied().collect();
+            if !until.is_empty() {
+                heard.insert(stream.clone(), until);
+            }
+        }
+        FactBook { held, heard }
+    }
+}

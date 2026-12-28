@@ -1,0 +1,334 @@
+//! The rules of management accounting that hold over several functions, tried by
+//! `rsfx test`. There only for tests.
+//!
+//! The arguments are small numbers, so that calls meet objects and events meet
+//! the windows of the items.
+
+use std::collections::BTreeMap;
+
+use crate::entry::{
+    Account, Actor, CallId, Entry, Links, Mark, Move, MoveBook, MoveDoes, MoveId, Outside, Place, Span,
+    Voucher, place, total,
+};
+use crate::item::{
+    Condition, ItemId, LineId, LossBasis, ObjectItem, OutcomeItem, State, Tie, Valuation,
+};
+use crate::object::{At, Event, EventKind, History, ObjectId, Unit};
+use crate::outcome::{Outcome, read};
+use crate::statement::state;
+use crate::valuation::{Charge, Priced, value};
+
+const DAY: u64 = 86_400;
+
+fn object(n: u8) -> ObjectId
+    with {}
+{
+    ObjectId { repo: "r".to_string(), unit: Unit::PullRequest, key: (n % 3).to_string() }
+}
+
+fn mark(tie: Tie, n: u8) -> Mark
+    with {}
+{
+    Mark { tie, repo: "r".to_string(), key: n.to_string() }
+}
+
+/// Pull requests, tied by commits first and then by number.
+fn pull_requests() -> ObjectItem
+    with {}
+{
+    ObjectItem { unit: Unit::PullRequest, ties: vec![Tie::Commit, Tie::PullRequest] }
+}
+
+/// Merged counts, and is final after `days`.
+fn delivery(days: u8) -> OutcomeItem
+    with {}
+{
+    OutcomeItem {
+        of: ItemId("pr".to_string()),
+        recognize: Condition::Happened(EventKind::Merged),
+        settle: Condition::DaysSince(EventKind::Merged, u32::from(days % 5)),
+        reverse: Condition::Happened(EventKind::Reverted),
+        abandon: Condition::Happened(EventKind::Closed),
+        loss: LossBasis::LinesRemoved,
+    }
+}
+
+/// Commits 0 to 5 lead to an object each, and 6 to two. The numbers lead to the
+/// object of that number.
+fn links() -> Links
+    with {}
+{
+    let to = |objects: &[u8]| -> BTreeMap<ObjectId, Span> {
+        objects.iter().map(|n| (object(*n), Span::default())).collect()
+    };
+    let mut objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>> = BTreeMap::new();
+    for n in 0..6 {
+        objects.insert(mark(Tie::Commit, n), to(&[n]));
+    }
+    objects.insert(mark(Tie::Commit, 6), to(&[0, 1]));
+    for n in 0..3 {
+        objects.insert(mark(Tie::PullRequest, n), to(&[n]));
+    }
+    Links { objects, heard: BTreeMap::from([("r".to_string(), At(100))]) }
+}
+
+/// A call.
+#[derive(Debug, Clone)]
+pub struct CallCase {
+    /// Its cost.
+    pub cost: Option<u32>,
+    /// Its account.
+    pub account: Option<bool>,
+    /// The commits it names.
+    pub commits: Vec<u8>,
+    /// The pull request it names.
+    pub number: Option<u8>,
+    /// When it was made.
+    pub at: u8,
+}
+
+fn placed(cases: &[CallCase], moves: &MoveBook) -> Vec<Entry>
+    with {}
+{
+    let mut entries = Vec::new();
+    for (idx, case) in cases.iter().enumerate() {
+        let mut marks: Vec<Mark> =
+            case.commits.iter().map(|n| mark(Tie::Commit, n % 9)).collect();
+        marks.extend(case.number.map(|n| mark(Tie::PullRequest, n % 5)));
+        let voucher = Voucher {
+            call: CallId(idx.to_string()),
+            at: At(u64::from(case.at)),
+            account: case.account.map(|a| Account(a.to_string())),
+            cost_micros: case.cost.map(u64::from),
+            marks,
+        };
+        entries.push(place(voucher, &pull_requests(), &links(), moves));
+    }
+    entries
+}
+
+/// Something that happened, a number of half days in.
+#[derive(Debug, Clone)]
+pub struct EventCase {
+    /// Which kind.
+    pub kind: u8,
+    /// When.
+    pub half_days: u8,
+    /// How many lines.
+    pub lines: u8,
+}
+
+fn event(case: &EventCase) -> Event
+    with {}
+{
+    let kind = match case.kind % 7 {
+        0 | 1 => EventKind::Merged,
+        2 => EventKind::Reverted,
+        3 => EventKind::Restored,
+        4 => EventKind::LinesRemoved,
+        5 => EventKind::Closed,
+        _ => EventKind::Reopened,
+    };
+    let lines = if kind == EventKind::LinesRemoved { u64::from(case.lines) } else { 0 };
+    Event { at: At(u64::from(case.half_days % 24) * DAY / 2), kind, lines, by: None }
+}
+
+fn history(cases: &[EventCase], written: u8, heard: u8) -> History
+    with {}
+{
+    let heard_until = At(u64::from(heard % 24) * DAY / 2);
+    History::new(cases.iter().map(event).collect(), u64::from(written), heard_until)
+}
+
+/// Every call comes out once with its cost, wherever it goes, and the statement
+/// has all of it.
+#[property(cases = 1000, seed = 1)]
+pub fn prop_nothing_is_lost_or_counted_twice(
+    calls: Vec<CallCase>,
+    events: Vec<EventCase>,
+    written: u8,
+    days: u8,
+) -> bool
+    with {}
+    ensures result
+{
+    let entries = placed(&calls, &MoveBook::default());
+    let outcome = read(&history(&events, written, 23), &delivery(days), At(u64::MAX));
+    let outcomes: BTreeMap<ObjectId, Outcome> =
+        (0..3).map(|n| (object(n), outcome.clone())).collect();
+    let Ok(made) = state(&entries, &outcomes) else { return false };
+    let given: u128 = calls.iter().filter_map(|call| call.cost).map(u128::from).sum();
+    let unpriced = calls.iter().filter(|call| call.cost.is_none()).count() as u64;
+    made.balances()
+        && made.total.micros == given
+        && made.total.unpriced == unpriced
+        && made.total.calls == calls.len() as u64
+}
+
+/// The lines of an object lose exactly the share of its cost, however many
+/// accounts it is over, and with what came late never more than all of it.
+#[property(cases = 1000, seed = 2)]
+pub fn prop_a_loss_is_a_part_of_the_cost(
+    calls: Vec<CallCase>,
+    events: Vec<EventCase>,
+    written: u8,
+    days: u8,
+) -> bool
+    with {}
+    ensures result
+{
+    let entries = placed(&calls, &MoveBook::default());
+    let outcome = read(&history(&events, written, 23), &delivery(days), At(u64::MAX));
+    let outcomes: BTreeMap<ObjectId, Outcome> =
+        (0..3).map(|n| (object(n), outcome.clone())).collect();
+    let Ok(made) = state(&entries, &outcomes) else { return false };
+    (0..3).map(object).all(|id| {
+        let lines = || made.lines.iter().filter(|line| line.object == id);
+        let cost: u128 = lines().map(|line| line.amount.micros).sum();
+        let lost: u128 = lines().map(|line| line.loss_micros).sum();
+        let late = made.late.iter().filter(|line| line.object == id);
+        let late: u128 = late.map(|line| line.loss_micros).sum();
+        lost == outcome.loss.of(cost) && lost + late <= cost
+    })
+}
+
+/// Once final, an outcome stays as it is, whatever happens and is heard later.
+#[property(cases = 2000, seed = 3)]
+pub fn prop_what_is_final_stays(
+    before: Vec<EventCase>,
+    after: Vec<EventCase>,
+    written: u8,
+    heard: u8,
+    days: u8,
+) -> bool
+    with {}
+    ensures result
+{
+    let item = delivery(days);
+    let first = history(&before, written, heard);
+    let was = read(&first, &item, At(u64::MAX));
+    let later = after.iter().map(event).filter(|event| event.at > first.heard_until());
+    let events = first.events().iter().cloned().chain(later).collect();
+    let is = read(&History::new(events, u64::from(written), At(u64::MAX)), &item, At(u64::MAX));
+    was.state != State::Settled
+        || (is.state == State::Settled
+            && is.settled_at == was.settled_at
+            && is.loss == was.loss
+            && is.late.starts_with(&was.late))
+}
+
+/// A reading of an earlier moment is the same however much was heard since.
+#[property(cases = 1000, seed = 4)]
+pub fn prop_the_past_reads_the_same(
+    events: Vec<EventCase>,
+    written: u8,
+    now: u8,
+    days: u8,
+) -> bool
+    with {}
+    ensures result
+{
+    let now = now % 24;
+    let at = At(u64::from(now) * DAY / 2);
+    let item = delivery(days);
+    let then = read(&history(&events, written, now), &item, at);
+    then == read(&history(&events, written, 23), &item, at)
+}
+
+/// A move by hand changes the place of that call only, and taking it back gives
+/// what was there before. Both are kept, and the total never changes.
+#[property(cases = 1000, seed = 5)]
+pub fn prop_a_move_taken_back_leaves_only_its_record(calls: Vec<CallCase>, which: u8, to: u8) -> bool
+    with {}
+    ensures result
+{
+    let mut moves = MoveBook::default();
+    let before = placed(&calls, &moves);
+    let idx = usize::from(which) % calls.len().max(1);
+    let Some(entry) = before.get(idx) else { return true };
+    let to = if to % 4 == 3 { Place::Outside(Outside::ByHand) } else { Place::On(object(to)) };
+    let record = |id: &str, does: MoveDoes| Move {
+        id: MoveId(id.to_string()),
+        does,
+        reason: "it was for that".to_string(),
+        by: Actor("someone".to_string()),
+        at: At(1),
+    };
+    let does = MoveDoes::Move { call: entry.call.clone(), from: entry.place.clone(), to: to.clone() };
+    if moves.record(record("a", does)).is_err() {
+        return entry.place == to;
+    }
+    let moved = placed(&calls, &moves);
+    let others_stay = moved.iter().zip(&before).enumerate().all(|(n, (is, was))| {
+        if n == idx { is.place == to } else { is == was }
+    });
+    let taken_back = moves.record(record("b", MoveDoes::Withdraw(MoveId("a".to_string()))));
+    others_stay
+        && total(&moved) == total(&before)
+        && taken_back.is_ok()
+        && placed(&calls, &moves) == before
+        && moves.records().len() == 2
+}
+
+/// A charge for a few days, for one of two makers or for both.
+#[derive(Debug, Clone)]
+pub struct ChargeCase {
+    /// Its first day.
+    pub from: u8,
+    /// For how many days.
+    pub days: u8,
+    /// For which maker.
+    pub maker: Option<bool>,
+    /// How much.
+    pub micros: u16,
+}
+
+/// A fee given to the calls is given to those it is for, in full, and a call has
+/// no part of it when it has nothing on the line that is read, whatever is on
+/// another one.
+#[property(cases = 2000, seed = 6)]
+pub fn prop_a_fee_is_given_out_in_full_to_the_calls_it_is_for(
+    calls: Vec<(u8, bool, Option<u8>)>,
+    charges: Vec<ChargeCase>,
+) -> bool
+    with {}
+    ensures result
+{
+    let line = |name: &str| LineId(name.to_string());
+    let maker = |is_one: bool| if is_one { "one-" } else { "two-" };
+    let calls: Vec<Priced> = calls
+        .iter()
+        .map(|(day, is_one, list)| {
+            let mut lines = BTreeMap::from([(line("reported"), 9)]);
+            lines.extend(list.map(|list| (line("list"), u64::from(list))));
+            let model = format!("{}m", maker(*is_one));
+            Priced { at: At(u64::from(day % 8)), model, lines }
+        })
+        .collect();
+    let charges: Vec<Charge> = charges
+        .iter()
+        .map(|case| Charge {
+            from: At(u64::from(case.from % 8)),
+            until: At(u64::from(case.from % 8) + u64::from(case.days % 4)),
+            models: case.maker.map(|is_one| maker(is_one).to_string()).into_iter().collect(),
+            micros: u64::from(case.micros),
+        })
+        .collect();
+    let list = |call: &Priced| call.lines.get(&line("list")).copied();
+    let is_for = |charge: &Charge, call: &Priced| list(call).is_some() && charge.covers(call);
+    let made = value(&calls, &charges, &Valuation::Apportioned(line("list")));
+    let on_calls: u64 = made.costs.iter().flatten().sum();
+    let left: u64 = charges
+        .iter()
+        .filter(|charge| {
+            calls.iter().filter(|call| is_for(charge, call)).filter_map(|call| list(call)).sum::<u64>()
+                == 0
+        })
+        .map(|charge| charge.micros)
+        .sum();
+    let all: u64 = charges.iter().map(|charge| charge.micros).sum();
+    let only_those = calls.iter().zip(&made.costs).all(|(call, cost)| {
+        cost.unwrap_or(0) == 0 || charges.iter().any(|charge| is_for(charge, call))
+    });
+    on_calls + left == all && made.apart == u128::from(left) && only_those
+}

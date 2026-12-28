@@ -38,13 +38,14 @@
 //! - An invalid price table: a price of a model is missing, is not a number of 0
 //!   or more, or has a name that is not known, or the version is empty.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use runcollect_core::app::{AppError, PricedRows, TokenSource};
 use runcollect_core::domain::{CommitHash, RepoName, UnattributedRow, WorkMarks};
+use runcollect_core::item::LineId;
 use runcollect_core::price::{ModelPrice, PriceTable, TokenCounts, row_cost_micros, usd_to_micros};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -292,7 +293,7 @@ enum Frame {
 
 /// The tags of a row: each element of `tags` is a string, or an object with a
 /// string `tag`. A missing or null `tags` is no tag.
-fn parse_tags(
+pub(super) fn parse_tags(
     obj: &Map<String, Value>,
     line_no: usize,
     path: &Path,
@@ -325,7 +326,7 @@ fn parse_tags(
 }
 
 /// The non-empty value of `tag` when it starts with `prefix`.
-fn tag_value<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
+pub(super) fn tag_value<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
     tag.trim()
         .strip_prefix(prefix)
         .map(str::trim)
@@ -352,7 +353,7 @@ fn work_marks(tags: &[String]) -> WorkMarks {
 
 /// The id of the call, or `None` when the row has none. The error says what is
 /// wrong, without the line.
-fn parse_call_id(obj: &Map<String, Value>) -> Result<Option<String>, String> {
+pub(super) fn parse_call_id(obj: &Map<String, Value>) -> Result<Option<String>, String> {
     for key in ["call_id", "call", "id"] {
         let id = match obj.get(key) {
             None | Some(Value::Null) => continue,
@@ -366,7 +367,7 @@ fn parse_call_id(obj: &Map<String, Value>) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-fn parse_account(obj: &Map<String, Value>) -> String {
+pub(super) fn parse_account(obj: &Map<String, Value>) -> String {
     match obj.get("account") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Object(map)) => {
@@ -414,7 +415,7 @@ fn parse_count(fields: &Map<String, Value>, name: &str) -> Result<Option<u64>, S
 
 /// The tokens of a row, or `None` when no field of it gives any: they are then
 /// not known, which is not 0. The error says what is wrong, without the line.
-fn parse_token_counts(obj: &Map<String, Value>) -> Result<Option<TokenCounts>, String> {
+pub(super) fn parse_token_counts(obj: &Map<String, Value>) -> Result<Option<TokenCounts>, String> {
     // The names of input, output, cache read and cache write.
     let (fields, names) = match obj.get("tokens") {
         None | Some(Value::Null) => (
@@ -470,7 +471,7 @@ fn parse_token_counts(obj: &Map<String, Value>) -> Result<Option<TokenCounts>, S
 
 /// The cost written in a row, or `None` when none is; the module doc has the
 /// order. The error says what is wrong, without the line.
-fn parse_written_cost(obj: &Map<String, Value>) -> Result<Option<u64>, String> {
+pub(super) fn parse_written_cost(obj: &Map<String, Value>) -> Result<Option<u64>, String> {
     let written = |name: &str| obj.get(name).filter(|value| !value.is_null());
     if let Some(value) = written("cost_micros") {
         return value
@@ -497,6 +498,40 @@ fn parse_written_cost(obj: &Map<String, Value>) -> Result<Option<u64>, String> {
     Ok(None)
 }
 
+/// The amounts of a row in micro-USD, by line: those of `costs`, as
+/// `{"<line>": {"usd": "0.0125"}}` or `{"<line>": {"absent": "<why>"}}`. A row
+/// of a ledger without `costs` has the written cost on the line `reported`, and
+/// no other. The error says what is wrong, without the line.
+pub(super) fn parse_cost_lines(obj: &Map<String, Value>) -> Result<BTreeMap<LineId, u64>, String> {
+    let costs = match obj.get("costs") {
+        None | Some(Value::Null) => {
+            let reported = parse_written_cost(obj)?;
+            return Ok(reported
+                .map(|micros| (LineId("reported".to_string()), micros))
+                .into_iter()
+                .collect());
+        }
+        Some(Value::Object(costs)) => costs,
+        Some(other) => return Err(format!("`costs` is not an object: {other}")),
+    };
+    let mut lines = BTreeMap::new();
+    for (line, cost) in costs {
+        let wrong =
+            || format!("the line `{line}` of `costs` is not an amount of 0 or more: {cost}");
+        let micros = match (cost.get("usd"), cost.get("absent")) {
+            (Some(usd), None) => usd
+                .as_str()
+                .and_then(|usd| usd.parse().ok())
+                .and_then(usd_to_micros)
+                .ok_or_else(wrong)?,
+            (None, Some(_)) => continue,
+            _ => return Err(wrong()),
+        };
+        lines.insert(LineId(line.clone()), micros);
+    }
+    Ok(lines)
+}
+
 /// The cost of a row ([`row_cost_micros`]). An amount too large to count is an
 /// error, not a row with no cost. The error says what is wrong, without the
 /// line.
@@ -516,7 +551,7 @@ fn read_cost(
     Ok(cost)
 }
 
-fn parse_timestamp(obj: &Map<String, Value>) -> Option<u64> {
+pub(super) fn parse_timestamp(obj: &Map<String, Value>) -> Option<u64> {
     if let Some(ts) = obj
         .get("timestamp")
         .or_else(|| obj.get("ts"))
@@ -551,6 +586,101 @@ impl TokenSource for JsonlTokenSource {
     }
 }
 
+/// Give every row of the ledger `path` to `row`, with the number of its line. The
+/// header and the `end` line are not rows, and a ledger that has the first
+/// without the second is an error: not every row arrived.
+pub(super) fn each_row(
+    path: &Path,
+    mut row: impl FnMut(usize, &Map<String, Value>) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let file = File::open(path).map_err(|err| {
+        AppError::TokenSource(format!("failed to open {}: {err}", path.display()))
+    })?;
+    let reader = BufReader::new(file);
+    let mut frame = Frame::Plain;
+
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = line_res.map_err(|err| {
+            AppError::TokenSource(format!(
+                "failed to read line {line_no} of {}: {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(trimmed).map_err(|err| {
+            AppError::TokenSource(format!(
+                "invalid JSON on line {line_no} of {}: {err}",
+                path.display()
+            ))
+        })?;
+        let Some(obj) = value.as_object() else {
+            return Err(AppError::TokenSource(format!(
+                "expected JSON object on line {line_no} of {}",
+                path.display()
+            )));
+        };
+
+        // Lines after the end are of another output, which may be incomplete.
+        if frame == Frame::Ended {
+            return Err(AppError::TokenSource(format!(
+                "line {line_no} of {} is after the `end` line",
+                path.display()
+            )));
+        }
+        // The header and the `end` line of `tokenprobe rows` are not calls.
+        if let Some(header) = obj.get("tokenprobe_rows") {
+            let found = match header.as_object() {
+                Some(fields) => match fields.get("version") {
+                    Some(version) if version.as_u64() == Some(1) => None,
+                    Some(version) => Some(format!("`version` {version}")),
+                    None => Some("no `version`".to_string()),
+                },
+                None => Some(header.to_string()),
+            };
+            if let Some(found) = found {
+                return Err(AppError::TokenSource(format!(
+                    "unsupported `tokenprobe_rows` header on line {line_no} of {}: \
+                     expected `version` 1, found {found}",
+                    path.display()
+                )));
+            }
+            // The first of two joined outputs has no `end` line.
+            if frame == Frame::Open {
+                return Err(AppError::TokenSource(format!(
+                    "second `tokenprobe_rows` header on line {line_no} of {}",
+                    path.display()
+                )));
+            }
+            frame = Frame::Open;
+            continue;
+        }
+        // Without a header there is no `end` line, and a row can have the field.
+        if frame == Frame::Open && obj.contains_key("end") {
+            frame = Frame::Ended;
+            continue;
+        }
+        row(line_no, obj)?;
+    }
+    if frame == Frame::Open {
+        return Err(AppError::TokenSource(format!(
+            "{} has a `tokenprobe_rows` header but no `end` line: not every row arrived",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether a row is a call. One that does not say what it is, is.
+pub(super) fn is_call(obj: &Map<String, Value>) -> bool {
+    obj.get("row")
+        .and_then(Value::as_str)
+        .is_none_or(|kind| kind == "call")
+}
+
 impl JsonlTokenSource {
     /// Append the calls of the ledger `path` to `rows`. `places` has where each
     /// call was read, over all the ledgers so far.
@@ -561,83 +691,10 @@ impl JsonlTokenSource {
         places: &mut HashMap<String, Place>,
         rows: &mut Vec<UnattributedRow>,
     ) -> Result<(), AppError> {
-        let file = File::open(path).map_err(|err| {
-            AppError::TokenSource(format!("failed to open {}: {err}", path.display()))
-        })?;
-        let reader = BufReader::new(file);
-        let mut frame = Frame::Plain;
-
-        for (idx, line_res) in reader.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = line_res.map_err(|err| {
-                AppError::TokenSource(format!(
-                    "failed to read line {line_no} of {}: {err}",
-                    path.display()
-                ))
-            })?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        each_row(path, |line_no, obj| {
+            if !is_call(obj) {
+                return Ok(());
             }
-            let value: Value = serde_json::from_str(trimmed).map_err(|err| {
-                AppError::TokenSource(format!(
-                    "invalid JSON on line {line_no} of {}: {err}",
-                    path.display()
-                ))
-            })?;
-            let Some(obj) = value.as_object() else {
-                return Err(AppError::TokenSource(format!(
-                    "expected JSON object on line {line_no} of {}",
-                    path.display()
-                )));
-            };
-
-            // Lines after the end are of another output, which may be incomplete.
-            if frame == Frame::Ended {
-                return Err(AppError::TokenSource(format!(
-                    "line {line_no} of {} is after the `end` line",
-                    path.display()
-                )));
-            }
-            // The header and the `end` line of `tokenprobe rows` are not calls.
-            if let Some(header) = obj.get("tokenprobe_rows") {
-                let found = match header.as_object() {
-                    Some(fields) => match fields.get("version") {
-                        Some(version) if version.as_u64() == Some(1) => None,
-                        Some(version) => Some(format!("`version` {version}")),
-                        None => Some("no `version`".to_string()),
-                    },
-                    None => Some(header.to_string()),
-                };
-                if let Some(found) = found {
-                    return Err(AppError::TokenSource(format!(
-                        "unsupported `tokenprobe_rows` header on line {line_no} of {}: \
-                         expected `version` 1, found {found}",
-                        path.display()
-                    )));
-                }
-                // The first of two joined outputs has no `end` line.
-                if frame == Frame::Open {
-                    return Err(AppError::TokenSource(format!(
-                        "second `tokenprobe_rows` header on line {line_no} of {}",
-                        path.display()
-                    )));
-                }
-                frame = Frame::Open;
-                continue;
-            }
-            // Without a header there is no `end` line, and a row can have the field.
-            if frame == Frame::Open && obj.contains_key("end") {
-                frame = Frame::Ended;
-                continue;
-            }
-            // When `"row"` is present, ingest only `"call"` rows (skip `"tool_call"` etc.).
-            if let Some(row_kind) = obj.get("row").and_then(Value::as_str)
-                && row_kind != "call"
-            {
-                continue;
-            }
-
             let timestamp = parse_timestamp(obj).ok_or_else(|| {
                 AppError::TokenSource(format!(
                     "missing or invalid timestamp/`at` on line {line_no} of {}",
@@ -694,14 +751,7 @@ impl JsonlTokenSource {
                 marks,
                 timestamp,
             });
-        }
-
-        if frame == Frame::Open {
-            return Err(AppError::TokenSource(format!(
-                "{} has a `tokenprobe_rows` header but no `end` line: not every row arrived",
-                path.display()
-            )));
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

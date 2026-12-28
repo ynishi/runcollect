@@ -1,0 +1,214 @@
+//! The outcome side: what the history of an object comes to, read with an
+//! outcome item.
+//!
+//! ```text
+//!         recognize            settle
+//!  Open ────────────> Recognized ────────> Settled   (final: later loss is apart)
+//!   │ ^                  │   ^
+//!   │ └ undone   reverse │   │ undone
+//!   v                    v   │
+//!  Abandoned           Reversed
+//! ```
+//!
+//! An outcome is read again each time and kept nowhere. It is read as of a
+//! moment that was heard, so what was not asked for is never read as "nothing
+//! happened".
+//!
+//! Nothing here knows of costs.
+
+use crate::item::{Condition, LossBasis, OutcomeItem, State};
+use crate::object::{At, EventKind, History, ObjectId};
+
+/// A part of a whole: `part / whole`, from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share {
+    part: u64,
+    whole: u64,
+}
+
+impl Share {
+    /// Nothing.
+    pub const NONE: Share = Share { part: 0, whole: 1 };
+    /// All of it.
+    pub const ALL: Share = Share { part: 1, whole: 1 };
+
+    /// `part` of `whole`, and no more than all of it. Nothing when `whole` is 0.
+    pub fn new(part: u64, whole: u64) -> Share
+        ensures result.of(u128::from(whole)) == u128::from(part.min(whole))
+    {
+        if whole == 0 {
+            Share::NONE
+        } else {
+            Share { part: part.min(whole), whole }
+        }
+    }
+
+    /// This share of an amount, down to a whole number.
+    pub fn of(self, amount: u128) -> u128
+        requires amount <= u128::from(u64::MAX) * 1_000_000
+        ensures result <= amount
+        ensures self != Share::ALL || result == amount
+    {
+        let (part, whole) = (u128::from(self.part), u128::from(self.whole));
+        // Split, so that the product stays in range.
+        amount / whole * part + amount % whole * part / whole
+    }
+}
+
+/// A loss that came after the outcome was final. The outcome stays as it is, and
+/// so does the loss, which is of the time it came: when what was taken back is
+/// put in again, another one follows with less lost by then, and none is removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateLoss {
+    /// When it came.
+    pub at: At,
+    /// The object whose work caused it, when that is known.
+    pub by: Option<ObjectId>,
+    /// All that is lost up to and with it.
+    pub lost_by_then: Share,
+}
+
+/// What the history of an object comes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// The state.
+    pub state: State,
+    /// The moment it was read of.
+    pub as_of: At,
+    /// When it first counted as an outcome, for one that does or did until it was
+    /// reversed.
+    pub recognized_at: Option<At>,
+    /// Since when it is final, for one that is.
+    pub settled_at: Option<At>,
+    /// What part of its cost was lost by the time it was final, or until now.
+    pub loss: Share,
+    /// What was lost after it was final, in the order it came.
+    pub late: Vec<LateLoss>,
+}
+
+/// The moments up to `as_of` at which what `conditions` say can change, in order.
+fn moments(history: &History, conditions: &[&Condition], as_of: At) -> Vec<At>
+    with {}
+    ensures result.windows(2).all(|two| two[0] <= two[1])
+    ensures result.iter().all(|at| *at <= as_of)
+{
+    let mut moments: Vec<At> = history
+        .events()
+        .iter()
+        .map(|event| event.at)
+        .chain(conditions.iter().flat_map(|condition| condition.turning_points(history)))
+        .filter(|at| *at <= as_of)
+        .collect();
+    moments.sort_unstable();
+    moments
+}
+
+/// The first moment up to `as_of` at which it counted as an outcome.
+fn recognized_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At>
+    with {}
+    ensures result.is_none_or(|at| at <= as_of && item.recognize.holds(history, at))
+{
+    let moments = moments(history, &[&item.recognize], as_of);
+    moments.into_iter().find(|at| item.recognize.holds(history, *at))
+}
+
+/// The first moment up to `as_of` at which the outcome was final: recognized,
+/// settled and not reversed.
+fn settled_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At>
+    with {}
+    ensures result.is_none_or(|at| at <= as_of && is_final(history, item, at))
+{
+    let moments = moments(history, &[&item.recognize, &item.settle, &item.reverse], as_of);
+    moments.into_iter().find(|at| is_final(history, item, *at))
+}
+
+fn is_final(history: &History, item: &OutcomeItem, at: At) -> bool
+    with {}
+{
+    item.recognize.holds(history, at)
+        && item.settle.holds(history, at)
+        && !item.reverse.holds(history, at)
+}
+
+/// What is lost at the moment `at`.
+fn lost(history: &History, item: &OutcomeItem, at: At) -> Share
+    with {}
+    ensures !item.reverse.holds(history, at) || result == Share::ALL
+{
+    if item.reverse.holds(history, at) {
+        return Share::ALL;
+    }
+    match item.loss {
+        LossBasis::ReversalOnly => Share::NONE,
+        LossBasis::LinesRemoved => {
+            let removed = history
+                .until(at)
+                .iter()
+                .filter(|event| event.kind == EventKind::LinesRemoved)
+                .fold(0_u64, |sum, event| sum.saturating_add(event.lines));
+            Share::new(removed, history.lines_written)
+        }
+    }
+}
+
+/// Read what the history of an object comes to at `now`, or at the last moment
+/// that was heard when that is earlier.
+pub fn read(history: &History, item: &OutcomeItem, now: At) -> Outcome
+    with {}
+    ensures result.as_of == history.readable_at(now)
+    ensures (result.state == State::Settled) == result.settled_at.is_some()
+    ensures !matches!(result.state, State::Open | State::Abandoned) || result.recognized_at.is_none()
+    ensures result.settled_at.is_none() || (result.recognized_at.is_some() && result.recognized_at <= result.settled_at)
+    ensures result.late.is_empty() || result.state == State::Settled
+    ensures result.late.iter().all(|late| Some(late.at) > result.settled_at)
+    ensures result.state != State::Reversed || result.loss == Share::ALL
+    ensures !matches!(result.state, State::Open | State::Abandoned) || result.loss == Share::NONE
+{
+    let as_of = history.readable_at(now);
+    if let Some(settled) = settled_at(history, item, as_of) {
+        let loss = lost(history, item, settled);
+        let mut late: Vec<LateLoss> = Vec::new();
+        let mut before = loss;
+        for event in history.until(as_of).iter().filter(|event| event.at > settled) {
+            let lost_by_then = lost(history, item, event.at);
+            if lost_by_then != before {
+                late.push(LateLoss { at: event.at, by: event.by.clone(), lost_by_then });
+                before = lost_by_then;
+            }
+        }
+        let recognized_at = recognized_at(history, item, settled);
+        return Outcome {
+            state: State::Settled,
+            as_of,
+            recognized_at,
+            settled_at: Some(settled),
+            loss,
+            late,
+        };
+    }
+    let state = if item.recognize.holds(history, as_of) {
+        if item.reverse.holds(history, as_of) { State::Reversed } else { State::Recognized }
+    } else if item.abandon.holds(history, as_of) {
+        State::Abandoned
+    } else {
+        State::Open
+    };
+    let loss = match state {
+        State::Recognized | State::Reversed => lost(history, item, as_of),
+        State::Open | State::Abandoned | State::Settled => Share::NONE,
+    };
+    let recognized_at = match state {
+        State::Recognized | State::Reversed => recognized_at(history, item, as_of),
+        State::Open | State::Abandoned | State::Settled => None,
+    };
+    Outcome { state, as_of, recognized_at, settled_at: None, loss, late: Vec::new() }
+}
+
+/// Whether an object is good, or `None` when there is nothing to judge yet.
+pub fn judge(history: &History, judged: &Condition, good: &Condition, now: At) -> Option<bool>
+    with {}
+    ensures result.is_some() == judged.holds(history, history.readable_at(now))
+{
+    let as_of = history.readable_at(now);
+    judged.holds(history, as_of).then(|| good.holds(history, as_of))
+}

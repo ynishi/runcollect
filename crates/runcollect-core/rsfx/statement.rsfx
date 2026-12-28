@@ -1,0 +1,221 @@
+//! Where costs and outcomes meet: the statement, and the measures taken of it.
+//!
+//! ```text
+//! entries ───┐
+//!            ├──state──> Statement ──measure──> Figure
+//! outcomes ──┘           object × account × state × amount, of which loss
+//! ```
+//!
+//! What the money was used for (the account) and what came of it (the state) are
+//! two columns. Neither is worked out from the other.
+//!
+//! # What always holds
+//!
+//! - Total = on objects + shared + outside.
+//! - A loss is a part of a cost that is already in a line, never added to it.
+//! - A loss after an outcome was final is a line of its own, with its time. It is
+//!   the loss of that time: the line stays when what was taken back is put in
+//!   again later, and what was lost once is not lost a second time.
+
+use std::collections::BTreeMap;
+
+use crate::entry::{Account, Amount, Entry, Outside, Place, total};
+use crate::item::{Quantity, State, Sum};
+use crate::object::{At, ObjectId};
+use crate::outcome::Outcome;
+
+/// What was used on an object for one account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// The object.
+    pub object: ObjectId,
+    /// What it was used for. `None` when that was not said.
+    pub account: Option<Account>,
+    /// What came of the object.
+    pub state: State,
+    /// What was used.
+    pub amount: Amount,
+    /// The part of `amount` that was lost, in micro-USD.
+    pub loss_micros: u128,
+}
+
+/// A loss of an outcome that was already final.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateLine {
+    /// When it came.
+    pub at: At,
+    /// The object whose cost was lost.
+    pub object: ObjectId,
+    /// The object whose work caused it, when that is known.
+    pub by: Option<ObjectId>,
+    /// How much of the cost of `object` was lost then, in micro-USD.
+    pub loss_micros: u128,
+}
+
+/// All the costs, by what came of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    /// The state of every object, those without a cost included.
+    pub states: BTreeMap<ObjectId, State>,
+    /// What was used on objects.
+    pub lines: Vec<Line>,
+    /// What was lost after it was final.
+    pub late: Vec<LateLine>,
+    /// What was used for several objects together.
+    pub shared: Amount,
+    /// What was used for no object, by why.
+    pub outside: BTreeMap<Outside, Amount>,
+    /// All of it.
+    pub total: Amount,
+}
+
+impl Statement {
+    /// Whether everything that was used is in it once.
+    pub fn balances(&self) -> bool
+        ensures !result || self.lines.iter().all(|line| line.amount.calls <= self.total.calls)
+        ensures !result || self.shared.calls <= self.total.calls
+    {
+        let on_objects = self.lines.iter().map(|line| line.amount);
+        let outside = self.outside.values().copied();
+        let sum = on_objects.chain(outside).fold(self.shared, Amount::plus);
+        sum == self.total
+    }
+}
+
+/// An entry is on an object that has no outcome: its history was not given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoOutcome(pub ObjectId);
+
+/// Put the costs beside what came of them.
+pub fn state(
+    entries: &[Entry],
+    outcomes: &BTreeMap<ObjectId, Outcome>,
+) -> Result<Statement, NoOutcome>
+    with {}
+    ensures result.as_ref().map_or(true, Statement::balances)
+    ensures result.as_ref().map_or(true, |made| made.total == total(entries))
+    ensures result.as_ref().map_or(true, |made| made.states.len() == outcomes.len())
+    ensures result.as_ref().map_or(true, |made| {
+        made.lines.iter().all(|line| line.loss_micros <= line.amount.micros)
+    })
+    ensures result.is_ok() || entries.iter().any(|entry| {
+        matches!(&entry.place, Place::On(object) if !outcomes.contains_key(object))
+    })
+{
+    let mut on: BTreeMap<&ObjectId, BTreeMap<&Option<Account>, Amount>> = BTreeMap::new();
+    let mut shared = Amount::default();
+    let mut outside: BTreeMap<Outside, Amount> = BTreeMap::new();
+    for entry in entries {
+        let sum = match &entry.place {
+            Place::On(object) => on.entry(object).or_default().entry(&entry.account).or_default(),
+            Place::Shared(_) => &mut shared,
+            Place::Outside(why) => outside.entry(*why).or_default(),
+        };
+        *sum = sum.with(entry.cost_micros);
+    }
+
+    let mut lines = Vec::new();
+    let mut late = Vec::new();
+    for (object, accounts) in on {
+        let outcome = outcomes.get(object).ok_or_else(|| NoOutcome(object.clone()))?;
+        // The loss is taken of the running sum, so that the lines of an object
+        // lose exactly the share of its whole cost, with nothing lost to rounding.
+        let mut cost = 0_u128;
+        for (account, amount) in accounts {
+            let before = outcome.loss.of(cost);
+            cost += amount.micros;
+            lines.push(Line {
+                object: object.clone(),
+                account: account.clone(),
+                state: outcome.state,
+                amount,
+                loss_micros: outcome.loss.of(cost) - before,
+            });
+        }
+        let mut lost = outcome.loss.of(cost);
+        for loss in &outcome.late {
+            let by_then = loss.lost_by_then.of(cost);
+            if by_then > lost {
+                late.push(LateLine {
+                    at: loss.at,
+                    object: object.clone(),
+                    by: loss.by.clone(),
+                    loss_micros: by_then - lost,
+                });
+                lost = by_then;
+            }
+        }
+    }
+    Ok(Statement {
+        states: outcomes.iter().map(|(id, outcome)| (id.clone(), outcome.state)).collect(),
+        lines,
+        late,
+        shared,
+        outside,
+        total: total(entries),
+    })
+}
+
+/// One quantity over another. Dividing them is up to the reader, who also sees
+/// what they leave out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figure {
+    /// What is divided: micro-USD, or a count.
+    pub over: u128,
+    /// What `over` is.
+    pub over_is: Sum,
+    /// What it is divided by.
+    pub under: u128,
+    /// What `under` is.
+    pub under_is: Sum,
+    /// How many calls of the objects it is over have no cost.
+    pub unpriced_calls: u64,
+    /// How many of the objects it is over have no call at all.
+    pub objects_without_calls: u64,
+}
+
+/// A quantity of a statement.
+fn quantity(statement: &Statement, what: &Quantity) -> u128
+    with {}
+    ensures what.sum == Sum::Count || result <= statement.total.micros
+{
+    let lines = || statement.lines.iter().filter(|line| what.states.contains(&line.state));
+    match what.sum {
+        Sum::Cost => lines().map(|line| line.amount.micros).sum(),
+        Sum::Kept => lines().map(|line| line.amount.micros - line.loss_micros).sum(),
+        Sum::Count => {
+            statement.states.values().filter(|state| what.states.contains(state)).count() as u128
+        }
+    }
+}
+
+/// Take a ratio of a statement.
+pub fn measure(statement: &Statement, over: &Quantity, under: &Quantity) -> Figure
+    with {}
+    ensures result.over_is == over.sum && result.under_is == under.sum
+    requires statement.balances()
+    requires statement.lines.iter().all(|line| line.loss_micros <= line.amount.micros)
+{
+    let is_in = |state: &State| over.states.contains(state) || under.states.contains(state);
+    let unpriced_calls = statement
+        .lines
+        .iter()
+        .filter(|line| is_in(&line.state))
+        .map(|line| line.amount.unpriced)
+        .sum();
+    let objects_without_calls = statement
+        .states
+        .iter()
+        .filter(|(id, state)| {
+            is_in(state) && !statement.lines.iter().any(|line| line.object == **id)
+        })
+        .count() as u64;
+    Figure {
+        over: quantity(statement, over),
+        over_is: over.sum,
+        under: quantity(statement, under),
+        under_is: under.sum,
+        unpriced_calls,
+        objects_without_calls,
+    }
+}

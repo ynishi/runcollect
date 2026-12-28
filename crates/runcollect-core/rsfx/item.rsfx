@@ -1,0 +1,438 @@
+//! The management items: what is an object, what counts as an outcome, and what
+//! is measured. They are registered and have versions. The code has only the
+//! words they are made of.
+//!
+//! ```text
+//! ObjectItem  <── of ── OutcomeItem <── of ── MeasureItem
+//! what is one,          when it is            what is divided
+//! what ties a cost      recognized, settled,  by what
+//! to it                 reversed, abandoned
+//!        └───────────────── ItemBook ──────────────┘   ids stay, versions add up
+//! ```
+//!
+//! What the money was used for (the account of a call) is no item of this book:
+//! it comes with the call.
+
+use std::collections::BTreeMap;
+
+use crate::object::{At, EventKind, History, Unit};
+
+/// Seconds of a day.
+const DAY: u64 = 86_400;
+
+/// A question about the history of an object, made of a closed set of words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    /// It happened, and was not undone.
+    Happened(EventKind),
+    /// It happened, was not undone, and that many days have gone by.
+    DaysSince(EventKind, u32),
+    /// Of the events of these kinds, the first is of the first kind given.
+    FirstIs(EventKind, Vec<EventKind>),
+    /// All of them hold.
+    All(Vec<Condition>),
+    /// At least one of them holds.
+    Any(Vec<Condition>),
+    /// It does not hold.
+    Not(Box<Condition>),
+}
+
+impl Condition {
+    /// Whether every part of it says something: no list in it is empty.
+    pub fn is_well_formed(&self) -> bool
+        ensures !result
+            || !matches!(self, Condition::All(parts) | Condition::Any(parts) if parts.is_empty())
+    {
+        match self {
+            Condition::Happened(_) | Condition::DaysSince(_, _) => true,
+            Condition::FirstIs(_, others) => !others.is_empty(),
+            Condition::All(parts) | Condition::Any(parts) => {
+                !parts.is_empty() && parts.iter().all(Condition::is_well_formed)
+            }
+            Condition::Not(part) => part.is_well_formed(),
+        }
+    }
+
+    /// The kinds of events it speaks of, in the order in which it does.
+    pub fn kinds(&self) -> Vec<EventKind>
+        ensures !self.is_well_formed() || !result.is_empty()
+    {
+        match self {
+            Condition::Happened(kind) | Condition::DaysSince(kind, _) => vec![*kind],
+            Condition::FirstIs(kind, others) => {
+                let mut kinds = vec![*kind];
+                kinds.extend(others);
+                kinds
+            }
+            Condition::All(parts) | Condition::Any(parts) => {
+                parts.iter().flat_map(Condition::kinds).collect()
+            }
+            Condition::Not(part) => part.kinds(),
+        }
+    }
+
+    /// Whether it holds of `history` at the moment `at`. Only what happened up to
+    /// then is looked at, so what comes later never changes the answer.
+    pub fn holds(&self, history: &History, at: At) -> bool
+        ensures !result
+            || !matches!(
+                self,
+                Condition::Happened(kind) | Condition::DaysSince(kind, _)
+                    if history.stands_since(*kind, at).is_none()
+            )
+    {
+        match self {
+            Condition::Happened(kind) => history.stands_since(*kind, at).is_some(),
+            Condition::DaysSince(kind, days) => history
+                .stands_since(*kind, at)
+                .is_some_and(|since| after_days(since, *days) <= at),
+            Condition::FirstIs(kind, others) => history
+                .until(at)
+                .iter()
+                .find(|event| event.kind == *kind || others.contains(&event.kind))
+                .is_some_and(|event| event.kind == *kind),
+            Condition::All(parts) => parts.iter().all(|part| part.holds(history, at)),
+            Condition::Any(parts) => parts.iter().any(|part| part.holds(history, at)),
+            Condition::Not(part) => !part.holds(history, at),
+        }
+    }
+
+    /// The moments its answer can change by time alone, with no event.
+    pub fn turning_points(&self, history: &History) -> Vec<At>
+        ensures result.iter().all(|at| history.events().iter().any(|event| event.at <= *at))
+    {
+        match self {
+            Condition::Happened(_) | Condition::FirstIs(_, _) => Vec::new(),
+            Condition::DaysSince(kind, days) => history
+                .events()
+                .iter()
+                .filter(|event| event.kind == *kind)
+                .map(|event| after_days(event.at, *days))
+                .collect(),
+            Condition::All(parts) | Condition::Any(parts) => {
+                parts.iter().flat_map(|part| part.turning_points(history)).collect()
+            }
+            Condition::Not(part) => part.turning_points(history),
+        }
+    }
+}
+
+/// The moment `days` after `since`.
+fn after_days(since: At, days: u32) -> At
+    with {}
+    ensures result >= since
+{
+    At(since.0.saturating_add(u64::from(days) * DAY))
+}
+
+/// What can tie a cost to an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Tie {
+    /// A commit the call made or names.
+    Commit,
+    /// The number of a pull request.
+    PullRequest,
+    /// The number of an issue.
+    Issue,
+    /// The next commit made in the session of the call.
+    NextCommit,
+    /// The worktree the call was made in.
+    Worktree,
+    /// The branch the call was made on. A session can go on naming an older one.
+    Branch,
+}
+
+/// What one object is, and what ties a cost to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectItem {
+    /// What one object is.
+    pub unit: Unit,
+    /// What ties a cost to it, the surest first.
+    pub ties: Vec<Tie>,
+}
+
+/// How the loss of an outcome is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LossBasis {
+    /// Only a reversal is a loss.
+    ReversalOnly,
+    /// So is the share of its lines that were removed.
+    LinesRemoved,
+}
+
+/// What counts as an outcome of an object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeItem {
+    /// The item of the objects it is of.
+    pub of: ItemId,
+    /// When it counts as an outcome.
+    pub recognize: Condition,
+    /// When a recognized one is final.
+    pub settle: Condition,
+    /// When a recognized one that is not final is taken back.
+    pub reverse: Condition,
+    /// When one that is not recognized will not come.
+    pub abandon: Condition,
+    /// How its loss is taken.
+    pub loss: LossBasis,
+}
+
+/// The state of an outcome, as the conditions of its item have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum State {
+    /// Not recognized, and not abandoned.
+    Open,
+    /// Recognized, and it can still be reversed.
+    Recognized,
+    /// Final: nothing that happens later changes it.
+    Settled,
+    /// Recognized, and taken back before it was final.
+    Reversed,
+    /// It will not come.
+    Abandoned,
+}
+
+/// What is added up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sum {
+    /// What the objects cost.
+    Cost,
+    /// What they cost without the loss.
+    Kept,
+    /// How many they are.
+    Count,
+}
+
+/// Something that is added up over the objects in some states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quantity {
+    /// What is added up.
+    pub sum: Sum,
+    /// The states of the objects it is over.
+    pub states: Vec<State>,
+}
+
+/// What is measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Measure {
+    /// One quantity over another.
+    Ratio {
+        /// What is divided.
+        over: Quantity,
+        /// What it is divided by.
+        under: Quantity,
+    },
+    /// Good or bad, object by object.
+    Verdict {
+        /// When there is something to judge. Where it does not hold there is no
+        /// verdict, which is not a bad one.
+        judged: Condition,
+        /// When it is good.
+        good: Condition,
+    },
+}
+
+/// A measure of the outcomes of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasureItem {
+    /// The item of the outcomes it is of.
+    pub of: ItemId,
+    /// What is measured.
+    pub measure: Measure,
+}
+
+/// The id of a line of amounts, such as `reported` or `list`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LineId(pub String);
+
+/// What a call is taken to cost. Which one is right depends on what is asked, so
+/// there can be several.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Valuation {
+    /// Its amount on this line.
+    Priced(LineId),
+    /// Its part of what was charged for the period, by the amounts of this line.
+    Apportioned(LineId),
+    /// Nothing: what was charged is settled apart from the calls.
+    Apart,
+}
+
+/// The id of an item. It stays when the name or the definition changes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ItemId(pub String);
+
+/// What an item says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Definition {
+    /// What an object is.
+    Object(ObjectItem),
+    /// What an outcome is.
+    Outcome(OutcomeItem),
+    /// What is measured.
+    Measure(MeasureItem),
+    /// What a call is taken to cost.
+    Valuation(Valuation),
+}
+
+/// One version of an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemVersion {
+    /// Its name.
+    pub name: String,
+    /// What it says.
+    pub definition: Definition,
+    /// When it was registered.
+    pub at: At,
+}
+
+/// Why an item was not registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemRefused {
+    /// The id or the name is empty.
+    Unnamed,
+    /// An object item without a tie: no cost would ever come to it.
+    NoTie,
+    /// A list in a condition or a quantity is empty.
+    SaysNothing,
+    /// The item it is of is not in the book, is retired, or is of another kind.
+    NotOf(ItemId),
+    /// The id is that of an item of another kind.
+    OtherKind,
+    /// The item is retired.
+    Retired,
+    /// There is no such item.
+    Unknown,
+}
+
+/// The versions of one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Registered {
+    versions: Vec<ItemVersion>,
+    is_retired: bool,
+}
+
+/// Every version of every item. Nothing is taken out of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ItemBook {
+    items: BTreeMap<ItemId, Registered>,
+}
+
+impl ItemBook {
+    /// The versions of an item, the first one first. Empty for one that is not
+    /// in the book.
+    pub fn versions(&self, id: &ItemId) -> &[ItemVersion]
+        ensures result.is_empty() != self.items.contains_key(id)
+    {
+        self.items.get(id).map_or(&[], |item| &item.versions)
+    }
+
+    /// The version in use, unless there is none or the item is retired.
+    pub fn current(&self, id: &ItemId) -> Option<&ItemVersion>
+        ensures result.is_none_or(|version| self.versions(id).last() == Some(version))
+    {
+        self.items
+            .get(id)
+            .filter(|item| !item.is_retired)
+            .and_then(|item| item.versions.last())
+    }
+
+    /// The items in use with their current version, in the order of their ids.
+    pub fn in_use(&self) -> Vec<(&ItemId, &ItemVersion)>
+        ensures result.iter().all(|(id, version)| self.current(id) == Some(*version))
+    {
+        self.items.keys().filter_map(|id| Some((id, self.current(id)?))).collect()
+    }
+
+    /// Register an item, or a new version of the one with that id. Gives the
+    /// number of the version, from 1.
+    pub fn register(&mut self, id: ItemId, version: ItemVersion) -> Result<usize, ItemRefused>
+        ensures result.as_ref().map_or(true, |number| self.versions(&id).len() == *number)
+        ensures result.as_ref().map_or(true, |_| self.current(&id) == Some(&version))
+        ensures result.is_ok() || self.versions(&id).last() != Some(&version)
+            || self.items.get(&id).is_some_and(|item| item.is_retired)
+            || self.check(&id, &version).is_err()
+    {
+        self.check(&id, &version)?;
+        let item = self.items.entry(id).or_insert_with(|| Registered {
+            versions: Vec::new(),
+            is_retired: false,
+        });
+        item.versions.push(version);
+        Ok(item.versions.len())
+    }
+
+    /// Take an item out of use. Its versions stay.
+    pub fn retire(&mut self, id: &ItemId) -> Result<(), ItemRefused>
+        ensures result.is_err() || (self.current(id).is_none() && !self.versions(id).is_empty())
+    {
+        let item = self.items.get_mut(id).ok_or(ItemRefused::Unknown)?;
+        if item.is_retired {
+            return Err(ItemRefused::Retired);
+        }
+        item.is_retired = true;
+        Ok(())
+    }
+
+    /// The one place that says whether an item can be registered.
+    fn check(&self, id: &ItemId, version: &ItemVersion) -> Result<(), ItemRefused> {
+        if id.0.trim().is_empty() || version.name.trim().is_empty() {
+            return Err(ItemRefused::Unnamed);
+        }
+        if let Some(item) = self.items.get(id) {
+            if item.is_retired {
+                return Err(ItemRefused::Retired);
+            }
+            if item.versions.iter().any(|old| !same_kind(&old.definition, &version.definition)) {
+                return Err(ItemRefused::OtherKind);
+            }
+        }
+        match &version.definition {
+            Definition::Object(item) if item.ties.is_empty() => Err(ItemRefused::NoTie),
+            Definition::Object(_) | Definition::Valuation(Valuation::Apart) => Ok(()),
+            Definition::Valuation(Valuation::Priced(line) | Valuation::Apportioned(line)) => {
+                if line.0.trim().is_empty() { Err(ItemRefused::SaysNothing) } else { Ok(()) }
+            }
+            Definition::Outcome(item) => {
+                let says = [&item.recognize, &item.settle, &item.reverse, &item.abandon];
+                if !says.iter().all(|condition| condition.is_well_formed()) {
+                    return Err(ItemRefused::SaysNothing);
+                }
+                match self.current(&item.of).map(|of| &of.definition) {
+                    Some(Definition::Object(_)) => Ok(()),
+                    _ => Err(ItemRefused::NotOf(item.of.clone())),
+                }
+            }
+            Definition::Measure(item) => {
+                let says_something = match &item.measure {
+                    Measure::Ratio { over, under } => {
+                        !over.states.is_empty() && !under.states.is_empty()
+                    }
+                    Measure::Verdict { judged, good } => {
+                        judged.is_well_formed() && good.is_well_formed()
+                    }
+                };
+                if !says_something {
+                    return Err(ItemRefused::SaysNothing);
+                }
+                match self.current(&item.of).map(|of| &of.definition) {
+                    Some(Definition::Outcome(_)) => Ok(()),
+                    _ => Err(ItemRefused::NotOf(item.of.clone())),
+                }
+            }
+        }
+    }
+}
+
+/// Whether two definitions are of the same kind of item.
+fn same_kind(one: &Definition, other: &Definition) -> bool
+    with {}
+    ensures result == (std::mem::discriminant(one) == std::mem::discriminant(other))
+{
+    matches!(
+        (one, other),
+        (Definition::Object(_), Definition::Object(_))
+            | (Definition::Outcome(_), Definition::Outcome(_))
+            | (Definition::Measure(_), Definition::Measure(_))
+            | (Definition::Valuation(_), Definition::Valuation(_))
+    )
+}
