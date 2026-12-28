@@ -2,14 +2,23 @@
 
 use runcollect::app::{self, AppError, Clock, EventStore, GitSource, SnapshotSink, TokenSource};
 use runcollect::domain::{
-    AccountSummary, AttributionMethod, ClearedSnapshot, DomainError, ModelSummary, ProcessEvent,
-    ProcessEventKind, PublicEventSummary, PublicSnapshot, PublicTrialSummary, ReviewRound,
-    ReworkFact, UnattributedRow, WorkUnit, add_review_round, append_process_event, attribute_row,
-    attribute_row_with_lookback, build_process_timeline, build_public_snapshot, check_conservation,
-    clear_for_public, compute_lead_time, into_public_snapshot, lead_time_secs,
-    new_attribution_ledger, new_process_event, new_process_timeline, new_work_unit,
-    new_work_unit_id, record_rework, refine_work_unit_start_from_ledger,
+    AccountSummary, AttributionMethod, ClearedSnapshot, CommitHash, DomainError, ModelSummary,
+    ProcessEvent, ProcessEventKind, PublicEventSummary, PublicSnapshot, PublicTrialSummary,
+    RepoName, ReviewRound, ReworkFact, UnattributedRow, WorkMarks, WorkUnit, add_review_round,
+    append_process_event, attribute_row_with_lookback, build_process_timeline,
+    build_public_snapshot, check_conservation, clear_for_public, compute_lead_time,
+    into_public_snapshot, lead_time_secs, new_attribution_ledger, new_process_event,
+    new_process_timeline, new_work_unit, new_work_unit_id, record_rework,
+    refine_work_unit_start_from_ledger,
 };
+
+/// Marks that give the key of a work unit.
+fn keyed(key: &str) -> WorkMarks {
+    WorkMarks {
+        key: Some(key.to_string()),
+        ..WorkMarks::default()
+    }
+}
 
 struct FixedClock(u64);
 
@@ -40,7 +49,7 @@ impl TokenSource for MockTokenSource {
                 model: "claude-sonnet".to_string(),
                 tokens: 1_200,
                 cost_micros: 3_600,
-                explicit_work_unit: Some("pr#10".to_string()),
+                marks: keyed("pr#10"),
                 timestamp: 900,
             },
             UnattributedRow {
@@ -49,7 +58,7 @@ impl TokenSource for MockTokenSource {
                 model: "claude-sonnet".to_string(),
                 tokens: 800,
                 cost_micros: 2_400,
-                explicit_work_unit: None,
+                marks: WorkMarks::default(),
                 timestamp: 1_500,
             },
             UnattributedRow {
@@ -58,7 +67,7 @@ impl TokenSource for MockTokenSource {
                 model: "claude-sonnet".to_string(),
                 tokens: 500,
                 cost_micros: 1_500,
-                explicit_work_unit: None,
+                marks: WorkMarks::default(),
                 timestamp: 9_999,
             },
         ])
@@ -220,7 +229,7 @@ fn attribution_ledger_methods_and_conservation() {
     )];
 
     let mut ledger = new_attribution_ledger();
-    attribute_row(
+    attribute_row_with_lookback(
         &mut ledger,
         UnattributedRow {
             call_id: "c1".to_string(),
@@ -228,13 +237,14 @@ fn attribution_ledger_methods_and_conservation() {
             model: "m".to_string(),
             tokens: 1_000,
             cost_micros: 5_000,
-            explicit_work_unit: Some("pr#10".to_string()),
+            marks: keyed("pr#10"),
             timestamp: 500,
         },
         &units,
         600,
+        600,
     );
-    attribute_row(
+    attribute_row_with_lookback(
         &mut ledger,
         UnattributedRow {
             call_id: "c2".to_string(),
@@ -242,13 +252,14 @@ fn attribution_ledger_methods_and_conservation() {
             model: "m".to_string(),
             tokens: 600,
             cost_micros: 3_000,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 1_500,
         },
         &units,
         600,
+        600,
     );
-    attribute_row(
+    attribute_row_with_lookback(
         &mut ledger,
         UnattributedRow {
             call_id: "c3".to_string(),
@@ -256,10 +267,11 @@ fn attribution_ledger_methods_and_conservation() {
             model: "m".to_string(),
             tokens: 400,
             cost_micros: 2_000,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 8_000,
         },
         &units,
+        600,
         600,
     );
 
@@ -285,7 +297,7 @@ fn attribution_ledger_methods_and_conservation() {
         true,
     )];
     let mut single_ledger = new_attribution_ledger();
-    attribute_row(
+    attribute_row_with_lookback(
         &mut single_ledger,
         UnattributedRow {
             call_id: "c-before".to_string(),
@@ -293,10 +305,11 @@ fn attribution_ledger_methods_and_conservation() {
             model: "m".to_string(),
             tokens: 300,
             cost_micros: 900,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 4_000,
         },
         &single_units,
+        1_800,
         1_800,
     );
     attribute_row_with_lookback(
@@ -307,7 +320,7 @@ fn attribution_ledger_methods_and_conservation() {
             model: "m".to_string(),
             tokens: 200,
             cost_micros: 600,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 2_000,
         },
         &single_units,
@@ -669,7 +682,7 @@ fn app_use_cases_collect_export_record_event_and_diagnose() {
 
     // Verify 4-view PublicSnapshot aggregation and deterministic sorting.
     let mut multi_ledger = new_attribution_ledger();
-    attribute_row(
+    attribute_row_with_lookback(
         &mut multi_ledger,
         UnattributedRow {
             call_id: "r1".to_string(),
@@ -677,13 +690,14 @@ fn app_use_cases_collect_export_record_event_and_diagnose() {
             model: "model-b".to_string(),
             tokens: 400,
             cost_micros: 1_200,
-            explicit_work_unit: Some("pr#10".to_string()),
+            marks: keyed("pr#10"),
             timestamp: 1_200,
         },
         &collected.work_units,
         600,
+        600,
     );
-    attribute_row(
+    attribute_row_with_lookback(
         &mut multi_ledger,
         UnattributedRow {
             call_id: "r2".to_string(),
@@ -691,10 +705,11 @@ fn app_use_cases_collect_export_record_event_and_diagnose() {
             model: "model-a".to_string(),
             tokens: 600,
             cost_micros: 1_800,
-            explicit_work_unit: Some("pr#10".to_string()),
+            marks: keyed("pr#10"),
             timestamp: 1_300,
         },
         &collected.work_units,
+        600,
         600,
     );
     let timeline = build_process_timeline(vec![recorded]).expect("timeline");
@@ -754,7 +769,7 @@ fn lookback_attributes_to_nearest_subsequent_commit_and_refines_lead_time() {
             model: "m1".to_string(),
             tokens: 100,
             cost_micros: 300,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 1_500,
         },
         &units,
@@ -770,7 +785,7 @@ fn lookback_attributes_to_nearest_subsequent_commit_and_refines_lead_time() {
             model: "m1".to_string(),
             tokens: 200,
             cost_micros: 600,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 3_200,
         },
         &units,
@@ -786,7 +801,7 @@ fn lookback_attributes_to_nearest_subsequent_commit_and_refines_lead_time() {
             model: "m1".to_string(),
             tokens: 150,
             cost_micros: 450,
-            explicit_work_unit: None,
+            marks: WorkMarks::default(),
             timestamp: 4_500,
         },
         &units,
@@ -802,7 +817,7 @@ fn lookback_attributes_to_nearest_subsequent_commit_and_refines_lead_time() {
             model: "m1".to_string(),
             tokens: 50,
             cost_micros: 150,
-            explicit_work_unit: Some("c111111".to_string()),
+            marks: keyed("c111111"),
             timestamp: 2_500,
         },
         &units,
@@ -827,4 +842,259 @@ fn lookback_attributes_to_nearest_subsequent_commit_and_refines_lead_time() {
     // Multi-commit pr#99 untouched.
     assert_eq!(units[2].started_at, 8_000);
     assert_eq!(lead_time_secs(&units[2]), Some(1_000));
+}
+
+fn unit_of(
+    repo: &str,
+    key: &str,
+    commits: &[&str],
+    started_at: u64,
+    merged_at: Option<u64>,
+) -> WorkUnit {
+    new_work_unit(
+        new_work_unit_id(repo.to_string(), key.to_string()).expect("valid id"),
+        commits.iter().map(ToString::to_string).collect(),
+        started_at,
+        merged_at,
+        true,
+    )
+}
+
+fn base_units() -> Vec<WorkUnit> {
+    vec![
+        unit_of(
+            "acme/demo",
+            "acme/demo#12",
+            &["aaaa111", "bbbb222"],
+            10_000,
+            Some(20_000),
+        ),
+        unit_of("acme/demo", "cccc333", &["cccc333"], 30_000, Some(30_000)),
+        unit_of("other/x", "other/x#12", &["9999999"], 50_000, Some(60_000)),
+    ]
+}
+
+fn commits(hashes: &[&str]) -> Vec<CommitHash> {
+    hashes
+        .iter()
+        .map(|hash| CommitHash::parse(hash).expect("valid hash"))
+        .collect()
+}
+
+fn repos(names: &[&str]) -> Vec<RepoName> {
+    names
+        .iter()
+        .map(|name| RepoName::parse(name).expect("valid name"))
+        .collect()
+}
+
+fn commit_marks(hashes: &[&str]) -> WorkMarks {
+    WorkMarks {
+        commits: commits(hashes),
+        ..WorkMarks::default()
+    }
+}
+
+fn number_marks(names: &[&str], number: &str) -> WorkMarks {
+    WorkMarks {
+        repos: repos(names),
+        numbers: vec![number.to_string()],
+        ..WorkMarks::default()
+    }
+}
+
+/// Where one row goes, with a window and a lookback of 3600 seconds.
+fn place(
+    marks: WorkMarks,
+    units: &[WorkUnit],
+    timestamp: u64,
+) -> (Option<String>, AttributionMethod) {
+    let mut ledger = new_attribution_ledger();
+    attribute_row_with_lookback(
+        &mut ledger,
+        UnattributedRow {
+            call_id: "c".to_string(),
+            account: "a".to_string(),
+            model: "m".to_string(),
+            tokens: 1,
+            cost_micros: 1,
+            marks,
+            timestamp,
+        },
+        units,
+        3_600,
+        3_600,
+    );
+    let row = ledger.rows.remove(0);
+    (row.work_unit_key, row.method)
+}
+
+fn tagged(key: &str) -> (Option<String>, AttributionMethod) {
+    (Some(key.to_string()), AttributionMethod::ExplicitTag)
+}
+
+fn by_time(key: &str) -> (Option<String>, AttributionMethod) {
+    (Some(key.to_string()), AttributionMethod::TimeWindowFallback)
+}
+
+const NOWHERE: (Option<String>, AttributionMethod) = (None, AttributionMethod::Unallocated);
+
+#[test]
+fn a_commit_mark_names_the_unit_that_holds_the_commit() {
+    let units = base_units();
+    for hash in [
+        "aaaa111",
+        "aaaa111000000000000000000000000000000000",
+        "AAAA111",
+        "bbbb2",
+    ] {
+        assert_eq!(
+            place(commit_marks(&[hash]), &units, 1),
+            tagged("acme/demo#12"),
+            "{hash}"
+        );
+    }
+
+    // A hash that two units hold decides nothing.
+    let twins = [
+        unit_of("acme/demo", "one", &["aaaa1112"], 10_000, Some(20_000)),
+        unit_of("acme/demo", "two", &["aaaa1113"], 10_000, Some(20_000)),
+    ];
+    assert_eq!(place(commit_marks(&["aaaa111"]), &twins, 1), NOWHERE);
+
+    // A hash is not narrowed by the repositories of the row.
+    let elsewhere = WorkMarks {
+        repos: repos(&["other/x"]),
+        ..commit_marks(&["cccc333"])
+    };
+    assert_eq!(place(elsewhere, &units, 1), tagged("cccc333"));
+
+    let empty = [unit_of("acme/demo", "none", &[""], 10_000, Some(20_000))];
+    assert_eq!(place(commit_marks(&["aaaa111"]), &empty, 1), NOWHERE);
+}
+
+#[test]
+fn a_number_counts_in_the_one_repository_the_row_names() {
+    let units = base_units();
+    assert_eq!(
+        place(number_marks(&["Acme/Demo"], "12"), &units, 1),
+        tagged("acme/demo#12")
+    );
+    assert_eq!(
+        place(number_marks(&["Acme/Demo", "acme/demo"], "12"), &units, 1),
+        tagged("acme/demo#12")
+    );
+
+    // Two repositories: the number is not used, and the time is narrowed to both.
+    let mut with_third = base_units();
+    with_third.push(unit_of(
+        "third/y",
+        "third/y#1",
+        &["7777777"],
+        50_000,
+        Some(55_000),
+    ));
+    assert_eq!(
+        place(
+            number_marks(&["acme/demo", "other/x"], "12"),
+            &with_third,
+            52_000
+        ),
+        by_time("other/x#12")
+    );
+
+    assert_eq!(
+        place(number_marks(&[], "12"), &units, 29_000),
+        by_time("cccc333")
+    );
+    assert_eq!(
+        place(number_marks(&["acme/demo"], "5"), &units, 29_000),
+        by_time("cccc333")
+    );
+    let not_collected = WorkMarks {
+        repos: repos(&["third/z"]),
+        ..WorkMarks::default()
+    };
+    assert_eq!(place(not_collected, &units, 29_000), NOWHERE);
+
+    // A repository with no `origin` is named after its directory.
+    let local = [unit_of(
+        "demo",
+        "demo#12",
+        &["aaaa111"],
+        10_000,
+        Some(20_000),
+    )];
+    assert_eq!(
+        place(number_marks(&["demo"], "12"), &local, 1),
+        tagged("demo#12")
+    );
+}
+
+#[test]
+fn the_key_is_tried_before_the_commits_and_the_commits_before_the_numbers() {
+    let units = base_units();
+    let unknown_key = WorkMarks {
+        key: Some("nothing".to_string()),
+        ..commit_marks(&["aaaa111"])
+    };
+    assert_eq!(place(unknown_key, &units, 1), tagged("acme/demo#12"));
+
+    let known_key = WorkMarks {
+        key: Some("cccc333".to_string()),
+        ..commit_marks(&["aaaa111"])
+    };
+    assert_eq!(place(known_key, &units, 1), tagged("cccc333"));
+
+    let commit_and_number = WorkMarks {
+        commits: commits(&["cccc333"]),
+        ..number_marks(&["acme/demo"], "12")
+    };
+    assert_eq!(place(commit_and_number, &units, 1), tagged("cccc333"));
+}
+
+#[test]
+fn of_several_marked_units_the_end_decides() {
+    let units = base_units();
+    let both = commit_marks(&["cccc333", "aaaa111"]);
+    // Both end after the row: the nearer one.
+    assert_eq!(place(both.clone(), &units, 1), tagged("acme/demo#12"));
+    // One ends after the row.
+    assert_eq!(place(both.clone(), &units, 25_000), tagged("cccc333"));
+    // Both ended before the row: the later one.
+    assert_eq!(place(both, &units, 40_000), tagged("cccc333"));
+
+    // Equal ends: the first in the units, whatever the order of the marks.
+    let equal = [
+        unit_of("acme/demo", "first", &["aaaa111"], 100, Some(1_000)),
+        unit_of("acme/demo", "second", &["bbbb222"], 100, Some(1_000)),
+    ];
+    for marks in [["aaaa111", "bbbb222"], ["bbbb222", "aaaa111"]] {
+        for timestamp in [900, 2_000] {
+            assert_eq!(
+                place(commit_marks(&marks), &equal, timestamp),
+                tagged("first")
+            );
+        }
+    }
+
+    // A unit that is not merged ends a window after its start.
+    let open = [
+        unit_of("acme/demo", "merged", &["eeee555"], 100, Some(5_000)),
+        unit_of("acme/demo", "open", &["dddd444"], 100, None),
+    ];
+    assert_eq!(
+        place(commit_marks(&["eeee555", "dddd444"]), &open, 200),
+        tagged("open")
+    );
+}
+
+#[test]
+fn a_hash_or_a_repository_name_that_is_neither_is_not_read() {
+    let too_long = "a".repeat(65);
+    for hash in ["HEAD", "abc", too_long.as_str(), ""] {
+        assert_eq!(CommitHash::parse(hash), None, "{hash}");
+    }
+    assert_eq!(RepoName::parse(""), None);
+    assert_eq!(RepoName::parse("  "), None);
 }

@@ -13,9 +13,10 @@
 //! # Invariants
 //!
 //! - **Attribution transparency**: every `UnattributedRow` is a `#[linear]`
-//!   resource that must be consumed exactly once by `attribute_row`, classifying
-//!   it as `ExplicitTag`, `TimeWindowFallback`, or `Unallocated`. Token and
-//!   cost totals are conserved (`allocated + unallocated == input`).
+//!   resource that must be consumed exactly once by
+//!   `attribute_row_with_lookback`, classifying it as `ExplicitTag`,
+//!   `TimeWindowFallback`, or `Unallocated`. Token and cost totals are
+//!   conserved (`allocated + unallocated == input`).
 //! - **Primary-source judgements**: quality observations (first-pass CI status,
 //!   1-based monotonic review rounds, post-merge rework within a configurable
 //!   window) come from primary sources without heuristic scoring.
@@ -302,6 +303,70 @@ pub fn record_rework(
 // Aggregate 2: AttributionLedger
 // ============================================================================
 
+/// Name of a repository, as `owner/name` or a bare name. Upper and lower case
+/// are the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoName(String);
+
+impl RepoName {
+    /// Read a repository name, ignoring surrounding whitespace. `None` when
+    /// nothing is left.
+    pub fn parse(name: &str) -> Option<RepoName> {
+        let name = name.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(RepoName(name.to_lowercase()))
+        }
+    }
+}
+
+/// A commit hash, full or abbreviated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitHash(String);
+
+impl CommitHash {
+    /// Read a hash of 4 to 64 hexadecimal digits. `None` for anything else,
+    /// such as a ref name.
+    pub fn parse(hash: &str) -> Option<CommitHash> {
+        if (4..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(CommitHash(hash.to_ascii_lowercase()))
+        } else {
+            None
+        }
+    }
+
+    /// Whether this hash and `commit` can name the same commit: `commit` is a
+    /// hash, and one of the two starts with the other.
+    fn names(&self, commit: &str) -> bool {
+        match CommitHash::parse(commit) {
+            Some(other) => self.0.starts_with(&other.0) || other.0.starts_with(&self.0),
+            None => false,
+        }
+    }
+}
+
+/// What a row says about the work it was for.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkMarks {
+    /// The key of a work unit, given as it is.
+    pub key: Option<String>,
+    /// Commits made in the work.
+    pub commits: Vec<CommitHash>,
+    /// Repositories the work was in.
+    pub repos: Vec<RepoName>,
+    /// Issue or pull request numbers, as digits, used only when `repos` names
+    /// one repository.
+    pub numbers: Vec<String>,
+}
+
+/// The work-unit key of issue or pull request `number` of the repository `repo`.
+pub fn numbered_key(repo: &str, number: &str) -> String
+    with {}
+{
+    format!("{repo}#{number}")
+}
+
 /// Linear token-accounting input row that must be attributed exactly once.
 ///
 /// Being `#[linear]` prevents silent dropping or double-counting at compile time.
@@ -318,8 +383,8 @@ pub struct UnattributedRow {
     pub tokens: u64,
     /// Cost of this call in micro-USD (1 USD = 1_000_000 micros).
     pub cost_micros: u64,
-    /// Explicit work-unit key tag attached to the call, if present.
-    pub explicit_work_unit: Option<String>,
+    /// What the row says about the work it was for.
+    pub marks: WorkMarks,
     /// Unix timestamp (seconds) of the call.
     pub timestamp: u64,
 }
@@ -327,11 +392,13 @@ pub struct UnattributedRow {
 /// Method by which a token ledger row was attributed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttributionMethod {
-    /// Matched an explicit work-unit key carried by the row.
+    /// Matched the work unit a mark of the row names: a key, a commit, or a
+    /// number in a repository.
     ExplicitTag,
     /// Fell back to matching an active work-unit time window.
     TimeWindowFallback,
-    /// Could not be matched to any work unit; retained for diagnostics.
+    /// No mark named a work unit, and no time window of a unit the row may be
+    /// for held it; retained for diagnostics.
     Unallocated,
 }
 
@@ -385,15 +452,129 @@ pub fn new_attribution_ledger() -> AttributionLedger
     }
 }
 
+/// When `unit` ended: `merged_at`, or `started_at + fallback_window_secs` for
+/// a unit that is not merged.
+fn unit_end(unit: &WorkUnit, fallback_window_secs: u64) -> u64
+    with {}
+{
+    match unit.merged_at {
+        Some(merged) => merged,
+        None => unit.started_at.saturating_add(fallback_window_secs),
+    }
+}
+
+/// Of several marked units, the one that ended soonest at or after `timestamp`,
+/// or else the one that ended last. Equal ends keep the order of `candidates`.
+fn pick_unit<'a>(
+    candidates: &[&'a WorkUnit],
+    timestamp: u64,
+    fallback_window_secs: u64,
+) -> Option<&'a WorkUnit>
+    with {}
+{
+    let mut following: Option<(u64, &'a WorkUnit)> = None;
+    let mut preceding: Option<(u64, &'a WorkUnit)> = None;
+    for &wu in candidates {
+        let end = unit_end(wu, fallback_window_secs);
+        if end >= timestamp {
+            if following.is_none_or(|(best, _)| end < best) {
+                following = Some((end, wu));
+            }
+        } else if preceding.is_none_or(|(best, _)| end > best) {
+            preceding = Some((end, wu));
+        }
+    }
+    following.or(preceding).map(|(_, wu)| wu)
+}
+
+/// Whether `hash` names a commit of `unit`.
+fn has_commit(unit: &WorkUnit, hash: &CommitHash) -> bool
+    with {}
+{
+    unit.commits.iter().any(|commit| hash.names(commit))
+}
+
+/// The work unit the marks of a row name, from the first of these that names
+/// any: the key; the commits, in every repository, since a hash says which one
+/// (a hash that names several units is too short to be used); the numbers, when
+/// the row names one repository. `None` when the marks do not decide.
+fn marked_unit<'a>(
+    marks: &WorkMarks,
+    work_units: &'a [WorkUnit],
+    timestamp: u64,
+    fallback_window_secs: u64,
+) -> Option<&'a WorkUnit>
+    with {}
+{
+    let mut candidates: Vec<&'a WorkUnit> = Vec::new();
+    if let Some(ref key) = marks.key {
+        for wu in work_units {
+            if wu.id.key.as_str() == key.as_str() {
+                candidates.push(wu);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        let mut usable: Vec<&CommitHash> = Vec::new();
+        for hash in &marks.commits {
+            if work_units.iter().filter(|wu| has_commit(wu, hash)).count() == 1 {
+                usable.push(hash);
+            }
+        }
+        for wu in work_units {
+            if usable.iter().any(|hash| has_commit(wu, hash)) {
+                candidates.push(wu);
+            }
+        }
+    }
+    if candidates.is_empty()
+        && let Some(repo) = marks.repos.first()
+        && marks.repos.iter().all(|other| other == repo)
+    {
+        for wu in work_units {
+            if RepoName::parse(&wu.id.repo).as_ref() == Some(repo)
+                && marks
+                    .numbers
+                    .iter()
+                    .any(|number| wu.id.key == numbered_key(&wu.id.repo, number))
+            {
+                candidates.push(wu);
+            }
+        }
+    }
+    pick_unit(&candidates, timestamp, fallback_window_secs)
+}
+
+/// Whether the row may be for `unit` by time: a row that names repositories is
+/// for work of one of them.
+fn may_be_for(marks: &WorkMarks, unit: &WorkUnit) -> bool
+    with {}
+{
+    marks.repos.is_empty()
+        || RepoName::parse(&unit.id.repo).is_some_and(|name| marks.repos.contains(&name))
+}
+
 /// Consume one linear [`UnattributedRow`] and record it into `ledger` with an
 /// explicit pre-start lookback window for time-window fallback attribution.
 ///
 /// Resolution order:
-/// 1. `ExplicitTag` if `explicit_work_unit` matches a known work unit key.
+/// 1. `ExplicitTag` if the marks of the row name a work unit. The first of
+///    these that names any decides:
+///    - `key`, the key of a work unit;
+///    - `commits`, a unit that has one of them, in any repository. A hash that
+///      names several units is not used;
+///    - `numbers`, when `repos` names one repository, a unit of it keyed by one
+///      of them.
+///
+///    Of several units, the one that ended soonest at or after the row, or else
+///    the one that ended last. A unit ends at `merged_at`, or at
+///    `started_at + fallback_window_secs` when it is not merged. Of equal ends,
+///    the first in `work_units`.
 /// 2. `TimeWindowFallback` choosing the nearest subsequent work unit (smallest
 ///    window `end >= timestamp`) whose
 ///    `[started_at - fallback_lookback_secs, merged_at.unwrap_or(started_at + fallback_window_secs)]`
-///    contains `timestamp`.
+///    contains `timestamp`, among the units of the repositories the row names,
+///    or all units when it names none.
 /// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
 pub fn attribute_row_with_lookback(
     ledger: &mut AttributionLedger,
@@ -408,126 +589,26 @@ pub fn attribute_row_with_lookback(
         model,
         tokens,
         cost_micros,
-        explicit_work_unit,
+        marks,
         timestamp,
     } = row;
 
     let mut matched_key: Option<String> = None;
     let mut method = AttributionMethod::Unallocated;
 
-    if let Some(ref tag) = explicit_work_unit {
-        for wu in work_units {
-            if wu.id.key.as_str() == tag.as_str() {
-                matched_key = Some(wu.id.key.clone());
-                method = AttributionMethod::ExplicitTag;
-                break;
-            }
-        }
+    if let Some(wu) = marked_unit(&marks, work_units, timestamp, fallback_window_secs) {
+        matched_key = Some(wu.id.key.clone());
+        method = AttributionMethod::ExplicitTag;
     }
 
     if matched_key.is_none() {
         let mut best_end: Option<u64> = None;
         for wu in work_units {
-            let end = match wu.merged_at {
-                Some(m) => m,
-                None => wu.started_at.saturating_add(fallback_window_secs),
-            };
+            if !may_be_for(&marks, wu) {
+                continue;
+            }
+            let end = unit_end(wu, fallback_window_secs);
             let start = wu.started_at.saturating_sub(fallback_lookback_secs);
-            if timestamp >= start && timestamp <= end {
-                let mut update = false;
-                match best_end {
-                    None => update = true,
-                    Some(prev_end) => {
-                        if end < prev_end {
-                            update = true;
-                        }
-                    }
-                }
-                if update {
-                    best_end = Some(end);
-                    matched_key = Some(wu.id.key.clone());
-                    method = AttributionMethod::TimeWindowFallback;
-                }
-            }
-        }
-    }
-
-    match method {
-        AttributionMethod::ExplicitTag | AttributionMethod::TimeWindowFallback => {
-            ledger.allocated_tokens = ledger.allocated_tokens.saturating_add(tokens);
-            ledger.allocated_cost_micros = ledger.allocated_cost_micros.saturating_add(cost_micros);
-        }
-        AttributionMethod::Unallocated => {
-            ledger.unallocated_tokens = ledger.unallocated_tokens.saturating_add(tokens);
-            ledger.unallocated_cost_micros =
-                ledger.unallocated_cost_micros.saturating_add(cost_micros);
-        }
-    }
-
-    ledger.rows.push(AttributedRow {
-        call_id,
-        account,
-        model,
-        tokens,
-        cost_micros,
-        work_unit_key: matched_key,
-        method,
-        timestamp,
-    });
-}
-
-/// Consume one linear [`UnattributedRow`] and record it into `ledger`.
-///
-/// Resolution order:
-/// 1. `ExplicitTag` if `explicit_work_unit` matches a known work unit key.
-/// 2. `TimeWindowFallback` if `timestamp` falls within a work unit's
-///    `[started_at, merged_at.unwrap_or(started_at + fallback_window_secs)]`.
-///    For single-commit work units where `merged_at == Some(started_at)`,
-///    the window extends backwards by `fallback_window_secs` so untagged calls
-///    leading up to the commit are attributed.
-/// 3. `Unallocated` otherwise (retained for diagnostics, never dropped).
-pub fn attribute_row(
-    ledger: &mut AttributionLedger,
-    row: UnattributedRow,
-    work_units: &[WorkUnit],
-    fallback_window_secs: u64,
-) with {} {
-    let UnattributedRow {
-        call_id,
-        account,
-        model,
-        tokens,
-        cost_micros,
-        explicit_work_unit,
-        timestamp,
-    } = row;
-
-    let mut matched_key: Option<String> = None;
-    let mut method = AttributionMethod::Unallocated;
-
-    if let Some(ref tag) = explicit_work_unit {
-        for wu in work_units {
-            if wu.id.key.as_str() == tag.as_str() {
-                matched_key = Some(wu.id.key.clone());
-                method = AttributionMethod::ExplicitTag;
-                break;
-            }
-        }
-    }
-
-    if matched_key.is_none() {
-        let mut best_end: Option<u64> = None;
-        for wu in work_units {
-            let (start, end) = match wu.merged_at {
-                Some(m) if m == wu.started_at => {
-                    (wu.started_at.saturating_sub(fallback_window_secs), m)
-                }
-                Some(m) => (wu.started_at, m),
-                None => (
-                    wu.started_at,
-                    wu.started_at.saturating_add(fallback_window_secs),
-                ),
-            };
             if timestamp >= start && timestamp <= end {
                 let mut update = false;
                 match best_end {
@@ -698,7 +779,10 @@ pub fn prop_attribution_conserves_totals(
         model: "m1".to_string(),
         tokens: t1,
         cost_micros: c1,
-        explicit_work_unit: Some("pr#1".to_string()),
+        marks: WorkMarks {
+            key: Some("pr#1".to_string()),
+            ..WorkMarks::default()
+        },
         timestamp: 500,
     };
     let r2 = UnattributedRow {
@@ -707,7 +791,7 @@ pub fn prop_attribution_conserves_totals(
         model: "m1".to_string(),
         tokens: t2,
         cost_micros: c2,
-        explicit_work_unit: None,
+        marks: WorkMarks::default(),
         timestamp: 1500,
     };
     let r3 = UnattributedRow {
@@ -716,13 +800,13 @@ pub fn prop_attribution_conserves_totals(
         model: "m1".to_string(),
         tokens: t3,
         cost_micros: c3,
-        explicit_work_unit: None,
+        marks: WorkMarks::default(),
         timestamp: 9000,
     };
 
-    attribute_row(&mut ledger, r1, &units, 3600);
-    attribute_row(&mut ledger, r2, &units, 3600);
-    attribute_row(&mut ledger, r3, &units, 3600);
+    attribute_row_with_lookback(&mut ledger, r1, &units, 3600, 3600);
+    attribute_row_with_lookback(&mut ledger, r2, &units, 3600, 3600);
+    attribute_row_with_lookback(&mut ledger, r3, &units, 3600, 3600);
 
     check_conservation(&ledger, t1 + t2 + t3, c1 + c2 + c3)
 }

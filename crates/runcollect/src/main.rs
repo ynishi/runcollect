@@ -164,7 +164,7 @@ fn main() -> Result<()> {
             let git_source = GitCliSource::new(&repo, resolved_repo.clone(), rework_window_secs)
                 .with_gh_ci(gh_ci)
                 .with_rework_by_file_overlap(rework_by_file_overlap);
-            let mut token_source = JsonlTokenSource::new(ledger).with_repo(resolved_repo.clone());
+            let mut token_source = JsonlTokenSource::new(ledger);
             if let Some(prices_path) = prices {
                 let table = PriceTable::from_file(&prices_path).with_context(|| {
                     format!("failed to load price table from {}", prices_path.display())

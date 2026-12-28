@@ -43,6 +43,15 @@
 //! with port traits; `runcollect` re-exports both, implements the ports in
 //! [`infra`], and provides the CLI binary behind the `cli` feature.
 //!
+//! # Ledger input
+//!
+//! `collect` reads `tokenprobe rows` output of `version` 1 and needs its `end`
+//! line. The tags of a row are tried as `#commit:<hash>` first, then as
+//! `#issue:<n>` or `#pr:<n>`, which need a `#repo:<owner/name>` tag on the same
+//! row. A row that no mark places is placed by time, and a `#repo` tag narrows
+//! that to the work of its repository. [`infra::JsonlTokenSource`] states the
+//! full rules.
+//!
 //! # Command line
 //!
 //! The argument parser in `src/main.rs` is the source of truth for flags and
@@ -92,6 +101,22 @@
 //! - Does not define heuristic quality scores; judgements reflect primary
 //!   sources (CI, reviews, post-merge rework).
 //! - Does not execute or orchestrate coding agents.
+//! - A commit removed by a squash, an amend or a rebase is in no work unit, so
+//!   a `#commit:<hash>` tag naming it matches none.
+//! - A work unit is numbered by the first `#<n>` in the commit subject, an issue
+//!   or a pull request. The tag of the other one does not match it.
+//! - A row whose marks match no work unit is attributed by time. Without a
+//!   `#repo` tag, calls made for another repository can be included.
+//! - A row that marks several work units goes to one of them, chosen by when
+//!   each ended: an approximation.
+//! - A repository with no `origin` is named after its directory, which a
+//!   `#repo:<owner/name>` tag does not match. Give the name with `--repo-name`.
+//! - How sure the source of a tag was (`from[].strength`) is not read: a tag of
+//!   any strength is taken as surer than the time.
+//! - A tag whose value is not a hash or a number, such as `#commit:HEAD` or
+//!   `#issue:abc`, is not used.
+//! - `#commit` is not narrowed by `#repo`, so a short hash of another
+//!   repository can by chance match a commit of the one being collected.
 #![warn(missing_docs)]
 
 pub mod infra;

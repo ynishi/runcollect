@@ -6,7 +6,8 @@ use std::process::Command;
 
 use runcollect_core::app::{AppError, GitSource};
 use runcollect_core::domain::{
-    ReworkFact, WorkUnit, is_within_rework_window, new_work_unit, new_work_unit_id, record_rework,
+    ReworkFact, WorkUnit, is_within_rework_window, new_work_unit, new_work_unit_id, numbered_key,
+    record_rework,
 };
 use serde::Deserialize;
 
@@ -300,7 +301,7 @@ pub fn build_work_units_with_options(
 
     for commit in commits {
         let key = match extract_issue_number(&commit.subject) {
-            Some(num) => format!("{repo_name}#{num}"),
+            Some(num) => numbered_key(repo_name, num),
             None => commit.short_hash.clone(),
         };
         commit_keys.push(key.clone());
