@@ -33,6 +33,7 @@ pub struct GitCliSource {
     repo_name: String,
     rework_window_secs: u64,
     gh_ci: bool,
+    rework_by_file_overlap: bool,
 }
 
 impl GitCliSource {
@@ -47,6 +48,7 @@ impl GitCliSource {
             repo_name: repo_name.into(),
             rework_window_secs,
             gh_ci: false,
+            rework_by_file_overlap: false,
         }
     }
 
@@ -54,6 +56,14 @@ impl GitCliSource {
     /// to populate each work unit's `ci_first_pass` observation.
     pub fn with_gh_ci(mut self, enabled: bool) -> Self {
         self.gh_ci = enabled;
+        self
+    }
+
+    /// Enable or disable treating any subsequent commit modifying an
+    /// overlapping file within `rework_window_secs` as rework, even without
+    /// a `fix:` or `revert` subject prefix.
+    pub fn with_rework_by_file_overlap(mut self, enabled: bool) -> Self {
+        self.rework_by_file_overlap = enabled;
         self
     }
 
@@ -267,6 +277,22 @@ pub fn build_work_units_with_ci(
     commits: &[GitCommit],
     ci_by_sha: &HashMap<String, bool>,
 ) -> Result<Vec<WorkUnit>, AppError> {
+    build_work_units_with_options(repo_name, rework_window_secs, commits, ci_by_sha, false)
+}
+
+/// Group parsed commits into [`WorkUnit`]s, applying optional per-commit CI
+/// observations from `ci_by_sha` and attaching post-merge rework facts.
+///
+/// When `rework_by_file_overlap` is `true`, any subsequent commit touching an
+/// overlapping file within `rework_window_secs` records rework even without a
+/// `fix:` / `revert` subject prefix.
+pub fn build_work_units_with_options(
+    repo_name: &str,
+    rework_window_secs: u64,
+    commits: &[GitCommit],
+    ci_by_sha: &HashMap<String, bool>,
+    rework_by_file_overlap: bool,
+) -> Result<Vec<WorkUnit>, AppError> {
     let mut units: Vec<WorkUnit> = Vec::new();
     let mut unit_files: Vec<BTreeSet<String>> = Vec::new();
     let mut key_to_idx: HashMap<String, usize> = HashMap::new();
@@ -314,8 +340,10 @@ pub fn build_work_units_with_ci(
     }
 
     for (commit, commit_key) in commits.iter().zip(commit_keys.iter()) {
-        let Some(reason) = rework_reason(&commit.subject) else {
-            continue;
+        let reason = match rework_reason(&commit.subject) {
+            Some(r) => r,
+            None if rework_by_file_overlap => "file-overlap",
+            None => continue,
         };
         if commit.files.is_empty() {
             continue;
@@ -390,16 +418,17 @@ impl GitSource for GitCliSource {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let commits = parse_git_log(&stdout)?;
-        if self.gh_ci {
-            let ci_by_sha = fetch_gh_ci_status(&self.repo_name)?;
-            build_work_units_with_ci(
-                &self.repo_name,
-                self.rework_window_secs,
-                &commits,
-                &ci_by_sha,
-            )
+        let ci_by_sha = if self.gh_ci {
+            fetch_gh_ci_status(&self.repo_name)?
         } else {
-            build_work_units(&self.repo_name, self.rework_window_secs, &commits)
-        }
+            HashMap::new()
+        };
+        build_work_units_with_options(
+            &self.repo_name,
+            self.rework_window_secs,
+            &commits,
+            &ci_by_sha,
+            self.rework_by_file_overlap,
+        )
     }
 }

@@ -19,12 +19,12 @@ use runcollect::app::{
 use runcollect::domain::{ProcessEventKind, build_process_timeline, new_process_timeline};
 use runcollect::infra::{
     CollectedBundle, FileSnapshotSink, FixedClock, GitCliSource, JsonlEventStore, JsonlTokenSource,
-    SystemClock, format_doctor_json, format_event_json, format_runchart_jsonl, read_bundle,
-    write_bundle,
+    PriceTable, SystemClock, format_doctor_json, format_event_json, format_runchart_jsonl,
+    read_bundle, write_bundle,
 };
 
 const SECS_PER_DAY: u64 = 86_400;
-const DEFAULT_FALLBACK_WINDOW_SECS: u64 = 1_800;
+const DEFAULT_FALLBACK_WINDOW_SECS: u64 = 14_400;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,12 +50,21 @@ enum Commands {
         /// Optional path to a `tokenprobe` JSONL ledger file.
         #[arg(long)]
         ledger: Option<PathBuf>,
+        /// Optional path to a JSON model price table for fallback cost estimation.
+        #[arg(long)]
+        prices: Option<PathBuf>,
         /// Output directory where `bundle.json` will be written.
         #[arg(long)]
         out: PathBuf,
+        /// Time-window fallback lookback duration in seconds.
+        #[arg(long, default_value_t = DEFAULT_FALLBACK_WINDOW_SECS)]
+        fallback_window_secs: u64,
         /// Post-merge rework detection window in days.
         #[arg(long, default_value_t = 7)]
         rework_window_days: u64,
+        /// Treat any subsequent commit touching an overlapping file within the rework window as rework.
+        #[arg(long, default_value_t = false)]
+        rework_by_file_overlap: bool,
         /// Query GitHub Actions runs via `gh run list` to populate `ci_first_pass`.
         #[arg(long, default_value_t = false)]
         gh_ci: bool,
@@ -143,17 +152,27 @@ fn main() -> Result<()> {
             repo,
             repo_name,
             ledger,
+            prices,
             out,
+            fallback_window_secs,
             rework_window_days,
+            rework_by_file_overlap,
             gh_ci,
         } => {
             let resolved_repo = repo_name.unwrap_or_else(|| GitCliSource::infer_repo_name(&repo));
             let rework_window_secs = rework_window_days.saturating_mul(SECS_PER_DAY);
             let git_source = GitCliSource::new(&repo, resolved_repo.clone(), rework_window_secs)
-                .with_gh_ci(gh_ci);
-            let token_source = JsonlTokenSource::new(ledger).with_repo(resolved_repo.clone());
+                .with_gh_ci(gh_ci)
+                .with_rework_by_file_overlap(rework_by_file_overlap);
+            let mut token_source = JsonlTokenSource::new(ledger).with_repo(resolved_repo.clone());
+            if let Some(prices_path) = prices {
+                let table = PriceTable::from_file(&prices_path).with_context(|| {
+                    format!("failed to load price table from {}", prices_path.display())
+                })?;
+                token_source = token_source.with_prices(table);
+            }
 
-            let facts = collect(DEFAULT_FALLBACK_WINDOW_SECS, &git_source, &token_source)
+            let facts = collect(fallback_window_secs, &git_source, &token_source)
                 .context("failed to collect work facts")?;
             let doctor = diagnose(&facts.ledger);
             let bundle = CollectedBundle {

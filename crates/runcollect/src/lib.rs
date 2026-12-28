@@ -49,7 +49,7 @@
 //! help text. Typical workflow:
 //!
 //! ```text
-//! runcollect collect --repo <path> [--repo-name <owner/name>] [--ledger <jsonl>] --out <dir> [--rework-window-days <days>] [--gh-ci]
+//! runcollect collect --repo <path> [--repo-name <owner/name>] [--ledger <jsonl>] [--prices <json>] --out <dir> [--fallback-window-secs <secs>] [--rework-window-days <days>] [--rework-by-file-overlap] [--gh-ci]
 //! runcollect export --in <dir> [--out <file>]
 //! runcollect snapshot --in <dir> --allow-repo <repo>... [--events <jsonl>] --out <public.json>
 //! runcollect event add --events <jsonl> --kind <model|jig|process> --title <text> --repo <name> [--at <unix-secs>]

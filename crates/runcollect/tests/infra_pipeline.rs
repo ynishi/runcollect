@@ -14,9 +14,10 @@ use runcollect::domain::{
 };
 use runcollect::infra::{
     CollectedBundle, FileSnapshotSink, FixedClock, GitCommit, JsonlEventStore, JsonlTokenSource,
-    RunchartExportPayload, build_work_units, build_work_units_with_ci, format_runchart_json,
-    format_runchart_jsonl, format_unix_rfc3339, parse_gh_runs_json, parse_git_log,
-    parse_remote_slug, parse_rfc3339_unix, read_bundle, write_bundle,
+    PriceTable, RunchartExportPayload, build_work_units, build_work_units_with_ci,
+    build_work_units_with_options, format_runchart_json, format_runchart_jsonl,
+    format_unix_rfc3339, parse_gh_runs_json, parse_git_log, parse_remote_slug, parse_rfc3339_unix,
+    read_bundle, write_bundle,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -383,4 +384,118 @@ fn parse_gh_runs_json_and_apply_ci_status_to_work_units() {
     assert!(units[1].judgement.ci_first_pass);
     // Missing SHA falls back to true.
     assert!(units[2].judgement.ci_first_pass);
+}
+
+#[test]
+fn token_source_prefers_account_path_and_applies_price_table_fallback() {
+    let tmp = TempDirGuard::new("account-path-prices");
+    let ledger_path = tmp.path().join("rows.jsonl");
+    let prices_wrapped_path = tmp.path().join("prices_wrapped.json");
+    let prices_flat_path = tmp.path().join("prices_flat.json");
+
+    let jsonl = concat!(
+        r#"{"row":"call","call":"c-path","account":{"id":"uuid-1","path":["work","feat"]},"model":"claude-sonnet-4-5-20250929","tokens":{"input":1000,"output":200,"cache_read":500,"cache_write":100},"at":"2026-01-15T12:00:00Z"}"#,
+        "\n",
+        r#"{"row":"call","call":"c-empty-path","account":{"id":"uuid-2","path":[]},"model":"claude-sonnet-4","tokens":{"input":1000,"output":100},"reported_cost":"unknown","at":"2026-01-15T12:01:00Z"}"#,
+        "\n",
+        r#"{"row":"call","call":"c-reported","account":{"id":"uuid-3","path":["ops"]},"model":"claude-sonnet-4-5-20250929","tokens":{"input":1000,"output":200},"reported_cost":"$0.05","at":"2026-01-15T12:02:00Z"}"#,
+        "\n",
+    );
+    fs::write(&ledger_path, jsonl).expect("write jsonl");
+
+    // Wrapped `{"models": {...}}` format with prefix-matched versioned model key.
+    let prices_wrapped = r#"{
+        "models": {
+            "claude-sonnet-4": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
+            "claude-sonnet-4-5": {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+        }
+    }"#;
+    fs::write(&prices_wrapped_path, prices_wrapped).expect("write wrapped prices");
+    let table_wrapped = PriceTable::from_file(&prices_wrapped_path).expect("load wrapped prices");
+
+    // Flat top-level `{"<model>": {...}}` format must parse identically.
+    let prices_flat = r#"{
+        "claude-sonnet-4": {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75},
+        "claude-sonnet-4-5": {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+    }"#;
+    fs::write(&prices_flat_path, prices_flat).expect("write flat prices");
+    let table_flat = PriceTable::from_file(&prices_flat_path).expect("load flat prices");
+    assert_eq!(table_wrapped, table_flat);
+
+    let source = JsonlTokenSource::new(Some(ledger_path))
+        .with_repo("acme/demo")
+        .with_prices(table_wrapped);
+    let rows = source.read_rows().expect("read rows with prices");
+    assert_eq!(rows.len(), 3);
+
+    // account.path joined with "/" takes priority over id; longest prefix `claude-sonnet-4-5` applies:
+    // 1000*4.0 + 200*20.0 + 500*0.4 + 100*5.0 = 4000 + 4000 + 200 + 500 = 8700 micros.
+    assert_eq!(rows[0].account, "work/feat");
+    assert_eq!(rows[0].cost_micros, 8_700);
+
+    // Empty path falls back to id; exact match `claude-sonnet-4` applies:
+    // 1000*3.0 + 100*15.0 = 4500 micros.
+    assert_eq!(rows[1].account, "uuid-2");
+    assert_eq!(rows[1].cost_micros, 4_500);
+
+    // Non-zero reported_cost ($0.05 = 50_000 micros) is preserved without price-table override.
+    assert_eq!(rows[2].account, "ops");
+    assert_eq!(rows[2].cost_micros, 50_000);
+}
+
+#[test]
+fn rework_by_file_overlap_detects_non_fix_followups_within_window() {
+    let commits = vec![
+        GitCommit {
+            hash: "aaaa1111".to_string(),
+            short_hash: "aaaa111".to_string(),
+            timestamp: 1_000,
+            subject: "feat: initial implementation".to_string(),
+            files: vec!["src/engine.rs".to_string()],
+        },
+        GitCommit {
+            hash: "bbbb2222".to_string(),
+            short_hash: "bbbb222".to_string(),
+            timestamp: 2_000,
+            subject: "refactor: adjust engine logic".to_string(),
+            files: vec!["src/engine.rs".to_string()],
+        },
+        GitCommit {
+            hash: "cccc3333".to_string(),
+            short_hash: "cccc333".to_string(),
+            timestamp: 2_500,
+            subject: "feat: unrelated module".to_string(),
+            files: vec!["src/other.rs".to_string()],
+        },
+        GitCommit {
+            hash: "dddd4444".to_string(),
+            short_hash: "dddd444".to_string(),
+            timestamp: 50_000,
+            subject: "chore: late touch outside window".to_string(),
+            files: vec!["src/other.rs".to_string()],
+        },
+    ];
+    let empty_ci = std::collections::HashMap::new();
+
+    // Default (rework_by_file_overlap = false): refactor does not mark rework.
+    let default_units =
+        build_work_units_with_options("acme/demo", 3_600, &commits, &empty_ci, false)
+            .expect("build default");
+    assert!(default_units[0].judgement.rework.is_none());
+
+    // Enabled (rework_by_file_overlap = true): bbbb222 marks aaaa111 as reworked.
+    let overlap_units =
+        build_work_units_with_options("acme/demo", 3_600, &commits, &empty_ci, true)
+            .expect("build overlap");
+    let rework = overlap_units[0]
+        .judgement
+        .rework
+        .as_ref()
+        .expect("file-overlap rework recorded");
+    assert_eq!(rework.rework_at, 2_000);
+    assert_eq!(rework.reason, "file-overlap");
+
+    // Unrelated file or commit outside window does not mark rework.
+    assert!(overlap_units[1].judgement.rework.is_none());
+    assert!(overlap_units[2].judgement.rework.is_none());
 }

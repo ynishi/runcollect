@@ -24,8 +24,8 @@ pub use dto::{
 };
 pub use event_store::JsonlEventStore;
 pub use git_source::{
-    GitCliSource, GitCommit, build_work_units, build_work_units_with_ci, parse_gh_runs_json,
-    parse_git_log, parse_remote_slug,
+    GitCliSource, GitCommit, build_work_units, build_work_units_with_ci,
+    build_work_units_with_options, parse_gh_runs_json, parse_git_log, parse_remote_slug,
 };
 pub use snapshot_sink::FileSnapshotSink;
-pub use token_source::{JsonlTokenSource, parse_rfc3339_unix};
+pub use token_source::{JsonlTokenSource, ModelPrice, PriceTable, parse_rfc3339_unix};
