@@ -29,6 +29,8 @@ and this project adheres to
   in. One for several pull requests is shared by them and never split.
 - A valuation says which line of cost of a ledger is read, or gives what was
   charged for a period (`--charges`) to its calls or settles it apart.
+- `accounts --records` writes the outcomes as records of `runchart`: what each cost,
+  what of that was lost, and its verdicts.
 
 ### Fixed
 
