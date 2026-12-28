@@ -32,13 +32,20 @@
 //!
 //! A condition is `{"happened": <event>}`, `{"days_since": [<event>, <days>]}`,
 //! `{"first_is": [<event>, [<other events>]]}`, `{"all": […]}`, `{"any": […]}` or
-//! `{"not": …}`. Every entry goes through [`ItemBook::register`], and one that is
-//! refused is an error.
+//! `{"not": …}`. An event is `opened`, `merged`, `closed`, `checks_passed`,
+//! `checks_failed`, `reverted`, `restored` or `lines_removed`.
+//!
+//! Every entry goes through [`ItemBook::register`], and one that is refused is an
+//! error. So is one that speaks of something no fact tells of ([`NoSource`]): the
+//! events `reopened` and `released`, and the units `issue`, `commit` and
+//! `release`. With it an object could stay open for ever. Take that event out of
+//! the condition, or give `pull_request` as the unit.
 
 use std::fs;
 use std::path::Path;
 
 use runcollect_core::app::AppError;
+use runcollect_core::gather::{NoSource, without_source};
 use runcollect_core::item::{
     Condition, Definition, ItemBook, ItemId, ItemVersion, LineId, LossBasis, Measure, MeasureItem,
     ObjectItem, OutcomeItem, Quantity, State, Sum, Valuation,
@@ -333,6 +340,12 @@ pub fn parse_items(json: &str) -> Result<ItemBook, AppError> {
                 ));
             }
         };
+        if let Some(what) = without_source(&definition) {
+            return Err(wrong(match what {
+                NoSource::Unit(unit) => format!("no facts are kept of the unit {unit:?}"),
+                NoSource::Event(kind) => format!("no fact says that {kind:?} happened"),
+            }));
+        }
         let at = entry
             .at
             .as_deref()

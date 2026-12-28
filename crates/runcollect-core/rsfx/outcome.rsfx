@@ -55,7 +55,9 @@ impl Share {
     }
 }
 
-/// A loss that came after the outcome was final. The outcome stays as it is.
+/// A loss that came after the outcome was final. The outcome stays as it is, and
+/// so does the loss, which is of the time it came: when what was taken back is
+/// put in again, another one follows with less lost by then, and none is removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LateLoss {
     /// When it came.

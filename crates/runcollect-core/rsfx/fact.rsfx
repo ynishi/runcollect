@@ -39,11 +39,22 @@ pub enum PullEnd {
     },
 }
 
+/// What a rebase leaves of a commit while its hash changes. It is there to tell
+/// that two commits are one, and nothing is read out of the subject.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Authored {
+    /// When its author made it.
+    pub at: At,
+    /// The first line of its message.
+    pub subject: String,
+}
+
 /// Something that is so outside, as its source told it. What it means for an
 /// outcome is not said here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
-    /// A commit of the default branch. All of it is fixed.
+    /// A commit of the default branch. All of it is fixed. What its author made
+    /// can become known.
     Commit {
         /// The repository.
         repo: String,
@@ -53,6 +64,8 @@ pub enum Fact {
         at: At,
         /// How many lines it wrote.
         lines_written: u64,
+        /// What its author made. `None` when that was not asked for.
+        authored: Option<Authored>,
     },
     /// A commit removed lines another one had written. All of it is fixed.
     LinesRemoved {
@@ -105,6 +118,9 @@ pub enum Fact {
         branch: String,
         /// Its commits, by full hash.
         commits: Vec<String>,
+        /// What the authors of its commits made, by full hash. A commit it was
+        /// not asked for is not there.
+        authored: BTreeMap<String, Authored>,
         /// The issues it closes.
         closes: Vec<u64>,
         /// What came of it.
@@ -194,6 +210,19 @@ impl Fact {
     {
         match (self, told) {
             (
+                Fact::Commit { repo, hash, at, lines_written, authored },
+                Fact::Commit {
+                    repo: repo_told,
+                    hash: hash_told,
+                    at: at_told,
+                    lines_written: lines_told,
+                    authored: authored_told,
+                },
+            ) => {
+                (repo, hash, at, lines_written) == (repo_told, hash_told, at_told, lines_told)
+                    && (authored.is_none() || authored == authored_told)
+            }
+            (
                 Fact::Pull { repo, number, opened_at, .. },
                 Fact::Pull { repo: repo_told, number: number_told, opened_at: opened_told, .. },
             ) => (repo, number, opened_at) == (repo_told, number_told, opened_told),
@@ -215,6 +244,104 @@ impl Fact {
             _ => self == told,
         }
     }
+}
+
+/// What came of an attempt of a run of checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// It has not ended.
+    NotYet,
+    /// It ended and says nothing of the code: it was skipped, say, or cancelled.
+    NoVerdict,
+    /// It ended, and passed or not.
+    Verdict(bool),
+}
+
+/// An attempt of a run of checks as its source tells it, ended or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    /// The repository.
+    pub repo: String,
+    /// The run.
+    pub run: u64,
+    /// Which attempt of it, from 1.
+    pub attempt: u32,
+    /// The branch it was of.
+    pub branch: String,
+    /// The commit it was of.
+    pub commit: String,
+    /// When it began.
+    pub at: At,
+    /// What came of it.
+    pub end: RunEnd,
+}
+
+/// The commit a run was of, on its branch.
+fn commit_of(run: &Run) -> (&str, &str, &str)
+    with {}
+{
+    (run.repo.as_str(), run.branch.as_str(), run.commit.as_str())
+}
+
+/// When the checks of each commit began, on each branch.
+fn begun(runs: &[Run]) -> BTreeMap<(&str, &str, &str), At>
+    with {}
+    ensures runs.iter().all(|run| result.get(&commit_of(run)).is_some_and(|at| *at <= run.at))
+{
+    let mut begun: BTreeMap<(&str, &str, &str), At> = BTreeMap::new();
+    for run in runs {
+        let first = begun.entry(commit_of(run)).or_insert(run.at);
+        *first = run.at.min(*first);
+    }
+    begun
+}
+
+/// The verdicts that can be taken in of `runs`, which are all that were asked for.
+///
+/// Which checks of a branch were the first to end must not decide which count as
+/// its first ones. So while a run has not ended, nothing is taken of its commit
+/// on that branch, nor of one whose checks began at the same time or later. Those
+/// are to be asked for again. Only a first attempt is waited for: when there is a
+/// second one, the first has ended.
+pub fn checks_to_take(runs: &[Run]) -> Vec<Fact>
+    with {}
+    ensures result.len() <= runs.len()
+    ensures result.iter().all(|fact| match fact {
+        Fact::Checked { repo, branch, commit, .. } => !runs.iter().any(|run| {
+            run.attempt == 1
+                && run.end == RunEnd::NotYet
+                && commit_of(run) == (repo.as_str(), branch.as_str(), commit.as_str())
+        }),
+        _ => false,
+    })
+{
+    let begun = begun(runs);
+    let begun_at = |run: &Run| begun.get(&commit_of(run)).copied().unwrap_or(run.at);
+    // Of each branch, since when it is waited for.
+    let mut waits: BTreeMap<(&str, &str), At> = BTreeMap::new();
+    for run in runs.iter().filter(|run| run.attempt == 1 && run.end == RunEnd::NotYet) {
+        let since = begun_at(run);
+        let first = waits.entry((run.repo.as_str(), run.branch.as_str())).or_insert(since);
+        *first = since.min(*first);
+    }
+    let mut taken = Vec::new();
+    for run in runs {
+        let RunEnd::Verdict(passed) = run.end else { continue };
+        let waited_for = waits.get(&(run.repo.as_str(), run.branch.as_str()));
+        if waited_for.is_some_and(|since| *since <= begun_at(run)) {
+            continue;
+        }
+        taken.push(Fact::Checked {
+            repo: run.repo.clone(),
+            run: run.run,
+            attempt: run.attempt,
+            branch: run.branch.clone(),
+            commit: run.commit.clone(),
+            at: run.at,
+            passed,
+        });
+    }
+    taken
 }
 
 /// What is asked for at once, and heard up to a moment as a whole.

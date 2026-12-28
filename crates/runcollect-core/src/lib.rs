@@ -3913,6 +3913,36 @@ pub mod item {
             }
         }
 
+        /// The kinds of events it speaks of, in the order in which it does.
+        pub fn kinds(&self) -> Vec<EventKind> {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_kinds();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !self.is_well_formed() || !result.is_empty(),
+                    "{}",
+                    "rsfx ensures failed: !self.is_well_formed() || !result.is_empty()"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_kinds(&self) -> Vec<EventKind> {
+            match self {
+                Condition::Happened(kind) | Condition::DaysSince(kind, _) => vec![*kind],
+                Condition::FirstIs(kind, others) => {
+                    let mut kinds = vec![*kind];
+                    kinds.extend(others);
+                    kinds
+                }
+                Condition::All(parts) | Condition::Any(parts) => {
+                    parts.iter().flat_map(Condition::kinds).collect()
+                }
+                Condition::Not(part) => part.kinds(),
+            }
+        }
+
         /// Whether it holds of `history` at the moment `at`. Only what happened up to
         /// then is looked at, so what comes later never changes the answer.
         pub fn holds(&self, history: &History, at: At) -> bool {
@@ -4521,8 +4551,41 @@ pub mod entry {
     pub struct Links {
         /// The objects of each mark, each with when it leads there.
         pub objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>>,
-        /// Up to when it was asked which objects there are.
-        pub heard_until: At,
+        /// Up to when each repository was asked which objects it has. One that was
+        /// never asked is not there.
+        pub heard: BTreeMap<String, At>,
+    }
+
+    impl Links {
+        /// Whether it was asked, up to `at`, what `mark` leads to. For a mark that
+        /// gives no repository, whether that was asked of all that are there.
+        pub fn has_heard(&self, mark: &Mark, at: At) -> bool {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_has_heard(mark, at);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    !result || !self.heard.is_empty(),
+                    "{}",
+                    "rsfx ensures failed: !result || !self.heard.is_empty()"
+                );
+                assert!(
+                    !result || mark.repo.is_empty() || self.heard.contains_key(&mark.repo),
+                    "{}",
+                    "rsfx ensures failed: !result || mark.repo.is_empty() || self.heard.contains_key(&mark.repo)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_has_heard(&self, mark: &Mark, at: At) -> bool {
+            let until = if mark.repo.is_empty() {
+                self.heard.values().min()
+            } else {
+                self.heard.get(&mark.repo)
+            };
+            until.is_some_and(|until| at <= *until)
+        }
     }
 
     /// A call that has no place yet. It is given one exactly once.
@@ -4548,8 +4611,8 @@ pub mod entry {
         NoMark,
         /// Its marks lead to no object.
         NoObject,
-        /// Its marks lead to no object that was heard of, and it is later than what
-        /// was heard.
+        /// Its marks lead to no object that was heard of, and one of them is of a
+        /// repository that was never asked, or not since the call was made.
         NotHeard,
         /// A person put it there.
         ByHand,
@@ -4973,6 +5036,14 @@ pub mod entry {
                 "{}",
                 "rsfx ensures failed: result.0 != Place::Outside(Outside::NoMark)\n        || marks.iter().all(|mark| !item.ties.contains(&mark.tie))"
             );
+            assert!(
+                result.0 != Place::Outside(Outside::NoObject)
+                    || marks
+                        .iter()
+                        .all(|mark| !item.ties.contains(&mark.tie) || links.has_heard(mark, at)),
+                "{}",
+                "rsfx ensures failed: result.0 != Place::Outside(Outside::NoObject)\n        || marks.iter().all(|mark| !item.ties.contains(&mark.tie) || links.has_heard(mark, at))"
+            );
         }
         result
     }
@@ -4992,9 +5063,13 @@ pub mod entry {
                 return (Place::On(object), Basis::Tie(*tie));
             }
         }
-        let why = if marks.iter().all(|mark| !item.ties.contains(&mark.tie)) {
+        let mut used = marks
+            .iter()
+            .filter(|mark| item.ties.contains(&mark.tie))
+            .peekable();
+        let why = if used.peek().is_none() {
             Outside::NoMark
-        } else if at > links.heard_until {
+        } else if used.any(|mark| !links.has_heard(mark, at)) {
             Outside::NotHeard
         } else {
             Outside::NoObject
@@ -5144,7 +5219,9 @@ pub mod outcome {
         }
     }
 
-    /// A loss that came after the outcome was final. The outcome stays as it is.
+    /// A loss that came after the outcome was final. The outcome stays as it is, and
+    /// so does the loss, which is of the time it came: when what was taken back is
+    /// put in again, another one follows with less lost by then, and none is removed.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LateLoss {
         /// When it came.
@@ -5474,7 +5551,9 @@ pub mod statement {
     //!
     //! - Total = on objects + shared + outside.
     //! - A loss is a part of a cost that is already in a line, never added to it.
-    //! - A loss after an outcome was final is a line of its own, with its time.
+    //! - A loss after an outcome was final is a line of its own, with its time. It is
+    //!   the loss of that time: the line stays when what was taken back is put in
+    //!   again later, and what was lost once is not lost a second time.
 
     use std::collections::BTreeMap;
 
@@ -5836,11 +5915,22 @@ pub mod fact {
         },
     }
 
+    /// What a rebase leaves of a commit while its hash changes. It is there to tell
+    /// that two commits are one, and nothing is read out of the subject.
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct Authored {
+        /// When its author made it.
+        pub at: At,
+        /// The first line of its message.
+        pub subject: String,
+    }
+
     /// Something that is so outside, as its source told it. What it means for an
     /// outcome is not said here.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Fact {
-        /// A commit of the default branch. All of it is fixed.
+        /// A commit of the default branch. All of it is fixed. What its author made
+        /// can become known.
         Commit {
             /// The repository.
             repo: String,
@@ -5850,6 +5940,8 @@ pub mod fact {
             at: At,
             /// How many lines it wrote.
             lines_written: u64,
+            /// What its author made. `None` when that was not asked for.
+            authored: Option<Authored>,
         },
         /// A commit removed lines another one had written. All of it is fixed.
         LinesRemoved {
@@ -5902,6 +5994,9 @@ pub mod fact {
             branch: String,
             /// Its commits, by full hash.
             commits: Vec<String>,
+            /// What the authors of its commits made, by full hash. A commit it was
+            /// not asked for is not there.
+            authored: BTreeMap<String, Authored>,
             /// The issues it closes.
             closes: Vec<u64>,
             /// What came of it.
@@ -6023,6 +6118,25 @@ pub mod fact {
         fn __rsfx_body_can_become(&self, told: &Fact) -> bool {
             match (self, told) {
                 (
+                    Fact::Commit {
+                        repo,
+                        hash,
+                        at,
+                        lines_written,
+                        authored,
+                    },
+                    Fact::Commit {
+                        repo: repo_told,
+                        hash: hash_told,
+                        at: at_told,
+                        lines_written: lines_told,
+                        authored: authored_told,
+                    },
+                ) => {
+                    (repo, hash, at, lines_written) == (repo_told, hash_told, at_told, lines_told)
+                        && (authored.is_none() || authored == authored_told)
+                }
+                (
                     Fact::Pull {
                         repo,
                         number,
@@ -6063,6 +6177,141 @@ pub mod fact {
                 _ => self == told,
             }
         }
+    }
+
+    /// What came of an attempt of a run of checks.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RunEnd {
+        /// It has not ended.
+        NotYet,
+        /// It ended and says nothing of the code: it was skipped, say, or cancelled.
+        NoVerdict,
+        /// It ended, and passed or not.
+        Verdict(bool),
+    }
+
+    /// An attempt of a run of checks as its source tells it, ended or not.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Run {
+        /// The repository.
+        pub repo: String,
+        /// The run.
+        pub run: u64,
+        /// Which attempt of it, from 1.
+        pub attempt: u32,
+        /// The branch it was of.
+        pub branch: String,
+        /// The commit it was of.
+        pub commit: String,
+        /// When it began.
+        pub at: At,
+        /// What came of it.
+        pub end: RunEnd,
+    }
+
+    /// The commit a run was of, on its branch.
+    fn commit_of(run: &Run) -> (&str, &str, &str) {
+        (run.repo.as_str(), run.branch.as_str(), run.commit.as_str())
+    }
+
+    /// When the checks of each commit began, on each branch.
+    fn begun(runs: &[Run]) -> BTreeMap<(&str, &str, &str), At> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_begun(runs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                runs.iter()
+                    .all(|run| result.get(&commit_of(run)).is_some_and(|at| *at <= run.at)),
+                "{}",
+                "rsfx ensures failed: runs.iter().all(|run| result.get(&commit_of(run)).is_some_and(|at| *at <= run.at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_begun(runs: &[Run]) -> BTreeMap<(&str, &str, &str), At> {
+        let mut begun: BTreeMap<(&str, &str, &str), At> = BTreeMap::new();
+        for run in runs {
+            let first = begun.entry(commit_of(run)).or_insert(run.at);
+            *first = run.at.min(*first);
+        }
+        begun
+    }
+
+    /// The verdicts that can be taken in of `runs`, which are all that were asked for.
+    ///
+    /// Which checks of a branch were the first to end must not decide which count as
+    /// its first ones. So while a run has not ended, nothing is taken of its commit
+    /// on that branch, nor of one whose checks began at the same time or later. Those
+    /// are to be asked for again. Only a first attempt is waited for: when there is a
+    /// second one, the first has ended.
+    pub fn checks_to_take(runs: &[Run]) -> Vec<Fact> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_checks_to_take(runs);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.len() <= runs.len(),
+                "{}",
+                "rsfx ensures failed: result.len() <= runs.len()"
+            );
+            assert!(
+                result.iter().all(|fact| match fact {
+                    Fact::Checked {
+                        repo,
+                        branch,
+                        commit,
+                        ..
+                    } => !runs.iter().any(|run| {
+                        run.attempt == 1
+                            && run.end == RunEnd::NotYet
+                            && commit_of(run) == (repo.as_str(), branch.as_str(), commit.as_str())
+                    }),
+                    _ => false,
+                }),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|fact| match fact {\n        Fact::Checked { repo, branch, commit, .. } => !runs.iter().any(|run| {\n            run.attempt == 1\n                && run.end == RunEnd::NotYet\n                && commit_of(run) == (repo.as_str(), branch.as_str(), commit.as_str())\n        }),\n        _ => false,\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_checks_to_take(runs: &[Run]) -> Vec<Fact> {
+        let begun = begun(runs);
+        let begun_at = |run: &Run| begun.get(&commit_of(run)).copied().unwrap_or(run.at);
+        // Of each branch, since when it is waited for.
+        let mut waits: BTreeMap<(&str, &str), At> = BTreeMap::new();
+        for run in runs
+            .iter()
+            .filter(|run| run.attempt == 1 && run.end == RunEnd::NotYet)
+        {
+            let since = begun_at(run);
+            let first = waits
+                .entry((run.repo.as_str(), run.branch.as_str()))
+                .or_insert(since);
+            *first = since.min(*first);
+        }
+        let mut taken = Vec::new();
+        for run in runs {
+            let RunEnd::Verdict(passed) = run.end else {
+                continue;
+            };
+            let waited_for = waits.get(&(run.repo.as_str(), run.branch.as_str()));
+            if waited_for.is_some_and(|since| *since <= begun_at(run)) {
+                continue;
+            }
+            taken.push(Fact::Checked {
+                repo: run.repo.clone(),
+                run: run.run,
+                attempt: run.attempt,
+                branch: run.branch.clone(),
+                commit: run.commit.clone(),
+                at: run.at,
+                passed,
+            });
+        }
+        taken
     }
 
     /// What is asked for at once, and heard up to a moment as a whole.
@@ -6619,14 +6868,34 @@ pub mod gather {
     //! ```
     //!
     //! It says which fact is about which object, and nothing of what counts.
+    //!
+    //! # Whose a commit is, and since when
+    //!
+    //! - A call for a commit is for every pull request that has it.
+    //! - What a commit did (the lines it wrote or removed, what it took back) is of
+    //!   the pull request that put it on the default branch first. It happened when
+    //!   that was merged, or when the commit was made if that is later: a commit can
+    //!   be much older than the merge. One that no pull request put there happened
+    //!   when it was made.
+    //! - A rebase gives a commit a new hash. When a pull request was merged by one,
+    //!   its commits are found on the default branch by when their author made them
+    //!   and by their subject. Where these are not known, or are not the same, they
+    //!   are not tied.
+    //!
+    //! # What was taken back
+    //!
+    //! - What a pull request does to its own lines and commits is no loss of it.
+    //! - To take something back removes its lines too. That is one loss and not two:
+    //!   it is the event [`EventKind::Reverted`] alone, so nothing of it is left once
+    //!   it is put in again before the outcome was final.
 
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::entry::{Links, Mark, Span, Voucher};
 
-    use crate::fact::{Fact, FactBook, PullEnd, Stream};
+    use crate::fact::{Authored, Fact, FactBook, PullEnd, Stream};
 
-    use crate::item::{Tie, Valuation};
+    use crate::item::{Definition, Measure, Tie, Valuation};
 
     use crate::object::{At, Event, EventKind, Histories, History, ObjectId, Unit};
 
@@ -6658,12 +6927,149 @@ pub mod gather {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct NotGathered(pub Unit);
 
-    /// The commits of the objects, and what is known of each.
+    /// Something an item speaks of that no fact tells of. Read with it, an object
+    /// could stay open for ever.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NoSource {
+        /// No objects of this unit are gathered.
+        Unit(Unit),
+        /// No fact says that this happened.
+        Event(EventKind),
+    }
+
+    /// Whether there are facts to gather objects of this unit from.
+    fn is_gathered(unit: Unit) -> bool {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = unit.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_is_gathered(unit);
+        #[cfg(debug_assertions)]
+        {
+            let unit = __rsfx_kept0;
+            assert!(
+                result == (unit == Unit::PullRequest),
+                "{}",
+                "rsfx ensures failed: result == (unit == Unit::PullRequest)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_is_gathered(unit: Unit) -> bool {
+        match unit {
+            Unit::PullRequest => true,
+            Unit::Issue | Unit::Commit | Unit::Release => false,
+        }
+    }
+
+    /// Whether some fact says that this happened to an object.
+    fn is_told(kind: EventKind) -> bool {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = kind.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_is_told(kind);
+        #[cfg(debug_assertions)]
+        {
+            let kind = __rsfx_kept0;
+            assert!(
+                result != matches!(kind, EventKind::Reopened | EventKind::Released),
+                "{}",
+                "rsfx ensures failed: result != matches!(kind, EventKind::Reopened | EventKind::Released)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_is_told(kind: EventKind) -> bool {
+        match kind {
+            EventKind::Opened
+            | EventKind::Merged
+            | EventKind::Closed
+            | EventKind::ChecksPassed
+            | EventKind::ChecksFailed
+            | EventKind::Reverted
+            | EventKind::Restored
+            | EventKind::LinesRemoved => true,
+            EventKind::Reopened | EventKind::Released => false,
+        }
+    }
+
+    /// The first thing an item speaks of that no fact tells of, if there is one.
+    pub fn without_source(definition: &Definition) -> Option<NoSource> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_without_source(definition);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_none_or(|what| match what {
+                    NoSource::Unit(unit) => !is_gathered(unit),
+                    NoSource::Event(kind) => !is_told(kind),
+                }),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|what| match what {\n        NoSource::Unit(unit) => !is_gathered(unit),\n        NoSource::Event(kind) => !is_told(kind),\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_without_source(definition: &Definition) -> Option<NoSource> {
+        let conditions = match definition {
+            Definition::Object(item) => {
+                return (!is_gathered(item.unit)).then_some(NoSource::Unit(item.unit));
+            }
+            Definition::Outcome(item) => {
+                vec![&item.recognize, &item.settle, &item.reverse, &item.abandon]
+            }
+            Definition::Measure(item) => match &item.measure {
+                Measure::Ratio { .. } => Vec::new(),
+                Measure::Verdict { judged, good } => vec![judged, good],
+            },
+            Definition::Valuation(_) => Vec::new(),
+        };
+        conditions
+            .into_iter()
+            .flat_map(|condition| condition.kinds())
+            .find(|kind| !is_told(*kind))
+            .map(NoSource::Event)
+    }
+
+    /// The commits of the pull requests, by repository and full hash, and what is
+    /// known of each.
     struct Commits<'a> {
-        /// The object of a commit, by repository and full hash.
-        object: BTreeMap<(&'a str, &'a str), ObjectId>,
-        /// When a commit of the default branch was made.
-        at: BTreeMap<(&'a str, &'a str), At>,
+        /// The numbers of the pull requests that have it.
+        holders: BTreeMap<(&'a str, &'a str), BTreeSet<u64>>,
+        /// When the pull request that put it on the default branch first was merged,
+        /// and its number.
+        landed: BTreeMap<(&'a str, &'a str), (At, u64)>,
+        /// When it was made, for one of the default branch.
+        made: BTreeMap<(&'a str, &'a str), At>,
+        /// The commits it takes back.
+        takes_back: BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>,
+    }
+
+    impl Commits<'_> {
+        /// The object whose work a commit of the default branch is.
+        fn object(&self, repo: &str, hash: &str) -> Option<ObjectId> {
+            self.landed
+                .get(&(repo, hash))
+                .map(|(_, number)| pull_id(repo, *number))
+        }
+
+        /// Since when a commit is on the default branch.
+        fn entered_at(&self, repo: &str, hash: &str) -> Option<At> {
+            let made = self.made.get(&(repo, hash)).copied()?;
+            Some(
+                self.landed
+                    .get(&(repo, hash))
+                    .map_or(made, |(merged_at, _)| made.max(*merged_at)),
+            )
+        }
+
+        /// The commits that a commit takes back.
+        fn taken_back_by(&self, repo: &str, hash: &str) -> Vec<String> {
+            let taken = self.takes_back.get(&(repo, hash)).into_iter().flatten();
+            taken.map(|of| (*of).to_string()).collect()
+        }
     }
 
     /// Gather the objects of `unit`, with the calls valued by `terms`.
@@ -6711,13 +7117,14 @@ pub mod gather {
         unit: Unit,
         terms: &Terms<'_>,
     ) -> Result<Gathered, NotGathered> {
-        if unit != Unit::PullRequest {
+        if !is_gathered(unit) {
             return Err(NotGathered(unit));
         }
         let commits = commits_of_pulls(book);
+        let names = by_name(book);
+        let histories = histories(book, &commits, &names);
         let (vouchers, apart) = vouchers(book, terms);
-        let links = links(book, &commits, &vouchers);
-        let histories = histories(book, &commits);
+        let links = links(book, &commits, names, &vouchers);
         Ok(Gathered {
             vouchers,
             links,
@@ -6734,38 +7141,156 @@ pub mod gather {
         }
     }
 
-    /// The commits of every pull request, the one it was merged as included.
+    /// The commits of the default branch by what their author made, the first one made
+    /// first.
+    type ByAuthor<'a> = BTreeMap<(&'a str, &'a Authored), Vec<(At, &'a str)>>;
+
+    /// The commits of every pull request, those it was merged as included.
     fn commits_of_pulls(book: &FactBook) -> Commits<'_> {
-        let mut object = BTreeMap::new();
-        let mut at = BTreeMap::new();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_commits_of_pulls(book);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.landed.iter().all(|(commit, (_, number))| {
+                    result
+                        .holders
+                        .get(commit)
+                        .is_some_and(|holders| holders.contains(number))
+                }),
+                "{}",
+                "rsfx ensures failed: result.landed.iter().all(|(commit, (_, number))| {\n        result.holders.get(commit).is_some_and(|holders| holders.contains(number))\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_commits_of_pulls(book: &FactBook) -> Commits<'_> {
+        let mut made: BTreeMap<(&str, &str), At> = BTreeMap::new();
+        let mut takes_back: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        let mut by_author: ByAuthor<'_> = BTreeMap::new();
         for fact in book.facts() {
             match fact {
                 Fact::Commit {
                     repo,
                     hash,
-                    at: made_at,
+                    at,
+                    authored,
                     ..
                 } => {
-                    at.insert((repo.as_str(), hash.as_str()), *made_at);
+                    made.insert((repo.as_str(), hash.as_str()), *at);
+                    if let Some(authored) = authored {
+                        let same = by_author.entry((repo.as_str(), authored)).or_default();
+                        same.push((*at, hash.as_str()));
+                    }
                 }
-                Fact::Pull {
-                    repo,
-                    number,
-                    commits,
-                    end,
-                    ..
-                } => {
-                    for hash in commits {
-                        object.insert((repo.as_str(), hash.as_str()), pull_id(repo, *number));
-                    }
-                    if let PullEnd::Merged { commit, .. } = end {
-                        object.insert((repo.as_str(), commit.as_str()), pull_id(repo, *number));
-                    }
+                Fact::Reverted { repo, by, of } => {
+                    takes_back
+                        .entry((repo.as_str(), by.as_str()))
+                        .or_default()
+                        .insert(of.as_str());
                 }
                 _ => {}
             }
         }
-        Commits { object, at }
+        for same in by_author.values_mut() {
+            same.sort_unstable();
+        }
+
+        let mut holders: BTreeMap<(&str, &str), BTreeSet<u64>> = BTreeMap::new();
+        let mut landed: BTreeMap<(&str, &str), (At, u64)> = BTreeMap::new();
+        for fact in book.facts() {
+            let Fact::Pull {
+                repo,
+                number,
+                commits,
+                authored,
+                end,
+                ..
+            } = fact
+            else {
+                continue;
+            };
+            let mut its: BTreeSet<&str> = commits.iter().map(String::as_str).collect();
+            let mut merged_at = None;
+            if let PullEnd::Merged { at, commit } = end {
+                its.extend(rebased(repo, commit, authored, &by_author));
+                its.insert(commit.as_str());
+                // One that was merged into another branch put nothing on the default one.
+                if made.contains_key(&(repo.as_str(), commit.as_str())) {
+                    merged_at = Some(*at);
+                }
+            }
+            for hash in its {
+                holders
+                    .entry((repo.as_str(), hash))
+                    .or_default()
+                    .insert(*number);
+                if let Some(at) = merged_at {
+                    let first = landed.entry((repo.as_str(), hash)).or_insert((at, *number));
+                    *first = (at, *number).min(*first);
+                }
+            }
+        }
+        Commits {
+            holders,
+            landed,
+            made,
+            takes_back,
+        }
+    }
+
+    /// The commits of the default branch that a rebase made of those of a pull
+    /// request, which are given with what their authors made. None when it was not
+    /// merged by a rebase: then the commit it was merged as is no other form of one
+    /// of its own.
+    ///
+    /// Of commits that are the same, as many are taken as the pull request has, the
+    /// first ones first. One that comes later was brought there by something else.
+    fn rebased<'a>(
+        repo: &'a str,
+        merged_as: &str,
+        authored: &'a BTreeMap<String, Authored>,
+        by_author: &ByAuthor<'a>,
+    ) -> BTreeSet<&'a str> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_rebased(repo, merged_as, authored, by_author);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.is_empty() || result.contains(merged_as),
+                "{}",
+                "rsfx ensures failed: result.is_empty() || result.contains(merged_as)"
+            );
+            assert!(
+                result.len() <= authored.len(),
+                "{}",
+                "rsfx ensures failed: result.len() <= authored.len()"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_rebased<'a>(
+        repo: &'a str,
+        merged_as: &str,
+        authored: &'a BTreeMap<String, Authored>,
+        by_author: &ByAuthor<'a>,
+    ) -> BTreeSet<&'a str> {
+        let mut times: BTreeMap<&'a Authored, usize> = BTreeMap::new();
+        for one in authored.values() {
+            *times.entry(one).or_default() += 1;
+        }
+        let mut made: BTreeSet<&'a str> = BTreeSet::new();
+        for (one, times) in times {
+            let same = by_author.get(&(repo, one)).into_iter().flatten();
+            made.extend(same.take(times).map(|(_, hash)| *hash));
+        }
+        if made.contains(merged_as) {
+            made
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// Every call with its marks, and the mark of the next commit of its session.
@@ -6834,9 +7359,9 @@ pub mod gather {
             .collect()
     }
 
-    /// The objects the marks of the calls lead to.
-    fn links(book: &FactBook, commits: &Commits<'_>, vouchers: &[Voucher]) -> Links {
-        let mut objects = by_name(book);
+    /// The objects the marks of the calls lead to, with those of `names` among them.
+    fn links(book: &FactBook, commits: &Commits<'_>, names: Names, vouchers: &[Voucher]) -> Links {
+        let mut objects = names;
         let always = Span::default();
         for fact in book.facts() {
             if let Fact::Pull {
@@ -6865,11 +7390,10 @@ pub mod gather {
             }
         }
         // A mark most often gives a short hash: every commit that begins with it.
-        let mut by_hash: Vec<(&str, &ObjectId)> = commits
-            .object
-            .iter()
-            .map(|((_, hash), object)| (*hash, object))
-            .collect();
+        let mut by_hash: Vec<(&str, ObjectId)> = Vec::new();
+        for ((repo, hash), numbers) in &commits.holders {
+            by_hash.extend(numbers.iter().map(|number| (*hash, pull_id(repo, *number))));
+        }
         by_hash.sort_unstable();
         let given: BTreeSet<&Mark> = vouchers
             .iter()
@@ -6883,7 +7407,7 @@ pub mod gather {
             let found: BTreeMap<ObjectId, Span> = by_hash[from..]
                 .iter()
                 .take_while(|(hash, _)| hash.starts_with(&mark.key))
-                .map(|(_, object)| ((*object).clone(), always))
+                .map(|(_, object)| (object.clone(), always))
                 .collect();
             if !found.is_empty() {
                 objects.insert(mark.clone(), found);
@@ -6891,7 +7415,7 @@ pub mod gather {
         }
         Links {
             objects,
-            heard_until: heard_of_all(book),
+            heard: heard(book, vouchers),
         }
     }
 
@@ -6979,8 +7503,12 @@ pub mod gather {
             .collect()
     }
 
+    /// Where names lead, and when. For calls and for checks alike, this alone says
+    /// which pull request a name was that of at a moment.
+    type Names = BTreeMap<Mark, BTreeMap<ObjectId, Span>>;
+
     /// Where the names of branches and of their worktrees lead.
-    fn by_name(book: &FactBook) -> BTreeMap<Mark, BTreeMap<ObjectId, Span>> {
+    fn by_name(book: &FactBook) -> Names {
         let mut named: BTreeMap<Mark, Vec<Named>> = BTreeMap::new();
         for fact in book.facts() {
             if let Fact::Pull {
@@ -7020,25 +7548,37 @@ pub mod gather {
             .collect()
     }
 
-    /// The moment up to which every repository was heard.
-    fn heard_of_all(book: &FactBook) -> At {
-        let repos: BTreeSet<&str> = book
+    /// Up to when each repository was heard that there is a fact of or that a mark
+    /// names. One that a mark names and that was never asked is not there.
+    fn heard(book: &FactBook, vouchers: &[Voucher]) -> BTreeMap<String, At> {
+        let of_facts: BTreeSet<&str> = book
             .facts()
             .filter_map(|fact| match fact {
                 Fact::Pull { repo, .. } | Fact::Commit { repo, .. } => Some(repo.as_str()),
                 _ => None,
             })
             .collect();
-        repos
-            .into_iter()
-            .map(|repo| heard_of(book, repo))
-            .min()
-            .unwrap_or(At(0))
+        let of_marks: BTreeSet<&str> = vouchers
+            .iter()
+            .flat_map(|voucher| &voucher.marks)
+            .map(|mark| mark.repo.as_str())
+            .filter(|repo| !repo.is_empty())
+            .collect();
+        let mut heard = BTreeMap::new();
+        for repo in of_marks {
+            if let Some(until) = heard_of(book, repo) {
+                heard.insert(repo.to_string(), until);
+            }
+        }
+        for repo in of_facts {
+            heard.insert(repo.to_string(), heard_of(book, repo).unwrap_or(At(0)));
+        }
+        heard
     }
 
     /// The moment up to which all of a repository was heard: the earliest of its
-    /// streams, and the beginning when one was never asked.
-    fn heard_of(book: &FactBook, repo: &str) -> At {
+    /// streams. `None` when one of them was never asked.
+    fn heard_of(book: &FactBook, repo: &str) -> Option<At> {
         let repo = repo.to_string();
         [
             Stream::Commits(repo.clone()),
@@ -7046,44 +7586,151 @@ pub mod gather {
             Stream::Checks(repo),
         ]
         .iter()
-        .map(|stream| book.heard_until(stream).unwrap_or(At(0)))
+        .map(|stream| book.heard_until(stream))
         .min()
-        .unwrap_or(At(0))
+        .flatten()
     }
 
-    /// The checks of a commit together: when the first of them began, and whether
-    /// all that have a verdict passed. Only the first attempt of a run is looked at.
-    type ChecksOfCommit = (At, bool);
+    /// The first attempt of a run of checks: the commit it was of, when it began and
+    /// whether it passed.
+    type FirstAttempt<'a> = (&'a str, At, bool);
 
-    /// What happened to every pull request.
-    fn histories(book: &FactBook, commits: &Commits<'_>) -> Histories {
-        let mut events: BTreeMap<ObjectId, Vec<Event>> = BTreeMap::new();
-        let mut lines: BTreeMap<ObjectId, u64> = BTreeMap::new();
-        let mut checks: BTreeMap<(&str, &str), BTreeMap<&str, ChecksOfCommit>> = BTreeMap::new();
-        let mut reverts: BTreeMap<(&str, &str), &str> = BTreeMap::new();
-        for fact in book.facts() {
-            match fact {
-                Fact::Checked {
-                    repo,
-                    attempt: 1,
-                    branch,
-                    commit,
-                    at,
-                    passed,
-                    ..
-                } => {
-                    let of = checks.entry((repo, branch)).or_default();
-                    let seen = of.entry(commit).or_insert((*at, *passed));
-                    *seen = (seen.0.min(*at), seen.1 && *passed);
-                }
-                Fact::Reverted { repo, by, of } => {
-                    reverts.insert((repo, by), of);
-                }
-                _ => {}
+    /// The checks of each commit together: when the first of them began, and whether
+    /// all that have a verdict passed. Of `runs`, which are of one branch, only those
+    /// that began within `span` are looked at.
+    fn checks_within(runs: &[FirstAttempt<'_>], span: Span) -> Vec<(At, bool)> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept1 = span.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_checks_within(runs, span);
+        #[cfg(debug_assertions)]
+        {
+            let span = __rsfx_kept1;
+            assert!(
+                result.len() <= runs.len(),
+                "{}",
+                "rsfx ensures failed: result.len() <= runs.len()"
+            );
+            assert!(
+                result.iter().all(|(at, _)| span.holds(*at)),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(at, _)| span.holds(*at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_checks_within(runs: &[FirstAttempt<'_>], span: Span) -> Vec<(At, bool)> {
+        let mut of: BTreeMap<&str, (At, bool)> = BTreeMap::new();
+        for (commit, at, passed) in runs {
+            if span.holds(*at) {
+                let seen = of.entry(*commit).or_insert((*at, *passed));
+                *seen = (seen.0.min(*at), seen.1 && *passed);
             }
         }
-        let object_of = |repo: &str, hash: &str| commits.object.get(&(repo, hash)).cloned();
-        let made_at = |repo: &str, hash: &str| commits.at.get(&(repo, hash)).copied();
+        of.into_values().collect()
+    }
+
+    /// What was taken back and what was put in again, each with the object it
+    /// happened to, in the order in which the commits were made. When a pull request
+    /// brings both in at one moment, that order says what stands.
+    fn reverts(commits: &Commits<'_>) -> Vec<(ObjectId, Event)> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_reverts(commits);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .iter()
+                    .all(|(object, event)| event.by.as_ref() != Some(object)),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|(object, event)| event.by.as_ref() != Some(object))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_reverts(commits: &Commits<'_>) -> Vec<(ObjectId, Event)> {
+        let mut in_order: Vec<(At, bool, &str, &str)> = Vec::new();
+        for ((repo, by), taken) in &commits.takes_back {
+            if let Some(made) = commits.made.get(&(*repo, *by)) {
+                // In one second, what takes a revert back comes after that revert.
+                let is_second = taken
+                    .iter()
+                    .any(|of| commits.takes_back.contains_key(&(*repo, *of)));
+                in_order.push((*made, is_second, *repo, *by));
+            }
+        }
+        in_order.sort_unstable();
+
+        let mut happened = Vec::new();
+        for (_, _, repo, by) in in_order {
+            let Some(at) = commits.entered_at(repo, by) else {
+                continue;
+            };
+            let cause = commits.object(repo, by);
+            let mut told: Vec<(String, EventKind)> = Vec::new();
+            for of in commits.taken_back_by(repo, by) {
+                // To take back what took something back is to put it in again.
+                let first = commits.taken_back_by(repo, &of);
+                told.push((of, EventKind::Reverted));
+                told.extend(first.into_iter().map(|first| (first, EventKind::Restored)));
+            }
+            for (of, kind) in told {
+                if let Some(object) = commits.object(repo, &of)
+                    && cause.as_ref() != Some(&object)
+                {
+                    happened.push((
+                        object,
+                        Event {
+                            at,
+                            kind,
+                            lines: 0,
+                            by: cause.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        happened
+    }
+
+    /// What happened to every pull request.
+    fn histories(book: &FactBook, commits: &Commits<'_>, names: &Names) -> Histories {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_histories(book, commits, names);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result
+                    .values()
+                    .all(|history| history.events().iter().all(|event| is_told(event.kind))),
+                "{}",
+                "rsfx ensures failed: result.values().all(|history| history.events().iter().all(|event| is_told(event.kind)))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_histories(book: &FactBook, commits: &Commits<'_>, names: &Names) -> Histories {
+        let mut events: BTreeMap<ObjectId, Vec<Event>> = BTreeMap::new();
+        let mut lines: BTreeMap<ObjectId, u64> = BTreeMap::new();
+        let mut checks: BTreeMap<(&str, &str), Vec<FirstAttempt<'_>>> = BTreeMap::new();
+        for fact in book.facts() {
+            if let Fact::Checked {
+                repo,
+                attempt: 1,
+                branch,
+                commit,
+                at,
+                passed,
+                ..
+            } = fact
+            {
+                let of = checks.entry((repo.as_str(), branch.as_str())).or_default();
+                of.push((commit.as_str(), *at, *passed));
+            }
+        }
         let simple = |at: At, kind: EventKind| Event {
             at,
             kind,
@@ -7101,32 +7748,32 @@ pub mod gather {
                     end,
                     ..
                 } => {
-                    let of = events.entry(pull_id(repo, *number)).or_default();
-                    of.push(simple(*opened_at, EventKind::Opened));
-                    let ended_at = match end {
-                        PullEnd::Open => None,
-                        PullEnd::Merged { at, .. } => {
-                            of.push(simple(*at, EventKind::Merged));
-                            Some(*at)
-                        }
-                        PullEnd::Closed { at } => {
-                            of.push(simple(*at, EventKind::Closed));
-                            Some(*at)
-                        }
+                    let id = pull_id(repo, *number);
+                    let mark = Mark {
+                        tie: Tie::Branch,
+                        repo: repo.clone(),
+                        key: branch.clone(),
                     };
-                    for (at, passed) in checks
-                        .get(&(repo, branch))
-                        .into_iter()
-                        .flat_map(BTreeMap::values)
-                    {
-                        // A branch name can be used again after the pull request ended.
-                        if ended_at.is_none_or(|ended_at| *at <= ended_at) {
-                            let kind = if *passed {
+                    let span = names
+                        .get(&mark)
+                        .and_then(|objects| objects.get(&id))
+                        .copied();
+                    let of = events.entry(id).or_default();
+                    of.push(simple(*opened_at, EventKind::Opened));
+                    match end {
+                        PullEnd::Open => {}
+                        PullEnd::Merged { at, .. } => of.push(simple(*at, EventKind::Merged)),
+                        PullEnd::Closed { at } => of.push(simple(*at, EventKind::Closed)),
+                    }
+                    let runs = checks.get(&(repo.as_str(), branch.as_str()));
+                    if let (Some(runs), Some(span)) = (runs, span) {
+                        for (at, passed) in checks_within(runs, span) {
+                            let kind = if passed {
                                 EventKind::ChecksPassed
                             } else {
                                 EventKind::ChecksFailed
                             };
-                            of.push(simple(*at, kind));
+                            of.push(simple(at, kind));
                         }
                     }
                 }
@@ -7136,7 +7783,7 @@ pub mod gather {
                     lines_written,
                     ..
                 } => {
-                    if let Some(object) = object_of(repo, hash) {
+                    if let Some(object) = commits.object(repo, hash) {
                         let sum = lines.entry(object).or_default();
                         *sum = sum.saturating_add(*lines_written);
                     }
@@ -7147,10 +7794,18 @@ pub mod gather {
                     of,
                     lines,
                 } => {
-                    let cause = object_of(repo, by);
-                    if let (Some(object), Some(at)) = (object_of(repo, of), made_at(repo, by))
-                        && cause.as_ref() != Some(&object)
-                    {
+                    let cause = commits.object(repo, by);
+                    let Some(object) = commits.object(repo, of) else {
+                        continue;
+                    };
+                    let Some(at) = commits.entered_at(repo, by) else {
+                        continue;
+                    };
+                    let takes_it_back = commits
+                        .taken_back_by(repo, by)
+                        .iter()
+                        .any(|taken| commits.object(repo, taken).as_ref() == Some(&object));
+                    if cause.as_ref() != Some(&object) && !takes_it_back {
                         let removed = Event {
                             at,
                             kind: EventKind::LinesRemoved,
@@ -7160,42 +7815,20 @@ pub mod gather {
                         events.entry(object).or_default().push(removed);
                     }
                 }
-                Fact::Reverted { repo, by, of } => {
-                    let cause = object_of(repo, by);
-                    let Some(at) = made_at(repo, by) else {
-                        continue;
-                    };
-                    if let Some(object) = object_of(repo, of) {
-                        let event = Event {
-                            at,
-                            kind: EventKind::Reverted,
-                            lines: 0,
-                            by: cause.clone(),
-                        };
-                        events.entry(object).or_default().push(event);
-                    }
-                    // To take back what took something back is to put it in again.
-                    if let Some(object) = reverts
-                        .get(&(repo.as_str(), of.as_str()))
-                        .and_then(|first| object_of(repo, first))
-                    {
-                        let event = Event {
-                            at,
-                            kind: EventKind::Restored,
-                            lines: 0,
-                            by: cause,
-                        };
-                        events.entry(object).or_default().push(event);
-                    }
-                }
-                Fact::Checked { .. } | Fact::Call { .. } | Fact::SessionCommit { .. } => {}
+                Fact::Reverted { .. }
+                | Fact::Checked { .. }
+                | Fact::Call { .. }
+                | Fact::SessionCommit { .. } => {}
             }
+        }
+        for (object, event) in reverts(commits) {
+            events.entry(object).or_default().push(event);
         }
         events
             .into_iter()
             .map(|(id, events)| {
                 let written = lines.get(&id).copied().unwrap_or(0);
-                let heard = heard_of(book, &id.repo);
+                let heard = heard_of(book, &id.repo).unwrap_or(At(0));
                 (id, History::new(events, written, heard))
             })
             .collect()
@@ -8607,7 +9240,7 @@ pub mod accounting_properties {
         }
         Links {
             objects,
-            heard_until: At(100),
+            heard: BTreeMap::from([("r".to_string(), At(100))]),
         }
     }
 

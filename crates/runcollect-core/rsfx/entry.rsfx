@@ -62,8 +62,25 @@ impl Span {
 pub struct Links {
     /// The objects of each mark, each with when it leads there.
     pub objects: BTreeMap<Mark, BTreeMap<ObjectId, Span>>,
-    /// Up to when it was asked which objects there are.
-    pub heard_until: At,
+    /// Up to when each repository was asked which objects it has. One that was
+    /// never asked is not there.
+    pub heard: BTreeMap<String, At>,
+}
+
+impl Links {
+    /// Whether it was asked, up to `at`, what `mark` leads to. For a mark that
+    /// gives no repository, whether that was asked of all that are there.
+    pub fn has_heard(&self, mark: &Mark, at: At) -> bool
+        ensures !result || !self.heard.is_empty()
+        ensures !result || mark.repo.is_empty() || self.heard.contains_key(&mark.repo)
+    {
+        let until = if mark.repo.is_empty() {
+            self.heard.values().min()
+        } else {
+            self.heard.get(&mark.repo)
+        };
+        until.is_some_and(|until| at <= *until)
+    }
 }
 
 /// A call that has no place yet. It is given one exactly once.
@@ -90,8 +107,8 @@ pub enum Outside {
     NoMark,
     /// Its marks lead to no object.
     NoObject,
-    /// Its marks lead to no object that was heard of, and it is later than what
-    /// was heard.
+    /// Its marks lead to no object that was heard of, and one of them is of a
+    /// repository that was never asked, or not since the call was made.
     NotHeard,
     /// A person put it there.
     ByHand,
@@ -345,6 +362,8 @@ fn place_by_marks(marks: &[Mark], at: At, item: &ObjectItem, links: &Links) -> (
     })
     ensures result.0 != Place::Outside(Outside::NoMark)
         || marks.iter().all(|mark| !item.ties.contains(&mark.tie))
+    ensures result.0 != Place::Outside(Outside::NoObject)
+        || marks.iter().all(|mark| !item.ties.contains(&mark.tie) || links.has_heard(mark, at))
 {
     for tie in &item.ties {
         let mut objects = objects_by(*tie, marks, at, item, links);
@@ -355,9 +374,10 @@ fn place_by_marks(marks: &[Mark], at: At, item: &ObjectItem, links: &Links) -> (
             return (Place::On(object), Basis::Tie(*tie));
         }
     }
-    let why = if marks.iter().all(|mark| !item.ties.contains(&mark.tie)) {
+    let mut used = marks.iter().filter(|mark| item.ties.contains(&mark.tie)).peekable();
+    let why = if used.peek().is_none() {
         Outside::NoMark
-    } else if at > links.heard_until {
+    } else if used.any(|mark| !links.has_heard(mark, at)) {
         Outside::NotHeard
     } else {
         Outside::NoObject

@@ -5,6 +5,10 @@
 //! ever added. An intake is one line, so it is kept whole or not at all: a last
 //! line without its end is one that broke off, and is not read. The next intake
 //! asks for what was in it again.
+//!
+//! A line that was written before `authored` was asked for has none. It is read
+//! as not known, and the next intake asks for it. The subjects of commits are in
+//! the file, so it is as private as the repositories are.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -13,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use runcollect_core::app::{AppError, FactStore};
 use runcollect_core::entry::{Account, CallId, Mark};
-use runcollect_core::fact::{Fact, Intake, PullEnd, Stream};
+use runcollect_core::fact::{Authored, Fact, Intake, PullEnd, Stream};
 use runcollect_core::item::{LineId, Tie};
 use runcollect_core::object::At;
 use runcollect_core::price::TokenCounts;
@@ -76,6 +80,30 @@ struct TokensDto {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct AuthoredDto {
+    at: u64,
+    subject: String,
+}
+
+impl From<Authored> for AuthoredDto {
+    fn from(authored: Authored) -> Self {
+        Self {
+            at: authored.at.0,
+            subject: authored.subject,
+        }
+    }
+}
+
+impl From<AuthoredDto> for Authored {
+    fn from(authored: AuthoredDto) -> Self {
+        Self {
+            at: At(authored.at),
+            subject: authored.subject,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "fact", rename_all = "snake_case")]
 enum FactDto {
     Commit {
@@ -83,6 +111,8 @@ enum FactDto {
         hash: String,
         at: u64,
         lines_written: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authored: Option<AuthoredDto>,
     },
     LinesRemoved {
         repo: String,
@@ -111,6 +141,8 @@ enum FactDto {
         updated_at: u64,
         branch: String,
         commits: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        authored: BTreeMap<String, AuthoredDto>,
         closes: Vec<u64>,
         end: PullEndDto,
     },
@@ -165,11 +197,13 @@ impl From<&Fact> for FactDto {
                 hash,
                 at,
                 lines_written,
+                authored,
             } => Self::Commit {
                 repo,
                 hash,
                 at: at.0,
                 lines_written,
+                authored: authored.map(AuthoredDto::from),
             },
             Fact::LinesRemoved {
                 repo,
@@ -207,6 +241,7 @@ impl From<&Fact> for FactDto {
                 updated_at,
                 branch,
                 commits,
+                authored,
                 closes,
                 end,
             } => Self::Pull {
@@ -216,6 +251,10 @@ impl From<&Fact> for FactDto {
                 updated_at: updated_at.0,
                 branch,
                 commits,
+                authored: authored
+                    .into_iter()
+                    .map(|(hash, authored)| (hash, authored.into()))
+                    .collect(),
                 closes,
                 end: match end {
                     PullEnd::Open => PullEndDto::Open,
@@ -279,11 +318,13 @@ impl From<FactDto> for Fact {
                 hash,
                 at,
                 lines_written,
+                authored,
             } => Self::Commit {
                 repo,
                 hash,
                 at: At(at),
                 lines_written,
+                authored: authored.map(Authored::from),
             },
             FactDto::LinesRemoved {
                 repo,
@@ -321,6 +362,7 @@ impl From<FactDto> for Fact {
                 updated_at,
                 branch,
                 commits,
+                authored,
                 closes,
                 end,
             } => Self::Pull {
@@ -330,6 +372,10 @@ impl From<FactDto> for Fact {
                 updated_at: At(updated_at),
                 branch,
                 commits,
+                authored: authored
+                    .into_iter()
+                    .map(|(hash, authored)| (hash, authored.into()))
+                    .collect(),
                 closes,
                 end: match end {
                     PullEndDto::Open => PullEnd::Open,

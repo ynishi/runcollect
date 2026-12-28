@@ -53,6 +53,24 @@ impl Condition {
         }
     }
 
+    /// The kinds of events it speaks of, in the order in which it does.
+    pub fn kinds(&self) -> Vec<EventKind>
+        ensures !self.is_well_formed() || !result.is_empty()
+    {
+        match self {
+            Condition::Happened(kind) | Condition::DaysSince(kind, _) => vec![*kind],
+            Condition::FirstIs(kind, others) => {
+                let mut kinds = vec![*kind];
+                kinds.extend(others);
+                kinds
+            }
+            Condition::All(parts) | Condition::Any(parts) => {
+                parts.iter().flat_map(Condition::kinds).collect()
+            }
+            Condition::Not(part) => part.kinds(),
+        }
+    }
+
     /// Whether it holds of `history` at the moment `at`. Only what happened up to
     /// then is looked at, so what comes later never changes the answer.
     pub fn holds(&self, history: &History, at: At) -> bool

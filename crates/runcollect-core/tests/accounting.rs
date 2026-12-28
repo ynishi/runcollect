@@ -72,7 +72,7 @@ fn entries() -> Vec<Entry> {
                 )
             })
             .into(),
-        heard_until: At(10 * DAY),
+        heard: BTreeMap::from([("demo".to_owned(), At(10 * DAY))]),
     };
     [
         ("a", "research", 3, vec![number("1")]),

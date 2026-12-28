@@ -13,7 +13,9 @@
 //!
 //! - Total = on objects + shared + outside.
 //! - A loss is a part of a cost that is already in a line, never added to it.
-//! - A loss after an outcome was final is a line of its own, with its time.
+//! - A loss after an outcome was final is a line of its own, with its time. It is
+//!   the loss of that time: the line stays when what was taken back is put in
+//!   again later, and what was lost once is not lost a second time.
 
 use std::collections::BTreeMap;
 

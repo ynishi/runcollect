@@ -1,17 +1,20 @@
 //! From ledgers and kept facts to the accounts.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
 use runcollect::accounts::{Accounts, Measured, Reading, draw_up};
 use runcollect::app::{FactStore, book_of};
-use runcollect::entry::{MoveBook, Place};
-use runcollect::fact::{Fact, Intake, PullEnd, Stream};
+use runcollect::entry::{CallId, Mark, MoveBook, Place};
+use runcollect::fact::{
+    Authored, Fact, FactBook, Intake, PullEnd, Run, RunEnd, Stream, checks_to_take,
+};
 use runcollect::infra::{
     JsonlFactStore, format_accounts_json, format_samples_jsonl, parse_items, read_ledgers,
 };
-use runcollect::item::{ItemId, State};
+use runcollect::item::{ItemId, LineId, State, Tie};
 use runcollect::object::At;
 use runcollect::valuation::Charge;
 
@@ -79,6 +82,7 @@ fn intakes(ledger: Vec<Fact>) -> Vec<Intake> {
         updated_at: At(DAY),
         branch: "feat/x".to_owned(),
         commits: vec!["abcdef1234".to_owned()],
+        authored: BTreeMap::new(),
         closes: vec![4],
         end: PullEnd::Merged {
             at: At(DAY),
@@ -90,6 +94,7 @@ fn intakes(ledger: Vec<Fact>) -> Vec<Intake> {
         hash: "5555555555".to_owned(),
         at: At(DAY),
         lines_written: 10,
+        authored: None,
     };
     let checks = vec![
         checked(1, "0000000", 5, false),
@@ -166,6 +171,7 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
         updated_at: At(0),
         branch: branch.to_owned(),
         commits: Vec::new(),
+        authored: BTreeMap::new(),
         closes: Vec::new(),
         end: merged.map_or(PullEnd::Open, |hour| PullEnd::Merged {
             at: At(hour * 3600),
@@ -328,4 +334,463 @@ fn an_item_that_says_nothing_is_refused() {
         "[]",
     );
     assert!(parse_items(&items).is_err());
+}
+
+// ============================================================================
+// From facts to the accounts, rule by rule
+// ============================================================================
+
+/// A commit of the default branch, made on `day`.
+fn commit(hash: &str, day: u64, lines_written: u64) -> Fact {
+    Fact::Commit {
+        repo: REPO.to_owned(),
+        hash: hash.to_owned(),
+        at: At(day * DAY),
+        lines_written,
+        authored: None,
+    }
+}
+
+/// A pull request that was merged on `day` as the commit `merged_as`.
+fn merged(number: u64, day: u64, merged_as: &str, commits: &[&str]) -> Fact {
+    Fact::Pull {
+        repo: REPO.to_owned(),
+        number,
+        opened_at: At(0),
+        updated_at: At(day * DAY),
+        branch: format!("feat/{number}"),
+        commits: commits.iter().map(ToString::to_string).collect(),
+        authored: BTreeMap::new(),
+        closes: Vec::new(),
+        end: PullEnd::Merged {
+            at: At(day * DAY),
+            commit: merged_as.to_owned(),
+        },
+    }
+}
+
+fn removed(by: &str, of: &str, lines: u64) -> Fact {
+    Fact::LinesRemoved {
+        repo: REPO.to_owned(),
+        by: by.to_owned(),
+        of: of.to_owned(),
+        lines,
+    }
+}
+
+fn reverted(by: &str, of: &str) -> Fact {
+    Fact::Reverted {
+        repo: REPO.to_owned(),
+        by: by.to_owned(),
+        of: of.to_owned(),
+    }
+}
+
+/// A call of $10 with one mark.
+fn call(id: &str, tie: Tie, repo: &str, key: &str) -> Fact {
+    Fact::Call {
+        call: CallId(id.to_owned()),
+        at: At(DAY),
+        session: "s".to_owned(),
+        model: "m".to_owned(),
+        tokens: None,
+        lines: BTreeMap::from([(LineId("reported".to_owned()), 10_000_000)]),
+        account: None,
+        marks: vec![Mark {
+            tie,
+            repo: repo.to_owned(),
+            key: key.to_owned(),
+        }],
+    }
+}
+
+/// A call of $10 for a pull request.
+fn call_for(number: u64) -> Fact {
+    let key = number.to_string();
+    call(&format!("for-{key}"), Tie::PullRequest, REPO, &key)
+}
+
+/// All of the repository, heard on day 60.
+fn heard(facts: Vec<Fact>) -> FactBook {
+    let intake = |stream, facts| Intake {
+        stream,
+        heard_at: At(60 * DAY),
+        facts,
+    };
+    book_of(vec![
+        intake(Stream::Commits(REPO.to_owned()), facts),
+        intake(Stream::Pulls(REPO.to_owned()), Vec::new()),
+        intake(Stream::Checks(REPO.to_owned()), Vec::new()),
+    ])
+}
+
+fn drawn_up(book: &FactBook) -> Accounts {
+    let reading = Reading {
+        by: &ItemId("delivery".to_owned()),
+        valued: &ItemId("as-reported".to_owned()),
+        charges: &[],
+        now: At(60 * DAY),
+    };
+    let items = parse_items(ITEMS).expect("items that are registered");
+    draw_up(book, &items, &MoveBook::default(), &reading).expect("accounts")
+}
+
+/// What came of each pull request with a call, and what of its cost was lost.
+fn losses(made: &Accounts) -> Vec<(&str, State, u128)> {
+    let lines = made.statement.lines.iter();
+    lines
+        .map(|line| (line.object.key.as_str(), line.state, line.loss_micros))
+        .collect()
+}
+
+/// The day, the pull request and the amount of each loss after the end.
+fn late(made: &Accounts) -> Vec<(u64, &str, u128)> {
+    let lines = made.statement.late.iter();
+    lines
+        .map(|line| (line.at.0 / DAY, line.object.key.as_str(), line.loss_micros))
+        .collect()
+}
+
+fn place_of<'a>(made: &'a Accounts, call: &str) -> &'a Place {
+    let entry = made.entries.iter().find(|entry| entry.call.0 == call);
+    &entry.expect("the call").place
+}
+
+fn verdicts(made: &Accounts) -> Vec<(&str, bool)> {
+    let [(_, Measured::Verdicts(first))] = made.measures.as_slice() else {
+        panic!("one measure: {:?}", made.measures);
+    };
+    let verdicts = first.iter();
+    verdicts
+        .map(|(object, good)| (object.key.as_str(), *good))
+        .collect()
+}
+
+/// A commit of day 2 came to the default branch on day 20, long after the pull
+/// request whose lines it removes was final.
+#[test]
+fn what_an_old_commit_removes_is_lost_when_it_is_merged() {
+    let made = drawn_up(&heard(vec![
+        commit("a1", 1, 100),
+        commit("b1", 2, 0),
+        commit("b2", 20, 0),
+        merged(1, 1, "a1", &[]),
+        merged(2, 20, "b2", &["b1"]),
+        removed("b1", "a1", 50),
+        call_for(1),
+    ]));
+    assert_eq!(losses(&made), [("1", State::Settled, 0)]);
+    assert_eq!(late(&made), [(20, "1", 5_000_000)]);
+}
+
+#[test]
+fn a_pull_request_that_takes_its_own_commit_back_is_not_reversed() {
+    let made = drawn_up(&heard(vec![
+        commit("a1", 1, 100),
+        commit("a2", 1, 0),
+        commit("a3", 2, 0),
+        merged(1, 2, "a3", &["a1", "a2"]),
+        reverted("a2", "a1"),
+        call_for(1),
+    ]));
+    assert_eq!(losses(&made), [("1", State::Settled, 0)]);
+}
+
+/// Pull request 2 takes back 1, and 3 takes back 2.
+fn taken_back_and_put_in_again(back: u64, again: u64) -> Accounts {
+    drawn_up(&heard(vec![
+        commit("a1", 1, 100),
+        commit("b1", back, 0),
+        commit("c1", again, 100),
+        merged(1, 1, "a1", &[]),
+        merged(2, back, "b1", &[]),
+        merged(3, again, "c1", &[]),
+        reverted("b1", "a1"),
+        removed("b1", "a1", 100),
+        reverted("c1", "b1"),
+        call_for(1),
+    ]))
+}
+
+#[test]
+fn what_is_put_in_again_is_lost_only_if_it_was_final() {
+    let before = taken_back_and_put_in_again(3, 5);
+    assert_eq!(losses(&before), [("1", State::Settled, 0)]);
+    assert!(late(&before).is_empty());
+
+    let after = taken_back_and_put_in_again(10, 12);
+    assert_eq!(losses(&after), [("1", State::Settled, 0)]);
+    assert_eq!(late(&after), [(10, "1", 10_000_000)]);
+}
+
+/// One pull request brings in both the commit that takes 1 back and the one that
+/// puts it in again. The hashes are in the other order.
+#[test]
+fn what_is_taken_back_and_put_in_again_at_one_moment_stands() {
+    let made = drawn_up(&heard(vec![
+        commit("a1", 1, 100),
+        commit("b9", 2, 0),
+        commit("b1", 3, 0),
+        commit("b5", 4, 0),
+        merged(1, 1, "a1", &[]),
+        merged(2, 4, "b5", &["b9", "b1"]),
+        reverted("b9", "a1"),
+        reverted("b1", "b9"),
+        call_for(1),
+    ]));
+    assert_eq!(losses(&made), [("1", State::Settled, 0)]);
+}
+
+#[test]
+fn all_that_one_commit_took_back_is_put_in_again() {
+    let made = drawn_up(&heard(vec![
+        commit("a1", 1, 100),
+        commit("b1", 1, 100),
+        commit("c1", 2, 0),
+        commit("d1", 3, 0),
+        merged(1, 1, "a1", &[]),
+        merged(2, 1, "b1", &[]),
+        merged(3, 2, "c1", &[]),
+        merged(4, 3, "d1", &[]),
+        reverted("c1", "a1"),
+        reverted("c1", "b1"),
+        reverted("d1", "c1"),
+        call_for(1),
+        call_for(2),
+    ]));
+    let settled = State::Settled;
+    assert_eq!(losses(&made), [("1", settled, 0), ("2", settled, 0)]);
+}
+
+/// The branch `feat/x` was used by pull request 1 until day 1, and then by 2.
+#[test]
+fn checks_are_of_the_pull_request_that_had_the_branch_then() {
+    let on_the_branch = |number: u64, opened: u64, day: u64| {
+        let Fact::Pull {
+            repo,
+            number,
+            updated_at,
+            commits,
+            authored,
+            closes,
+            end,
+            ..
+        } = merged(number, day, "0", &[])
+        else {
+            unreachable!("a pull request");
+        };
+        Fact::Pull {
+            repo,
+            number,
+            opened_at: At(opened * DAY),
+            updated_at,
+            branch: "feat/x".to_owned(),
+            commits,
+            authored,
+            closes,
+            end,
+        }
+    };
+    let made = drawn_up(&heard(vec![
+        on_the_branch(1, 0, 1),
+        on_the_branch(2, 2, 4),
+        checked(1, "a1", 12, false),
+        checked(2, "b1", 3 * 24, true),
+    ]));
+    assert_eq!(verdicts(&made), [("1", false), ("2", true)]);
+}
+
+/// Pull request 2 was cut from the branch of 1, and has its commit too.
+#[test]
+fn a_commit_of_two_pull_requests_is_the_work_of_the_first_one_merged() {
+    let made = drawn_up(&heard(vec![
+        commit("a1", 1, 100),
+        commit("a2", 1, 0),
+        commit("b1", 3, 0),
+        commit("c1", 4, 0),
+        merged(1, 1, "a2", &["a1"]),
+        merged(2, 3, "b1", &["a1"]),
+        merged(3, 4, "c1", &[]),
+        removed("c1", "a1", 50),
+        call_for(1),
+        call_for(2),
+        call("of-both", Tie::Commit, "", "a1"),
+    ]));
+    let settled = State::Settled;
+    assert_eq!(
+        losses(&made),
+        [("1", settled, 5_000_000), ("2", settled, 0)]
+    );
+    let Place::Shared(objects) = place_of(&made, "of-both") else {
+        panic!("not shared: {:?}", place_of(&made, "of-both"));
+    };
+    let keys: Vec<_> = objects.iter().map(|object| object.key.as_str()).collect();
+    assert_eq!(keys, ["1", "2"]);
+}
+
+/// Pull request 1 has the commits a1 and a2, which a rebase made d1 and d2 of.
+/// Pull request 2 removes lines of d1.
+fn rebased(is_known: bool) -> Accounts {
+    let author = |day: u64, subject: &str| Authored {
+        at: At(day),
+        subject: subject.to_owned(),
+    };
+    let on_default = |hash: &str, lines_written, made: Authored| Fact::Commit {
+        repo: REPO.to_owned(),
+        hash: hash.to_owned(),
+        at: At(DAY),
+        lines_written,
+        authored: is_known.then_some(made),
+    };
+    let mut pull = merged(1, 1, "d2", &["a1", "a2"]);
+    if let Fact::Pull { authored, .. } = &mut pull
+        && is_known
+    {
+        authored.insert("a1".to_owned(), author(1, "one"));
+        authored.insert("a2".to_owned(), author(2, "two"));
+    }
+    drawn_up(&heard(vec![
+        on_default("d1", 100, author(1, "one")),
+        on_default("d2", 0, author(2, "two")),
+        // The same change again, which the pull request did not bring in.
+        Fact::Commit {
+            repo: REPO.to_owned(),
+            hash: "d3".to_owned(),
+            at: At(2 * DAY),
+            lines_written: 100,
+            authored: is_known.then(|| author(1, "one")),
+        },
+        commit("b1", 3, 0),
+        pull,
+        merged(2, 3, "b1", &[]),
+        removed("b1", "d1", 40),
+        call_for(1),
+        call("rebased", Tie::Commit, "", "d1"),
+    ]))
+}
+
+#[test]
+fn a_commit_that_was_rebased_is_of_its_pull_request() {
+    let made = rebased(true);
+    assert!(matches!(place_of(&made, "rebased"), Place::On(object) if object.key == "1"));
+    // Two calls of $10, and 40 of its 100 lines.
+    assert_eq!(losses(&made), [("1", State::Settled, 8_000_000)]);
+
+    let made = rebased(false);
+    assert_eq!(
+        format!("{:?}", place_of(&made, "rebased")),
+        "Outside(NoObject)"
+    );
+    assert_eq!(losses(&made), [("1", State::Settled, 0)]);
+}
+
+#[test]
+fn a_repository_that_was_never_asked_is_not_one_without_the_object() {
+    let made = drawn_up(&heard(vec![
+        merged(1, 1, "a1", &[]),
+        call("other", Tie::Issue, "acme/other", "1"),
+        call("missing", Tie::Issue, REPO, "99"),
+    ]));
+    let place = |call: &str| format!("{:?}", place_of(&made, call));
+    assert_eq!(place("other"), "Outside(NotHeard)");
+    assert_eq!(place("missing"), "Outside(NoObject)");
+}
+
+/// While the first run goes on, nothing is said of the pull request, though later
+/// runs have passed. Then the first one fails.
+#[test]
+fn a_run_that_goes_on_is_waited_for() {
+    let run = |run: u64, branch: &str, commit: &str, day: u64, end| Run {
+        repo: REPO.to_owned(),
+        run,
+        attempt: 1,
+        branch: branch.to_owned(),
+        commit: commit.to_owned(),
+        at: At(day * DAY),
+        end,
+    };
+    let passed = RunEnd::Verdict(true);
+    let asked = |first| {
+        checks_to_take(&[
+            run(1, "feat/1", "a1", 1, first),
+            run(2, "feat/1", "a1", 1, passed),
+            run(3, "feat/1", "a2", 2, passed),
+            run(4, "feat/2", "b1", 2, passed),
+        ])
+    };
+    let mut book = heard(vec![merged(1, 3, "a3", &[]), merged(2, 3, "b2", &[])]);
+    let mut verdicts_after = |first| {
+        let taken = book.take(Intake {
+            stream: Stream::Checks(REPO.to_owned()),
+            heard_at: At(60 * DAY),
+            facts: asked(first),
+        });
+        assert!(taken.conflicts.is_empty());
+        let made = drawn_up(&book);
+        verdicts(&made)
+            .into_iter()
+            .map(|(key, good)| (key.to_owned(), good))
+            .collect::<Vec<_>>()
+    };
+    let said = |key: &str, good| (key.to_owned(), good);
+
+    assert_eq!(verdicts_after(RunEnd::NotYet), [said("2", true)]);
+    assert_eq!(
+        verdicts_after(RunEnd::Verdict(false)),
+        [said("1", false), said("2", true)]
+    );
+}
+
+#[test]
+fn an_item_that_no_fact_can_speak_to_is_refused_with_the_reason() {
+    let refused = |from: &str, to: &str| {
+        let items = ITEMS.replace(from, to);
+        assert_ne!(items, ITEMS);
+        parse_items(&items).expect_err("refused").to_string()
+    };
+    let merged = r#"{"happened": "merged"}"#;
+    let released = refused(merged, r#"{"happened": "released"}"#);
+    assert!(released.contains("Released"), "{released}");
+    let reopened = refused(
+        merged,
+        r#"{"all": [{"happened": "merged"}, {"not": {"happened": "reopened"}}]}"#,
+    );
+    assert!(reopened.contains("Reopened"), "{reopened}");
+    let issue = refused(r#""unit": "pull_request""#, r#""unit": "issue""#);
+    assert!(issue.contains("Issue"), "{issue}");
+}
+
+/// Facts that were kept before the authors of commits were asked for.
+#[test]
+fn facts_without_authors_are_read_and_can_be_asked_for_again() {
+    let path = directory("without-authors").join("facts.jsonl");
+    let old = r#"{"v":1,"stream":{"commits":"acme/demo"},"heard_at":1,"facts":[{"fact":"commit","repo":"acme/demo","hash":"d1","at":1,"lines_written":2},{"fact":"pull","repo":"acme/demo","number":1,"opened_at":1,"updated_at":1,"branch":"feat/1","commits":["a1"],"closes":[],"end":{"merged":{"at":1,"commit":"d1"}}}]}"#;
+    fs::write(&path, format!("{old}\n")).expect("a file");
+    let mut store = JsonlFactStore::new(&path);
+    let mut held = store.read().expect("read");
+    let mut book = book_of(store.read().expect("read"));
+
+    let author = Authored {
+        at: At(1),
+        subject: "one".to_owned(),
+    };
+    let mut told = held.remove(0);
+    for fact in &mut told.facts {
+        match fact {
+            Fact::Commit { authored, .. } => {
+                assert_eq!(*authored, None);
+                *authored = Some(author.clone());
+            }
+            Fact::Pull { authored, .. } => {
+                assert!(authored.is_empty());
+                authored.insert("a1".to_owned(), author.clone());
+            }
+            other => panic!("not in the file: {other:?}"),
+        }
+    }
+    let taken = book.take(told.clone());
+    assert_eq!((taken.versions, taken.conflicts.len()), (2, 0));
+    store.append(&taken.added).expect("kept");
+    assert_eq!(store.read().expect("read again")[1], told);
+    assert_eq!(book.take(told).same, 2);
 }

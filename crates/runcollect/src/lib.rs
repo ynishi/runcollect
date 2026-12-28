@@ -31,6 +31,25 @@
 //! - `PublicSnapshot`: an allowlist-only JSON payload combining work-unit
 //!   summaries and `runchart` statistics for public dashboards.
 //!
+//! The words of management accounting:
+//!
+//! - Fact: something that is so outside, as git, GitHub or a ledger told it. What
+//!   is held is never changed: a fact is only added, or has another version.
+//! - Intake: one answer of a source, and when it was asked.
+//! - Object: what costs and events are gathered on, such as a pull request.
+//! - Event: something that happened to an object. It says nothing of good or bad.
+//! - Item: a registered definition of an object, an outcome, a measure or a
+//!   valuation. It has versions.
+//! - Mark and tie: what a call says of the work it was for, and the kinds of it
+//!   that an object item goes by.
+//! - Place: where a call is: on one object, shared by several, or outside, with
+//!   the reason ([`entry::Outside`]).
+//! - Outcome: what came of an object: open, recognized, settled, reversed or
+//!   abandoned ([`item::State`]).
+//! - Loss: the part of a cost that did not last. Late loss came after the outcome
+//!   was settled, and leaves the outcome as it is.
+//! - Valuation: what a call is taken to cost.
+//!
 //! # Map
 //!
 //! - [`domain`]: pure types, attribution rules, rework detection rules, and
@@ -42,14 +61,33 @@
 //! - [`infra`]: I/O adapters implementing the ports (`tokenprobe` JSONL,
 //!   Git/GitHub metadata, event store, and JSON/JSONL exporters).
 //!
+//! Management accounting (re-exported from `runcollect-core`):
+//!
+//! - [`fact`]: what was taken in, and which answers can be.
+//! - [`object`] and [`item`]: what is counted, what happens to it, and the
+//!   registered items.
+//! - [`entry`]: every call, with its one place.
+//! - [`outcome`]: what the history of an object comes to.
+//! - [`valuation`]: what a call is taken to cost.
+//! - [`gather`]: which fact is about which object, and since when.
+//! - [`statement`]: the costs beside the outcomes, and the measures.
+//! - [`accounts`] and [`sample`]: all of it together, and object by object.
+//! - Its files are in [`infra::fact_source`], [`infra::fact_store`],
+//!   [`infra::item_file`], [`infra::charge_file`], [`infra::accounts_view`] and
+//!   [`infra::sample_view`].
+//!
 //! # Layers
 //!
 //! ```text
 //! runcollect: infra ──┬─> runcollect-core: app ────────────┬──> domain
-//!                     └─> runcollect-core: work, price ────┘
+//!                     │                     └──> fact      │
+//!                     ├─> runcollect-core: work, price ────┘
+//!                     └─> runcollect-core: accounts ──> gather ──> fact, valuation
+//!                                            └──> statement ──> entry, outcome ──> item ──> object
 //! ```
 //!
-//! `runcollect-core` holds the pure model ([`domain`], [`work`], [`price`]) and
+//! `runcollect-core` holds the pure model ([`domain`], [`work`], [`price`], and
+//! that of management accounting) and
 //! the [`app`] use cases with port traits; `runcollect` re-exports both, implements the ports in
 //! [`infra`], and provides the CLI binary behind the `cli` feature.
 //!
@@ -160,6 +198,8 @@
 //! runcollect snapshot --in <dir> [--repo-name <name>] --allow-repo <repo>... [--events <jsonl>] --out <public.json>
 //! runcollect event add --events <jsonl> --kind <model|jig|process> --title <text> --repo <name> [--at <unix-secs>]
 //! runcollect doctor --in <dir> [--repo-name <name>]
+//! runcollect intake --facts <facts.jsonl> --repos <repos.json> [--ledger <jsonl>]...
+//! runcollect accounts --facts <facts.jsonl> --items <items.json> --by <outcome item> --valued <valuation item> [--charges <json>] [--records <jsonl>] [--at <unix-secs>]
 //! ```
 //!
 //! For example, two repositories and one ledger:
@@ -173,6 +213,22 @@
 //! $ runcollect snapshot --in out --repo-name acme/demo --allow-repo acme/demo --out demo.json
 //! ```
 //!
+//! The accounts of the same repositories, with the items that
+//! [`infra::item_file`] shows as `items.json`:
+//!
+//! ```text
+//! $ runcollect intake --facts facts.jsonl --repos repos.json --ledger rows.jsonl
+//! $ runcollect accounts --facts facts.jsonl --items items.json --by delivery --valued performance --records records.jsonl > accounts.json
+//! ```
+//!
+//! - **`intake`**: writes one line for each source to stderr, with how many facts
+//!   were new, changed, as before and in conflict. A conflict is not taken in, and
+//!   it is no failure. Everything is asked before anything is kept, so when a
+//!   source cannot be asked nothing is added. `git` and a signed-in `gh` are
+//!   needed.
+//! - **`accounts`**: writes JSON to stdout ([`infra::accounts_view`]), and the
+//!   records for `runchart` to the file of `--records`. It asks nothing outside.
+//!   With `--at` it reads only what was heard up to then.
 //! - **One or several**: exactly one of `--repo` and `--repos` is needed. The
 //!   settings of a repository are options with `--repo`, and fields of the list
 //!   with `--repos`; the options are then an error.
@@ -184,7 +240,9 @@
 //!   stderr.
 //! - **Exit codes**: `0` on success; non-zero on invalid arguments, I/O
 //!   failures, or when `snapshot` detects a leak pattern and aborts
-//!   (fail-closed).
+//!   (fail-closed). `intake` is non-zero when a source cannot be asked in full,
+//!   and `accounts` when an item is refused or the one of `--by` or `--valued` is
+//!   not in use; neither prints accounts then.
 //!
 //! # Security
 //!
@@ -245,6 +303,26 @@
 //! - `#commit` is narrowed by `#repo` only when it matches several repositories,
 //!   so a short hash of a repository that is not collected can by chance match a
 //!   commit of one that is.
+//!
+//! Of `intake` and `accounts`:
+//!
+//! - Lines that were moved to another file look removed, and count as a loss of
+//!   the pull request that wrote them. Only the move of a whole file is seen.
+//! - `intake` stops when a repository has 1,000 pull requests or more. It also
+//!   stops when it has 1,000 runs of checks or more and none of the newest 1,000 is
+//!   held: some may be missing between. Take in often enough that this does not
+//!   come about. A repository that has as many at the first intake cannot be taken
+//!   in.
+//! - A run that had not ended is asked for again only while it is among the newest
+//!   1,000. Until it ends, the later checks of its branch are not taken in either.
+//! - After a merge by a rebase, a commit is not tied to its pull request when its
+//!   subject was changed or its author's time is another. What it did is then of no
+//!   pull request, and calls that name the new hash are on none.
+//! - The branch a pull request was merged into is not asked for. When one was
+//!   merged into the branch of another, and that one with a merge commit, its
+//!   commits count from the first of the two merges.
+//! - A commit that was pushed to the default branch without a pull request counts
+//!   from when it was made, not from when it was pushed.
 #![warn(missing_docs)]
 
 pub mod infra;

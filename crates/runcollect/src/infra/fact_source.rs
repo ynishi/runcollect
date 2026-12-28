@@ -8,16 +8,19 @@
 //! tokenprobe rows ──────────────> Call, SessionCommit
 //! ```
 //!
-//! It tells what is so and not what it means: no title and no label is read.
+//! It tells what is so and not what it means: no title and no label is read. The
+//! subject of a commit is taken only to know it again after a rebase
+//! ([`Authored`]).
 //!
 //! - The default branch is that of `origin`, after a fetch. What is checked out
 //!   does not matter.
 //! - A commit that is held is not asked for again, and neither are the commits
-//!   of a pull request that its source did not change since.
+//!   of a pull request that its source did not change since. What was held before
+//!   the authors were asked for is asked for once more.
 //! - White space and moves of a whole file remove no line.
 //! - A commit takes another one back when its message has a line
 //!   `This reverts commit <hash>`, as `git revert` writes it.
-//! - A run is taken when it ended with a verdict. Until then it is asked for
+//! - Which runs are taken is said by [`checks_to_take`]. The others are asked for
 //!   again. Of a run that was started again, the first attempt is asked for too.
 
 use std::collections::BTreeMap;
@@ -27,7 +30,9 @@ use std::process::Command;
 
 use runcollect_core::app::{AppError, FactSource};
 use runcollect_core::entry::{Account, CallId, Mark};
-use runcollect_core::fact::{Fact, FactBook, FactKey, Intake, PullEnd, Stream};
+use runcollect_core::fact::{
+    Authored, Fact, FactBook, FactKey, Intake, PullEnd, Run, RunEnd, Stream, checks_to_take,
+};
 use runcollect_core::item::Tie;
 use runcollect_core::object::At;
 use serde::Deserialize;
@@ -137,6 +142,7 @@ fn git(path: &Path, args: &[&str]) -> Result<String, AppError> {
 struct Logged {
     hash: String,
     at: At,
+    authored: Authored,
     parents: Vec<String>,
     reverts: Vec<String>,
     lines_written: u64,
@@ -156,7 +162,7 @@ fn ask_commits(path: &Path, repo: &str, book: &FactBook) -> Result<Vec<Fact>, Ap
             "-w",
             "-M",
             "--numstat",
-            "--format=%x1e%H%x1f%ct%x1f%P%x1f%B%x1f",
+            "--format=%x1e%H%x1f%ct%x1f%at%x1f%P%x1f%B%x1f",
             &head,
         ],
     )?;
@@ -164,10 +170,14 @@ fn ask_commits(path: &Path, repo: &str, book: &FactBook) -> Result<Vec<Fact>, Ap
     let hashes: Vec<&str> = commits.iter().map(|commit| commit.hash.as_str()).collect();
     let mut facts = Vec::new();
     for commit in &commits {
-        if book
-            .get(&FactKey::Commit(repo.to_string(), commit.hash.clone()))
-            .is_some()
-        {
+        let held = book.get(&FactKey::Commit(repo.to_string(), commit.hash.clone()));
+        if matches!(
+            held,
+            Some(Fact::Commit {
+                authored: Some(_),
+                ..
+            })
+        ) {
             continue;
         }
         facts.push(Fact::Commit {
@@ -175,7 +185,12 @@ fn ask_commits(path: &Path, repo: &str, book: &FactBook) -> Result<Vec<Fact>, Ap
             hash: commit.hash.clone(),
             at: commit.at,
             lines_written: commit.lines_written,
+            authored: Some(commit.authored.clone()),
         });
+        // Only its author was not asked for: what it did is held.
+        if held.is_some() {
+            continue;
+        }
         for given in &commit.reverts {
             if let Some(of) = hashes.iter().find(|hash| hash.starts_with(given.as_str())) {
                 facts.push(Fact::Reverted {
@@ -203,20 +218,25 @@ fn ask_commits(path: &Path, repo: &str, book: &FactBook) -> Result<Vec<Fact>, Ap
 fn parse_log(log: &str) -> Result<Vec<Logged>, AppError> {
     let mut commits = Vec::new();
     for record in log.split('\x1e').filter(|record| !record.trim().is_empty()) {
-        let fields: Vec<&str> = record.splitn(5, '\x1f').collect();
-        let &[hash, at, parents, message, numbers] = fields.as_slice() else {
+        let fields: Vec<&str> = record.splitn(6, '\x1f').collect();
+        let &[hash, at, authored_at, parents, message, numbers] = fields.as_slice() else {
             return Err(AppError::GitSource(
                 "unexpected output of git log".to_string(),
             ));
         };
-        let at = at
-            .parse()
-            .map_err(|_| AppError::GitSource(format!("git log gives no time for {hash}")))?;
+        let seconds = |text: &str| {
+            text.parse::<u64>()
+                .map_err(|_| AppError::GitSource(format!("git log gives no time for {hash}")))
+        };
         // `<added>\t<removed>\t<file>`, with `-` for a file that is not text.
         let added = |line: &str| line.split('\t').next().and_then(|n| n.parse::<u64>().ok());
         commits.push(Logged {
             hash: hash.to_string(),
-            at: At(at),
+            at: At(seconds(at)?),
+            authored: Authored {
+                at: At(seconds(authored_at)?),
+                subject: first_line(message),
+            },
             parents: parents
                 .split_whitespace()
                 .map(ToString::to_string)
@@ -226,6 +246,11 @@ fn parse_log(log: &str) -> Result<Vec<Logged>, AppError> {
         });
     }
     Ok(commits)
+}
+
+/// The first line of a message, without the white space at its end.
+fn first_line(message: &str) -> String {
+    message.lines().next().unwrap_or("").trim_end().to_string()
 }
 
 /// The hash in a line `This reverts commit <hash>.`
@@ -373,7 +398,25 @@ struct IssueDto {
 
 #[derive(Debug, Deserialize)]
 struct CommitsDto {
-    commits: Vec<OidDto>,
+    commits: Vec<PullCommitDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullCommitDto {
+    oid: String,
+    authored_date: String,
+    message_headline: String,
+    message_body: String,
+}
+
+/// The first line of a message that GitHub gives in two parts. It cuts a long one
+/// with `…` at the end of the headline, and the body goes on after another `…`.
+fn joined_subject(headline: &str, body: &str) -> String {
+    match (headline.strip_suffix('…'), body.strip_prefix('…')) {
+        (Some(begin), Some(rest)) => first_line(&format!("{begin}{rest}")),
+        _ => first_line(headline),
+    }
 }
 
 fn ask_pulls(name: &str, repo: &str, book: &FactBook) -> Result<Vec<Fact>, AppError> {
@@ -392,12 +435,27 @@ fn ask_pulls(name: &str, repo: &str, book: &FactBook) -> Result<Vec<Fact>, AppEr
     for pull in pulls {
         let updated = time(&pull.updated_at)?;
         let held = book.get(&FactKey::Pull(repo.to_string(), pull.number));
-        if matches!(held, Some(Fact::Pull { updated_at, .. }) if *updated_at == updated) {
+        let is_as_held = matches!(
+            held,
+            Some(Fact::Pull { updated_at, commits, authored, .. })
+                if *updated_at == updated
+                    && commits.iter().all(|hash| authored.contains_key(hash))
+        );
+        if is_as_held {
             continue;
         }
         let number = pull.number.to_string();
-        let commits: CommitsDto =
-            gh(&["pr", "view", &number, "--repo", name, "--json", "commits"])?;
+        let told: CommitsDto = gh(&["pr", "view", &number, "--repo", name, "--json", "commits"])?;
+        let mut commits = Vec::new();
+        let mut authored = BTreeMap::new();
+        for commit in told.commits {
+            let made = Authored {
+                at: time(&commit.authored_date)?,
+                subject: joined_subject(&commit.message_headline, &commit.message_body),
+            };
+            authored.insert(commit.oid.clone(), made);
+            commits.push(commit.oid);
+        }
         let end = match (&pull.merged_at, pull.merge_commit, &pull.closed_at) {
             (Some(at), Some(commit), _) => PullEnd::Merged {
                 at: time(at)?,
@@ -412,11 +470,8 @@ fn ask_pulls(name: &str, repo: &str, book: &FactBook) -> Result<Vec<Fact>, AppEr
             opened_at: time(&pull.created_at)?,
             updated_at: updated,
             branch: pull.head_ref_name,
-            commits: commits
-                .commits
-                .into_iter()
-                .map(|commit| commit.oid)
-                .collect(),
+            commits,
+            authored,
             closes: pull
                 .closing_issues_references
                 .iter()
@@ -443,24 +498,22 @@ struct RunDto {
 }
 
 impl RunDto {
-    /// The fact, unless the run has no verdict: it did not end, or it was
-    /// skipped or cancelled.
-    fn into_fact(self, repo: &str) -> Result<Option<Fact>, AppError> {
-        let passed = match self.conclusion.as_deref() {
-            _ if self.status != "completed" => return Ok(None),
-            Some("success") => true,
-            Some("failure" | "timed_out" | "startup_failure") => false,
-            _ => return Ok(None),
+    fn into_run(self, repo: &str) -> Result<Run, AppError> {
+        let end = match self.conclusion.as_deref() {
+            _ if self.status != "completed" => RunEnd::NotYet,
+            Some("success") => RunEnd::Verdict(true),
+            Some("failure" | "timed_out" | "startup_failure") => RunEnd::Verdict(false),
+            _ => RunEnd::NoVerdict,
         };
-        Ok(Some(Fact::Checked {
+        Ok(Run {
             repo: repo.to_string(),
             run: self.database_id,
             attempt: self.attempt,
             branch: self.head_branch,
             commit: self.head_sha,
             at: time(&self.created_at)?,
-            passed,
-        }))
+            end,
+        })
     }
 }
 
@@ -479,7 +532,7 @@ fn ask_checks(name: &str, repo: &str, book: &FactBook) -> Result<Vec<Fact>, AppE
             "{name} has {LIMIT} runs or more that were not heard of, and not all can be asked for"
         )));
     }
-    let mut facts = Vec::new();
+    let mut asked = Vec::new();
     for run in runs {
         if run.attempt > 1 && !holds(run.database_id) {
             let id = run.database_id.to_string();
@@ -494,11 +547,11 @@ fn ask_checks(name: &str, repo: &str, book: &FactBook) -> Result<Vec<Fact>, AppE
                 "--json",
                 RUN_FIELDS,
             ])?;
-            facts.extend(first.into_fact(repo)?);
+            asked.push(first.into_run(repo)?);
         }
-        facts.extend(run.into_fact(repo)?);
+        asked.push(run.into_run(repo)?);
     }
-    Ok(facts)
+    Ok(checks_to_take(&asked))
 }
 
 // ============================================================================
@@ -691,6 +744,18 @@ mod tests {
             Some("0123456789abcdef".to_string())
         );
         assert_eq!(reverted_by_line("Revert \"a change\""), None);
+    }
+
+    #[test]
+    fn a_subject_is_the_same_from_git_and_from_github() {
+        let log = "\x1eabc\x1f20\x1f10\x1fparent\x1fa long subject that goes on\n\nBody\n\x1f\n\n3\t1\tfile\n";
+        let logged = parse_log(log).expect("a log");
+        assert_eq!((logged[0].at, logged[0].lines_written), (At(20), 3));
+        assert_eq!(logged[0].authored.at, At(10));
+
+        let subject = joined_subject("a long subject that…", "… goes on\n\nBody");
+        assert_eq!(logged[0].authored.subject, subject);
+        assert_eq!(joined_subject("wait…", "Body"), "wait…");
     }
 
     #[test]

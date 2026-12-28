@@ -69,7 +69,7 @@ fn links() -> Links
     for n in 0..3 {
         objects.insert(mark(Tie::PullRequest, n), to(&[n]));
     }
-    Links { objects, heard_until: At(100) }
+    Links { objects, heard: BTreeMap::from([("r".to_string(), At(100))]) }
 }
 
 /// A call.
