@@ -20,6 +20,15 @@ and this project adheres to
   `prices_version`, and a model a `cache_write_1h` price for cache written for an
   hour.
 - The crate doc says where costs are rounded.
+- Management accounting, beside `collect`: `intake` keeps what git, GitHub and the
+  ledgers say as facts, and only adds to them; `accounts` draws up from them what
+  each pull request cost, by account and by what came of it.
+- What an object, an outcome, a measure and the cost of a call are is registered
+  in a file of items, with versions, and is not in the code.
+- A call is placed by a commit, a number, or the worktree or branch it was made
+  in. One for several pull requests is shared by them and never split.
+- A valuation says which line of cost of a ledger is read, or gives what was
+  charged for a period (`--charges`) to its calls or settles it apart.
 
 ### Fixed
 
