@@ -6,7 +6,8 @@ use std::process::Command;
 
 use runcollect_core::app::{AppError, GitSource};
 use runcollect_core::domain::{
-    ReworkFact, WorkUnit, is_within_rework_window, new_work_unit, new_work_unit_id, record_rework,
+    ReworkFact, WorkUnit, is_within_rework_window, new_work_unit, new_work_unit_id, numbered_key,
+    record_rework,
 };
 use serde::Deserialize;
 
@@ -178,11 +179,6 @@ fn extract_issue_number(subject: &str) -> Option<&str> {
         }
     }
     None
-}
-
-/// The work-unit key of issue or pull request `number` of `repo_name`.
-pub(crate) fn numbered_key(repo_name: &str, number: &str) -> String {
-    format!("{repo_name}#{number}")
 }
 
 fn rework_reason(subject: &str) -> Option<&'static str> {

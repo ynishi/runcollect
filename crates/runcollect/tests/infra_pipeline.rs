@@ -9,8 +9,8 @@ use runcollect::app::{
     publish_snapshot, record_event,
 };
 use runcollect::domain::{
-    AttributionMethod, DomainError, ProcessEventKind, UnattributedRow, WorkUnit,
-    build_process_timeline, new_work_unit, new_work_unit_id,
+    AttributionMethod, CommitHash, DomainError, ProcessEventKind, RepoName, UnattributedRow,
+    WorkMarks, WorkUnit, build_process_timeline, new_work_unit, new_work_unit_id,
 };
 use runcollect::infra::{
     CollectedBundle, FileSnapshotSink, FixedClock, GitCommit, JsonlEventStore, JsonlTokenSource,
@@ -502,9 +502,14 @@ fn rework_by_file_overlap_detects_non_fix_followups_within_window() {
 
 /// A unit of `acme/demo` whose time window holds none of the calls below.
 fn distant_unit(key: &str) -> WorkUnit {
+    distant_unit_of(key, "1111111")
+}
+
+/// [`distant_unit`] holding `commit`.
+fn distant_unit_of(key: &str, commit: &str) -> WorkUnit {
     new_work_unit(
         new_work_unit_id("acme/demo".to_string(), key.to_string()).expect("valid id"),
-        vec!["1111111".to_string()],
+        vec![commit.to_string()],
         1000,
         Some(2000),
         true,
@@ -523,11 +528,23 @@ fn call_line(tags_field: &str) -> String {
     format!(r#"{{"row":"call","call":"c1","at":"2026-01-15T12:00:00Z"{tags_field}}}"#)
 }
 
-fn key_of(tags_field: &str) -> Option<String> {
+fn marks_of(tags_field: &str) -> WorkMarks {
     let line = call_line(tags_field);
     let mut rows = read_ledger(&[line.as_str()]).expect("read ledger");
     assert_eq!(rows.len(), 1);
-    rows.remove(0).explicit_work_unit
+    rows.remove(0).marks
+}
+
+/// Marks of `#issue:42` in the repositories `names`.
+fn issue_42_in(names: &[&str]) -> WorkMarks {
+    WorkMarks {
+        repos: names
+            .iter()
+            .map(|name| RepoName::parse(name).expect("valid name"))
+            .collect(),
+        numbers: vec!["42".to_string()],
+        ..WorkMarks::default()
+    }
 }
 
 /// The fixture is the output of tokenprobe 0.3.0 `rows` over made-up records.
@@ -538,8 +555,8 @@ fn tokenprobe_rows_v1_output_is_attributed_by_its_tags() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tokenprobe-rows-v1.jsonl");
     let git_source = StubGitSource {
         units: vec![
-            distant_unit("abc1234"),
-            distant_unit("acme/demo#42"),
+            distant_unit_of("abc1234", "abc1234"),
+            distant_unit_of("acme/demo#42", "def5678"),
             distant_unit("acme/demo#43"),
         ],
     };
@@ -559,8 +576,7 @@ fn tokenprobe_rows_v1_output_is_attributed_by_its_tags() {
             (Some("abc1234"), &AttributionMethod::ExplicitTag),
             (Some("acme/demo#42"), &AttributionMethod::ExplicitTag),
             (Some("acme/demo#43"), &AttributionMethod::ExplicitTag),
-            // Only the first key, `def5678`, is tried.
-            (None, &AttributionMethod::Unallocated),
+            (Some("acme/demo#42"), &AttributionMethod::ExplicitTag),
             (None, &AttributionMethod::Unallocated),
         ]
     );
@@ -575,7 +591,7 @@ fn issue_number_of_another_repo_is_not_taken_for_the_collected_one() {
     let source = JsonlTokenSource::new(Some(ledger_path));
 
     let rows = source.read_rows().expect("read ledger");
-    assert_eq!(rows[0].explicit_work_unit.as_deref(), Some("other/x#42"));
+    assert_eq!(rows[0].marks, issue_42_in(&["other/x"]));
 
     let git_source = StubGitSource {
         units: vec![distant_unit("acme/demo#42")],
@@ -585,22 +601,33 @@ fn issue_number_of_another_repo_is_not_taken_for_the_collected_one() {
 }
 
 #[test]
-fn numbered_tags_make_a_key_only_with_exactly_one_repo() {
-    assert_eq!(key_of(r##","tags":["#issue:42"]"##), None);
+fn tags_are_read_as_marks() {
+    assert_eq!(marks_of(r##","tags":["#issue:42"]"##), issue_42_in(&[]));
     assert_eq!(
-        key_of(r##","tags":["#issue:42","#commit:abc1234"]"##).as_deref(),
-        Some("abc1234")
+        marks_of(r##","tags":["#issue:42","#commit:abc1234"]"##),
+        WorkMarks {
+            commits: vec![CommitHash::parse("abc1234").expect("valid hash")],
+            ..issue_42_in(&[])
+        }
     );
     assert_eq!(
-        key_of(r##","tags":["#issue:42","#repo:acme/demo","#repo:other/x"]"##),
-        None
+        marks_of(r##","tags":["#issue:42","#repo:acme/demo","#repo:other/x"]"##),
+        issue_42_in(&["acme/demo", "other/x"])
     );
     assert_eq!(
-        key_of(r##","tags":["#issue:42","#repo:acme/demo","#repo:acme/demo"]"##).as_deref(),
-        Some("acme/demo#42")
+        marks_of(r##","tags":["#issue:42","#repo:acme/demo","#repo:acme/demo"]"##),
+        issue_42_in(&["acme/demo", "acme/demo"])
     );
-    assert_eq!(key_of(r#","tags":null"#), None);
-    assert_eq!(key_of(""), None);
+    assert_eq!(marks_of(r#","tags":null"#), WorkMarks::default());
+    assert_eq!(marks_of(""), WorkMarks::default());
+}
+
+#[test]
+fn a_tag_that_is_not_a_hash_or_a_number_is_no_mark() {
+    assert_eq!(
+        marks_of(r##","tags":["#commit:HEAD","#issue:abc","#refactor"]"##),
+        WorkMarks::default()
+    );
 }
 
 #[test]

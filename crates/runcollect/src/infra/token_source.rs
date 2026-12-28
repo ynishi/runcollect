@@ -6,11 +6,9 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use runcollect_core::app::{AppError, TokenSource};
-use runcollect_core::domain::UnattributedRow;
+use runcollect_core::domain::{CommitHash, RepoName, UnattributedRow, WorkMarks};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-
-use super::git_source::numbered_key;
 
 /// Per-1M-token USD pricing rates for a single model.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
@@ -139,9 +137,15 @@ impl PriceTable {
 /// file. A file with a header must also stop at its `end` line, without which
 /// not every row arrived. A file with no header is read as it is.
 ///
-/// An element of `tags` is a string, or an object with a string `tag`.
-/// `#issue:<n>` and `#pr:<n>` name a work unit only when the same row has
-/// exactly one `#repo:<owner/name>`.
+/// An element of `tags` is a string, or an object with a string `tag`. The tags
+/// `#commit:<hash>`, `#repo:<owner/name>`, `#issue:<n>` and `#pr:<n>`, and the
+/// field `explicit_work_unit` (the key of a work unit), mark the work a row was
+/// for. The key is tried first, then the commits, then `#issue` and `#pr`,
+/// which count only when the row names exactly one repository. A row that no
+/// mark places is placed by time, only among the work of the repositories its
+/// `#repo` tags name, if it has any.
+/// [`attribute_row_with_lookback`](runcollect_core::domain::attribute_row_with_lookback)
+/// states the full order.
 #[derive(Debug, Clone)]
 pub struct JsonlTokenSource {
     path: Option<PathBuf>,
@@ -322,24 +326,22 @@ fn tag_value<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// The work-unit key of the first tag, in order, that makes one.
-fn extract_work_unit_from_tags(tags: &[String]) -> Option<String> {
-    let mut repos = tags.iter().filter_map(|tag| tag_value(tag, "#repo:"));
-    // A number belongs to a repository only when the row names exactly one.
-    let first_repo = repos.next();
-    let repo = first_repo.filter(|first| repos.all(|other| other == *first));
-
+/// What the tags say about the work a row was for. Tags are the user's own
+/// words: another tag, or a value that is not a hash or a number, is no mark.
+fn work_marks(tags: &[String]) -> WorkMarks {
+    let mut marks = WorkMarks::default();
     for tag in tags {
-        if let Some(num) = tag_value(tag, "#issue:").or_else(|| tag_value(tag, "#pr:"))
-            && let Some(repo) = repo
+        if let Some(hash) = tag_value(tag, "#commit:") {
+            marks.commits.extend(CommitHash::parse(hash));
+        } else if let Some(repo) = tag_value(tag, "#repo:") {
+            marks.repos.extend(RepoName::parse(repo));
+        } else if let Some(number) = tag_value(tag, "#issue:").or_else(|| tag_value(tag, "#pr:"))
+            && number.bytes().all(|b| b.is_ascii_digit())
         {
-            return Some(numbered_key(repo, num));
-        }
-        if let Some(sha) = tag_value(tag, "#commit:") {
-            return Some(sha.to_string());
+            marks.numbers.push(number.to_string());
         }
     }
-    None
+    marks
 }
 
 fn parse_call_id(obj: &Map<String, Value>, line_no: usize) -> String {
@@ -610,12 +612,15 @@ impl TokenSource for JsonlTokenSource {
             }
 
             let tags = parse_tags(obj, line_no, path)?;
-            let explicit_work_unit = obj
+            let key = obj
                 .get("explicit_work_unit")
                 .and_then(Value::as_str)
                 .filter(|v| !v.trim().is_empty())
-                .map(ToString::to_string)
-                .or_else(|| extract_work_unit_from_tags(&tags));
+                .map(ToString::to_string);
+            let marks = WorkMarks {
+                key,
+                ..work_marks(&tags)
+            };
 
             rows.push(UnattributedRow {
                 call_id,
@@ -623,7 +628,7 @@ impl TokenSource for JsonlTokenSource {
                 model,
                 tokens,
                 cost_micros,
-                explicit_work_unit,
+                marks,
                 timestamp,
             });
         }

@@ -46,8 +46,11 @@
 //! # Ledger input
 //!
 //! `collect` reads `tokenprobe rows` output of `version` 1 and needs its `end`
-//! line. An `#issue:<n>` or `#pr:<n>` tag needs a `#repo:<owner/name>` tag on
-//! the same row. [`infra::JsonlTokenSource`] states the full rules.
+//! line. The tags of a row are tried as `#commit:<hash>` first, then as
+//! `#issue:<n>` or `#pr:<n>`, which need a `#repo:<owner/name>` tag on the same
+//! row. A row that no mark places is placed by time, and a `#repo` tag narrows
+//! that to the work of its repository. [`infra::JsonlTokenSource`] states the
+//! full rules.
 //!
 //! # Command line
 //!
@@ -98,18 +101,22 @@
 //! - Does not define heuristic quality scores; judgements reflect primary
 //!   sources (CI, reviews, post-merge rework).
 //! - Does not execute or orchestrate coding agents.
-//! - A `#commit:<hash>` tag matches only when the hash is the short hash that
-//!   keys the work unit of a commit with no number in its subject.
-//! - A `#repo` name matches when it is spelled as `--repo-name` is (or, when
-//!   that is omitted, as the name taken from `origin`, or the directory name
-//!   when `origin` gives none).
-//! - When a row has several tags, only the first, in order, that makes a key is
-//!   tried. `tokenprobe rows` writes them in the order `#commit`, `#issue`,
-//!   `#pr`.
-//! - A row whose tag matches no work unit, or that has no tag, is attributed by
-//!   time, so calls made for another repository can be included.
+//! - A commit removed by a squash, an amend or a rebase is in no work unit, so
+//!   a `#commit:<hash>` tag naming it matches none.
 //! - A work unit is numbered by the first `#<n>` in the commit subject, an issue
 //!   or a pull request. The tag of the other one does not match it.
+//! - A row whose marks match no work unit is attributed by time. Without a
+//!   `#repo` tag, calls made for another repository can be included.
+//! - A row that marks several work units goes to one of them, chosen by when
+//!   each ended: an approximation.
+//! - A repository with no `origin` is named after its directory, which a
+//!   `#repo:<owner/name>` tag does not match. Give the name with `--repo-name`.
+//! - How sure the source of a tag was (`from[].strength`) is not read: a tag of
+//!   any strength is taken as surer than the time.
+//! - A tag whose value is not a hash or a number, such as `#commit:HEAD` or
+//!   `#issue:abc`, is not used.
+//! - `#commit` is not narrowed by `#repo`, so a short hash of another
+//!   repository can by chance match a commit of the one being collected.
 #![warn(missing_docs)]
 
 pub mod infra;
