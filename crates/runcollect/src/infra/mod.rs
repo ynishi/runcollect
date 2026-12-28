@@ -16,6 +16,7 @@ pub mod fact_source;
 pub mod fact_store;
 pub mod git_source;
 pub mod item_file;
+pub mod sample_view;
 pub mod snapshot_sink;
 pub mod token_source;
 
@@ -40,6 +41,7 @@ pub use git_source::{
     parse_git_log, parse_remote_slug, read_repo_list,
 };
 pub use item_file::{parse_items, read_items};
+pub use sample_view::format_samples_jsonl;
 pub use snapshot_sink::FileSnapshotSink;
 pub use token_source::{JsonlTokenSource, parse_price_table, parse_rfc3339_unix, read_price_table};
 

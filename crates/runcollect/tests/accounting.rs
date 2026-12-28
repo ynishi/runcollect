@@ -8,7 +8,9 @@ use runcollect::accounts::{Accounts, Measured, Reading, draw_up};
 use runcollect::app::{FactStore, book_of};
 use runcollect::entry::{MoveBook, Place};
 use runcollect::fact::{Fact, Intake, PullEnd, Stream};
-use runcollect::infra::{JsonlFactStore, format_accounts_json, parse_items, read_ledgers};
+use runcollect::infra::{
+    JsonlFactStore, format_accounts_json, format_samples_jsonl, parse_items, read_ledgers,
+};
 use runcollect::item::{ItemId, State};
 use runcollect::object::At;
 use runcollect::valuation::Charge;
@@ -270,6 +272,15 @@ fn kept_facts_give_the_accounts_of_the_calls() {
         panic!("one measure: {:?}", accounts.measures);
     };
     assert_eq!(first.values().collect::<Vec<_>>(), [&false]);
+    let at = "1970-01-02T00:00:00Z";
+    assert_eq!(
+        format_samples_jsonl(&accounts).expect("records"),
+        format!(
+            r##"{{"kind":"trial","v":1,"id":"acme/demo#5","unit":"acme/demo#5","cell":"delivery","at":"{at}","conditions":{{"repo":"acme/demo","state":"settled"}},"cost":10.0,"values":{{"lost":0.0,"lost_late":0.0}}}}
+{{"kind":"judgement","v":1,"lens":"first","unit":"acme/demo#5","verdict":"bad","at":"{at}"}}
+"##
+        )
+    );
     assert!(
         format_accounts_json(&accounts)
             .expect("JSON")

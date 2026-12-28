@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use runcollect_core::accounts::{Accounts, Measured, Used};
 use runcollect_core::entry::{Amount, Outside};
+use runcollect_core::item::Sum;
 use runcollect_core::object::ObjectId;
 use serde::Serialize;
 
@@ -38,6 +39,7 @@ struct AccountsDto {
 #[derive(Debug, Serialize)]
 struct UsedDto {
     id: String,
+    name: String,
     version: usize,
 }
 
@@ -53,6 +55,7 @@ struct ObjectDto {
     object: String,
     state: StateDto,
     as_of: u64,
+    recognized_at: Option<u64>,
     settled_at: Option<u64>,
 }
 
@@ -85,7 +88,9 @@ struct MeasuredDto {
 #[derive(Debug, Serialize)]
 struct RatioDto {
     over: u128,
+    over_is: &'static str,
     under: u128,
+    under_is: &'static str,
     unpriced_calls: u64,
     objects_without_calls: u64,
 }
@@ -94,6 +99,7 @@ impl From<&Used> for UsedDto {
     fn from(used: &Used) -> Self {
         Self {
             id: used.id.0.clone(),
+            name: used.name.clone(),
             version: used.version,
         }
     }
@@ -109,7 +115,8 @@ impl From<Amount> for AmountDto {
     }
 }
 
-fn shown(id: &ObjectId) -> String {
+/// An object as every output names it.
+pub(super) fn shown(id: &ObjectId) -> String {
     format!("{}#{}", id.repo, id.key)
 }
 
@@ -119,6 +126,16 @@ fn why(outside: Outside) -> &'static str {
         Outside::NoObject => "no_object",
         Outside::NotHeard => "not_heard",
         Outside::ByHand => "by_hand",
+    }
+}
+
+/// What a number of a ratio is: micro-USD for `cost` and `kept`, objects for
+/// `count`.
+fn sum(sum: Sum) -> &'static str {
+    match sum {
+        Sum::Cost => "cost",
+        Sum::Kept => "kept",
+        Sum::Count => "count",
     }
 }
 
@@ -145,6 +162,7 @@ pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::E
                 object: shown(id),
                 state: outcome.state.into(),
                 as_of: outcome.as_of.0,
+                recognized_at: outcome.recognized_at.map(|at| at.0),
                 settled_at: outcome.settled_at.map(|at| at.0),
             })
             .collect(),
@@ -177,7 +195,9 @@ pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::E
                     Measured::Ratio(figure) => {
                         let ratio = RatioDto {
                             over: figure.over,
+                            over_is: sum(figure.over_is),
                             under: figure.under,
+                            under_is: sum(figure.under_is),
                             unpriced_calls: figure.unpriced_calls,
                             objects_without_calls: figure.objects_without_calls,
                         };

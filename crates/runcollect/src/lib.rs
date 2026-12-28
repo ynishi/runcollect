@@ -134,6 +134,9 @@
 //!   the same accounts ([`accounts`]).
 //! - What an object, an outcome and a measure are is in the items file
 //!   ([`infra::item_file`]), not in the code. Objects are pull requests so far.
+//! - `accounts --records` also writes one trial for each object that counted as an
+//!   outcome, for `runchart` ([`infra::sample_view`]). Rates, intervals and
+//!   comparisons are its part.
 //! - What a call cost is on the lines its ledger gives (`costs` of `tokenprobe`),
 //!   each on a ground of its own. A valuation item says which one is read, and
 //!   nothing here works out a price.

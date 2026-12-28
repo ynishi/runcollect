@@ -27,8 +27,8 @@ use runcollect::infra::{
     DEFAULT_FALLBACK_WINDOW_SECS, DEFAULT_REWORK_WINDOW_DAYS, FileSnapshotSink, FixedClock,
     GitCliSource, GitRepo, JsonlEventStore, JsonlFactStore, JsonlTokenSource, OutsideSource,
     SystemClock, format_accounts_json, format_doctor_json, format_event_json,
-    format_overall_doctor_json, format_runchart_jsonl, read_bundle, read_charges, read_items,
-    read_price_table, read_repo_list, write_bundle,
+    format_overall_doctor_json, format_runchart_jsonl, format_samples_jsonl, read_bundle,
+    read_charges, read_items, read_price_table, read_repo_list, write_bundle,
 };
 use runcollect::item::ItemId;
 use runcollect::object::At;
@@ -146,6 +146,10 @@ enum Commands {
         /// Optional path to a JSON file of what was charged for periods.
         #[arg(long)]
         charges: Option<PathBuf>,
+        /// Optional path to write records for `runchart` to: one trial for each object
+        /// that counted as an outcome, and its verdicts.
+        #[arg(long)]
+        records: Option<PathBuf>,
         /// Unix time to draw them up as of; now if omitted.
         #[arg(long)]
         at: Option<u64>,
@@ -375,6 +379,7 @@ fn main() -> Result<()> {
             by,
             valued,
             charges,
+            records,
             at,
         } => {
             let now = At(at.unwrap_or_else(|| SystemClock.now_unix()));
@@ -390,6 +395,10 @@ fn main() -> Result<()> {
             };
             let accounts = draw_up(&book, &items, &moves, &reading)
                 .map_err(|why| anyhow!("no accounts: {why:?}"))?;
+            if let Some(path) = records {
+                std::fs::write(&path, format_samples_jsonl(&accounts)?)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+            }
             print!("{}", format_accounts_json(&accounts)?);
             Ok(())
         }

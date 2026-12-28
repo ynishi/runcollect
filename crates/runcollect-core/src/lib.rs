@@ -24,6 +24,7 @@
 //!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
 //!   - [`accounts`]: all of it together.
+//!   - [`sample`]: the accounts object by object, for a statistic.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -5161,12 +5162,79 @@ pub mod outcome {
         pub state: State,
         /// The moment it was read of.
         pub as_of: At,
+        /// When it first counted as an outcome, for one that does or did until it was
+        /// reversed.
+        pub recognized_at: Option<At>,
         /// Since when it is final, for one that is.
         pub settled_at: Option<At>,
         /// What part of its cost was lost by the time it was final, or until now.
         pub loss: Share,
         /// What was lost after it was final, in the order it came.
         pub late: Vec<LateLoss>,
+    }
+
+    /// The moments up to `as_of` at which what `conditions` say can change, in order.
+    fn moments(history: &History, conditions: &[&Condition], as_of: At) -> Vec<At> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept0 = as_of.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_moments(history, conditions, as_of);
+        #[cfg(debug_assertions)]
+        {
+            let as_of = __rsfx_kept0;
+            assert!(
+                result.windows(2).all(|two| two[0] <= two[1]),
+                "{}",
+                "rsfx ensures failed: result.windows(2).all(|two| two[0] <= two[1])"
+            );
+            assert!(
+                result.iter().all(|at| *at <= as_of),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|at| *at <= as_of)"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_moments(history: &History, conditions: &[&Condition], as_of: At) -> Vec<At> {
+        let mut moments: Vec<At> = history
+            .events()
+            .iter()
+            .map(|event| event.at)
+            .chain(
+                conditions
+                    .iter()
+                    .flat_map(|condition| condition.turning_points(history)),
+            )
+            .filter(|at| *at <= as_of)
+            .collect();
+        moments.sort_unstable();
+        moments
+    }
+
+    /// The first moment up to `as_of` at which it counted as an outcome.
+    fn recognized_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
+        #[cfg(debug_assertions)]
+        let __rsfx_kept2 = as_of.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_recognized_at(history, item, as_of);
+        #[cfg(debug_assertions)]
+        {
+            let as_of = __rsfx_kept2;
+            assert!(
+                result.is_none_or(|at| at <= as_of && item.recognize.holds(history, at)),
+                "{}",
+                "rsfx ensures failed: result.is_none_or(|at| at <= as_of && item.recognize.holds(history, at))"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_recognized_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
+        let moments = moments(history, &[&item.recognize], as_of);
+        moments
+            .into_iter()
+            .find(|at| item.recognize.holds(history, *at))
     }
 
     /// The first moment up to `as_of` at which the outcome was final: recognized,
@@ -5189,19 +5257,11 @@ pub mod outcome {
     }
     #[allow(dead_code, clippy::all)]
     fn __rsfx_body_settled_at(history: &History, item: &OutcomeItem, as_of: At) -> Option<At> {
-        let conditions = [&item.recognize, &item.settle, &item.reverse];
-        let mut moments: Vec<At> = history
-            .events()
-            .iter()
-            .map(|event| event.at)
-            .chain(
-                conditions
-                    .iter()
-                    .flat_map(|condition| condition.turning_points(history)),
-            )
-            .filter(|at| *at <= as_of)
-            .collect();
-        moments.sort_unstable();
+        let moments = moments(
+            history,
+            &[&item.recognize, &item.settle, &item.reverse],
+            as_of,
+        );
         moments.into_iter().find(|at| is_final(history, item, *at))
     }
 
@@ -5267,6 +5327,19 @@ pub mod outcome {
                 "rsfx ensures failed: (result.state == State::Settled) == result.settled_at.is_some()"
             );
             assert!(
+                !matches!(result.state, State::Open | State::Abandoned)
+                    || result.recognized_at.is_none(),
+                "{}",
+                "rsfx ensures failed: !matches!(result.state, State::Open | State::Abandoned) || result.recognized_at.is_none()"
+            );
+            assert!(
+                result.settled_at.is_none()
+                    || (result.recognized_at.is_some()
+                        && result.recognized_at <= result.settled_at),
+                "{}",
+                "rsfx ensures failed: result.settled_at.is_none() || (result.recognized_at.is_some() && result.recognized_at <= result.settled_at)"
+            );
+            assert!(
                 result.late.is_empty() || result.state == State::Settled,
                 "{}",
                 "rsfx ensures failed: result.late.is_empty() || result.state == State::Settled"
@@ -5315,9 +5388,11 @@ pub mod outcome {
                     before = lost_by_then;
                 }
             }
+            let recognized_at = recognized_at(history, item, settled);
             return Outcome {
                 state: State::Settled,
                 as_of,
+                recognized_at,
                 settled_at: Some(settled),
                 loss,
                 late,
@@ -5338,9 +5413,14 @@ pub mod outcome {
             State::Recognized | State::Reversed => lost(history, item, as_of),
             State::Open | State::Abandoned | State::Settled => Share::NONE,
         };
+        let recognized_at = match state {
+            State::Recognized | State::Reversed => recognized_at(history, item, as_of),
+            State::Open | State::Abandoned | State::Settled => None,
+        };
         Outcome {
             state,
             as_of,
+            recognized_at,
             settled_at: None,
             loss,
             late: Vec::new(),
@@ -5610,8 +5690,12 @@ pub mod statement {
     pub struct Figure {
         /// What is divided: micro-USD, or a count.
         pub over: u128,
+        /// What `over` is.
+        pub over_is: Sum,
         /// What it is divided by.
         pub under: u128,
+        /// What `under` is.
+        pub under_is: Sum,
         /// How many calls of the objects it is over have no cost.
         pub unpriced_calls: u64,
         /// How many of the objects it is over have no call at all.
@@ -5668,6 +5752,20 @@ pub mod statement {
             "{}",
             "rsfx requires failed: statement.lines.iter().all(|line| line.loss_micros <= line.amount.micros)"
         );
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_measure(statement, over, under);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.over_is == over.sum && result.under_is == under.sum,
+                "{}",
+                "rsfx ensures failed: result.over_is == over.sum && result.under_is == under.sum"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_measure(statement: &Statement, over: &Quantity, under: &Quantity) -> Figure {
         let is_in = |state: &State| over.states.contains(state) || under.states.contains(state);
         let unpriced_calls = statement
             .lines
@@ -5684,7 +5782,9 @@ pub mod statement {
             .count() as u64;
         Figure {
             over: quantity(statement, over),
+            over_is: over.sum,
             under: quantity(statement, under),
+            under_is: under.sum,
             unpriced_calls,
             objects_without_calls,
         }
@@ -7144,6 +7244,8 @@ pub mod accounts {
     pub struct Used {
         /// The item.
         pub id: ItemId,
+        /// The name it has in that version.
+        pub name: String,
         /// Its version, from 1.
         pub version: usize,
     }
@@ -7250,6 +7352,9 @@ pub mod accounts {
         } = *reading;
         let used = |id: &ItemId| Used {
             id: id.clone(),
+            name: items
+                .current(id)
+                .map_or_else(String::new, |item| item.name.clone()),
             version: items.versions(id).len(),
         };
         let Some(Definition::Outcome(outcome)) = items.current(by).map(|item| &item.definition)
@@ -7317,6 +7422,151 @@ pub mod accounts {
             statement,
             measures,
         })
+    }
+}
+
+pub mod sample {
+    //! The accounts object by object, as a statistic takes them: one sample for each
+    //! object that counted as an outcome.
+    //!
+    //! ```text
+    //! Accounts ──samples──> object, when, cost, loss, verdicts ──> runchart
+    //! ```
+    //!
+    //! No rate, interval or comparison is worked out here.
+
+    use std::collections::BTreeMap;
+
+    use crate::accounts::{Accounts, Measured};
+
+    use crate::item::{ItemId, State};
+
+    use crate::object::{At, ObjectId};
+
+    /// Why the cost of a sample is not known. It is not `0`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Unknown {
+        /// No call is on it.
+        NoCall,
+        /// Some call on it has no amount.
+        Unpriced,
+    }
+
+    /// What an object cost, in micro-USD.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Costs {
+        /// What was used.
+        pub cost: u128,
+        /// The part of it that was lost by the time it was final, or until now.
+        pub lost: u128,
+        /// The part of it that was lost after it was final. It takes nothing from the
+        /// outcome.
+        pub lost_late: u128,
+    }
+
+    /// An object that counted as an outcome.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Sample {
+        /// The object.
+        pub object: ObjectId,
+        /// When it counted first.
+        pub at: At,
+        /// What came of it.
+        pub state: State,
+        /// What it cost, or why that is not known.
+        pub costs: Result<Costs, Unknown>,
+        /// Good or bad, by each measure item that judges it.
+        pub verdicts: BTreeMap<ItemId, bool>,
+    }
+
+    /// The samples of the accounts, in the order in which they counted.
+    pub fn samples(accounts: &Accounts) -> Vec<Sample> {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_samples(accounts);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.len()
+                    == accounts
+                        .outcomes
+                        .values()
+                        .filter(|outcome| outcome.recognized_at.is_some())
+                        .count(),
+                "{}",
+                "rsfx ensures failed: result.len()\n        == accounts.outcomes.values().filter(|outcome| outcome.recognized_at.is_some()).count()"
+            );
+            assert!(
+                result.windows(2).all(|two| two[0].at <= two[1].at),
+                "{}",
+                "rsfx ensures failed: result.windows(2).all(|two| two[0].at <= two[1].at)"
+            );
+            assert!(
+                result.iter().all(|sample| {
+                    sample.costs.is_err()
+                        || sample
+                            .costs
+                            .is_ok_and(|costs| costs.lost + costs.lost_late <= costs.cost)
+                }),
+                "{}",
+                "rsfx ensures failed: result.iter().all(|sample| {\n        sample.costs.is_err() || sample.costs.is_ok_and(|costs| costs.lost + costs.lost_late <= costs.cost)\n    })"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_samples(accounts: &Accounts) -> Vec<Sample> {
+        let mut samples: Vec<Sample> = accounts
+            .outcomes
+            .iter()
+            .filter_map(|(object, outcome)| {
+                Some(Sample {
+                    object: object.clone(),
+                    at: outcome.recognized_at?,
+                    state: outcome.state,
+                    costs: costs_of(accounts, object),
+                    verdicts: verdicts_of(accounts, object),
+                })
+            })
+            .collect();
+        samples.sort_by_key(|sample| sample.at);
+        samples
+    }
+
+    fn costs_of(accounts: &Accounts, object: &ObjectId) -> Result<Costs, Unknown> {
+        let lines = || {
+            accounts
+                .statement
+                .lines
+                .iter()
+                .filter(|line| line.object == *object)
+        };
+        if lines().next().is_none() {
+            return Err(Unknown::NoCall);
+        }
+        if lines().any(|line| line.amount.unpriced > 0) {
+            return Err(Unknown::Unpriced);
+        }
+        let late = accounts
+            .statement
+            .late
+            .iter()
+            .filter(|line| line.object == *object);
+        Ok(Costs {
+            cost: lines().map(|line| line.amount.micros).sum(),
+            lost: lines().map(|line| line.loss_micros).sum(),
+            lost_late: late.map(|line| line.loss_micros).sum(),
+        })
+    }
+
+    fn verdicts_of(accounts: &Accounts, object: &ObjectId) -> BTreeMap<ItemId, bool> {
+        accounts
+            .measures
+            .iter()
+            .filter_map(|(used, measured)| match measured {
+                Measured::Verdicts(verdicts) => Some((used.id.clone(), *verdicts.get(object)?)),
+                Measured::Ratio(_) => None,
+            })
+            .collect()
     }
 }
 

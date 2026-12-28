@@ -32,6 +32,8 @@ pub enum Measured {
 pub struct Used {
     /// The item.
     pub id: ItemId,
+    /// The name it has in that version.
+    pub name: String,
     /// Its version, from 1.
     pub version: usize,
 }
@@ -101,7 +103,11 @@ pub fn draw_up(
     })
 {
     let Reading { by, valued, charges, now } = *reading;
-    let used = |id: &ItemId| Used { id: id.clone(), version: items.versions(id).len() };
+    let used = |id: &ItemId| Used {
+        id: id.clone(),
+        name: items.current(id).map_or_else(String::new, |item| item.name.clone()),
+        version: items.versions(id).len(),
+    };
     let Some(Definition::Outcome(outcome)) = items.current(by).map(|item| &item.definition) else {
         return Err(NoAccounts::NoOutcomeItem(by.clone()));
     };

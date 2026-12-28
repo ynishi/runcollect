@@ -1,0 +1,108 @@
+//! The accounts object by object, as a statistic takes them: one sample for each
+//! object that counted as an outcome.
+//!
+//! ```text
+//! Accounts ──samples──> object, when, cost, loss, verdicts ──> runchart
+//! ```
+//!
+//! No rate, interval or comparison is worked out here.
+
+use std::collections::BTreeMap;
+
+use crate::accounts::{Accounts, Measured};
+use crate::item::{ItemId, State};
+use crate::object::{At, ObjectId};
+
+/// Why the cost of a sample is not known. It is not `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unknown {
+    /// No call is on it.
+    NoCall,
+    /// Some call on it has no amount.
+    Unpriced,
+}
+
+/// What an object cost, in micro-USD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Costs {
+    /// What was used.
+    pub cost: u128,
+    /// The part of it that was lost by the time it was final, or until now.
+    pub lost: u128,
+    /// The part of it that was lost after it was final. It takes nothing from the
+    /// outcome.
+    pub lost_late: u128,
+}
+
+/// An object that counted as an outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sample {
+    /// The object.
+    pub object: ObjectId,
+    /// When it counted first.
+    pub at: At,
+    /// What came of it.
+    pub state: State,
+    /// What it cost, or why that is not known.
+    pub costs: Result<Costs, Unknown>,
+    /// Good or bad, by each measure item that judges it.
+    pub verdicts: BTreeMap<ItemId, bool>,
+}
+
+/// The samples of the accounts, in the order in which they counted.
+pub fn samples(accounts: &Accounts) -> Vec<Sample>
+    with {}
+    ensures result.len()
+        == accounts.outcomes.values().filter(|outcome| outcome.recognized_at.is_some()).count()
+    ensures result.windows(2).all(|two| two[0].at <= two[1].at)
+    ensures result.iter().all(|sample| {
+        sample.costs.is_err() || sample.costs.is_ok_and(|costs| costs.lost + costs.lost_late <= costs.cost)
+    })
+{
+    let mut samples: Vec<Sample> = accounts
+        .outcomes
+        .iter()
+        .filter_map(|(object, outcome)| {
+            Some(Sample {
+                object: object.clone(),
+                at: outcome.recognized_at?,
+                state: outcome.state,
+                costs: costs_of(accounts, object),
+                verdicts: verdicts_of(accounts, object),
+            })
+        })
+        .collect();
+    samples.sort_by_key(|sample| sample.at);
+    samples
+}
+
+fn costs_of(accounts: &Accounts, object: &ObjectId) -> Result<Costs, Unknown>
+    with {}
+{
+    let lines = || accounts.statement.lines.iter().filter(|line| line.object == *object);
+    if lines().next().is_none() {
+        return Err(Unknown::NoCall);
+    }
+    if lines().any(|line| line.amount.unpriced > 0) {
+        return Err(Unknown::Unpriced);
+    }
+    let late = accounts.statement.late.iter().filter(|line| line.object == *object);
+    Ok(Costs {
+        cost: lines().map(|line| line.amount.micros).sum(),
+        lost: lines().map(|line| line.loss_micros).sum(),
+        lost_late: late.map(|line| line.loss_micros).sum(),
+    })
+}
+
+fn verdicts_of(accounts: &Accounts, object: &ObjectId) -> BTreeMap<ItemId, bool>
+    with {}
+{
+    accounts
+        .measures
+        .iter()
+        .filter_map(|(used, measured)| match measured {
+            Measured::Verdicts(verdicts) => Some((used.id.clone(), *verdicts.get(object)?)),
+            Measured::Ratio(_) => None,
+        })
+        .collect()
+}

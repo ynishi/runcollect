@@ -160,8 +160,12 @@ pub fn state(
 pub struct Figure {
     /// What is divided: micro-USD, or a count.
     pub over: u128,
+    /// What `over` is.
+    pub over_is: Sum,
     /// What it is divided by.
     pub under: u128,
+    /// What `under` is.
+    pub under_is: Sum,
     /// How many calls of the objects it is over have no cost.
     pub unpriced_calls: u64,
     /// How many of the objects it is over have no call at all.
@@ -186,6 +190,7 @@ fn quantity(statement: &Statement, what: &Quantity) -> u128
 /// Take a ratio of a statement.
 pub fn measure(statement: &Statement, over: &Quantity, under: &Quantity) -> Figure
     with {}
+    ensures result.over_is == over.sum && result.under_is == under.sum
     requires statement.balances()
     requires statement.lines.iter().all(|line| line.loss_micros <= line.amount.micros)
 {
@@ -205,7 +210,9 @@ pub fn measure(statement: &Statement, over: &Quantity, under: &Quantity) -> Figu
         .count() as u64;
     Figure {
         over: quantity(statement, over),
+        over_is: over.sum,
         under: quantity(statement, under),
+        under_is: under.sum,
         unpriced_calls,
         objects_without_calls,
     }

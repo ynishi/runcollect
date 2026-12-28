@@ -22,6 +22,7 @@
 //!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
 //!   - [`accounts`]: all of it together.
+//!   - [`sample`]: the accounts object by object, for a statistic.
 //! - [`app`]: the use cases and the ports (traits) they need from the outside
 //!   world. Also free of direct I/O. The adapters that implement the ports are
 //!   in `infra` of the `runcollect` crate.
@@ -103,6 +104,11 @@ pub mod gather;
 #[deps(object, item, entry, outcome, statement, fact, gather, valuation)]
 #[require_contracts]
 pub mod accounts;
+
+#[allow_effects()]
+#[deps(object, item, statement, outcome, accounts)]
+#[require_contracts]
+pub mod sample;
 
 #[allow_effects(
     TokenSource, GitSource, mut EventStore, mut SnapshotSink, Clock, FactSource, mut FactStore
