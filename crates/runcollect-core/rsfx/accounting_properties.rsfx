@@ -15,6 +15,7 @@ use crate::item::{
 };
 use crate::object::{At, Event, EventKind, History, ObjectId, Unit};
 use crate::outcome::{Outcome, read};
+use crate::period::{Flow, Step, UtcOffset, by_period};
 use crate::statement::state;
 use crate::summary::summarize;
 use crate::valuation::{Charge, Priced, value};
@@ -197,6 +198,42 @@ pub fn prop_every_table_adds_up_to_the_same(
         && of_causes == late
         && sums.on_objects.objects == 3
         && sums.states.values().map(|group| group.objects).sum::<u64>() == 3
+}
+
+/// The days, the weeks and the months are the same statement: a week and a month are
+/// their days added up, wherever the clock is.
+#[property(cases = 1000, seed = 8)]
+pub fn prop_a_period_is_its_days_added_up(
+    calls: Vec<CallCase>,
+    events: Vec<EventCase>,
+    written: u8,
+    days: u8,
+    hours: i8,
+) -> bool
+    with {}
+    ensures result
+{
+    let entries = placed(&calls, &MoveBook::default());
+    let of = |events: &[EventCase]| {
+        read(&history(events, written, 23), &delivery(days), At(24 * DAY))
+    };
+    let outcomes: BTreeMap<ObjectId, Outcome> =
+        BTreeMap::from([(object(0), of(&events)), (object(1), of(&[])), (object(2), of(&events))]);
+    let Ok(made) = state(&entries, &outcomes) else { return false };
+    let sums = summarize(&made);
+    let sign = if hours < 0 { '-' } else { '+' };
+    let text = format!("{sign}{:02}:30", hours.unsigned_abs() % 14);
+    let Some(offset) = UtcOffset::parse(&text) else { return false };
+    let flows = |step| by_period(&entries, &outcomes, &made, &sums.objects, offset, step);
+    let daily = flows(Step::Day);
+    [Step::Week, Step::Month].into_iter().all(|step| {
+        let mut added: BTreeMap<_, Flow> = BTreeMap::new();
+        for (day, flow) in &daily {
+            let sum = added.entry(step.first(*day)).or_default();
+            *sum = sum.plus(*flow);
+        }
+        added == flows(step)
+    })
 }
 
 /// The lines of an object lose exactly the share of its cost, however many

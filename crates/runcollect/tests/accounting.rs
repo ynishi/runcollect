@@ -16,6 +16,7 @@ use runcollect::infra::{
 };
 use runcollect::item::{ItemId, LineId, State, Tie};
 use runcollect::object::At;
+use runcollect::period::{Step, UtcOffset};
 use runcollect::valuation::Charge;
 
 const DAY: u64 = 86_400;
@@ -287,8 +288,11 @@ fn kept_facts_give_the_accounts_of_the_calls() {
 "##
         )
     );
-    let json: serde_json::Value =
-        serde_json::from_str(&format_accounts_json(&accounts).expect("JSON")).expect("JSON");
+    let json: serde_json::Value = serde_json::from_str(
+        &format_accounts_json(&accounts, UtcOffset::parse("+09:00").expect("an offset"))
+            .expect("JSON"),
+    )
+    .expect("JSON");
     let object = &json["objects"][0];
     assert_eq!(object["object"], "acme/demo#5");
     assert_eq!(object["amount"]["micros"], 10_000_000);
@@ -313,6 +317,48 @@ fn kept_facts_give_the_accounts_of_the_calls() {
     );
     assert_eq!(summary["allocated"]["of_micros"], 12_000_000);
     assert_eq!(summary["outside"]["micros"], 2_000_000);
+
+    // It was all used in the week it was merged in, and was final in a later one.
+    let periods = &json["periods"];
+    assert_eq!(periods["utc_offset"], "+09:00");
+    for step in ["days", "weeks", "months"] {
+        let rows = periods[step].as_array().expect("a list");
+        let sum = |of: &dyn Fn(&serde_json::Value) -> &serde_json::Value| {
+            let numbers = rows.iter().map(|row| of(row).as_u64().expect("a number"));
+            numbers.sum::<u64>()
+        };
+        assert_eq!(sum(&|row| &row["used"]["micros"]), 12_000_000, "{step}");
+        assert_eq!(sum(&|row| &row["on_objects"]["micros"]), 10_000_000);
+        assert_eq!(sum(&|row| &row["recognized"]["objects"]), 1);
+        assert_eq!(sum(&|row| &row["settled"]["objects"]), 1);
+        assert_eq!(sum(&|row| &row["settled"]["kept_micros"]), 10_000_000);
+    }
+    let from = |step: &str| -> Vec<&str> {
+        let rows = periods[step].as_array().expect("a list");
+        let rows = rows.iter().map(|row| row["from"].as_str().expect("a day"));
+        rows.collect()
+    };
+    assert_eq!(from("weeks"), ["1969-12-29", "1970-01-05"]);
+    assert_eq!(from("months"), ["1970-01-01"]);
+}
+
+#[test]
+fn a_day_begins_where_the_clock_says() {
+    let first = |offset: &str, at: u64, step: Step| {
+        let offset = UtcOffset::parse(offset).expect(offset);
+        step.first(offset.day_of(At(at))).date()
+    };
+    // 2024-02-29T20:00:00Z, a Thursday.
+    let at = 1_709_236_800;
+    assert_eq!(first("+00:00", at, Step::Day), (2024, 2, 29));
+    assert_eq!(first("+09:00", at, Step::Day), (2024, 3, 1));
+    assert_eq!(first("-03:30", at, Step::Day), (2024, 2, 29));
+    assert_eq!(first("+09:00", at, Step::Week), (2024, 2, 26));
+    assert_eq!(first("+00:00", at, Step::Month), (2024, 2, 1));
+    assert_eq!(first("+09:00", at, Step::Month), (2024, 3, 1));
+    for wrong in ["", "09:00", "+9:00", "+09:60", "+14:01", "+0900", "+-1:00"] {
+        assert_eq!(UtcOffset::parse(wrong), None, "{wrong}");
+    }
 }
 
 #[test]

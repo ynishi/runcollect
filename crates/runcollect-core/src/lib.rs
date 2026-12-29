@@ -21,6 +21,7 @@
 //!   - [`outcome`]: what the history of an object comes to.
 //!   - [`statement`]: the costs beside the outcomes, and the measures.
 //!   - [`summary`]: the statement added up, as the tables a reader shows.
+//!   - [`period`]: the same by day, week and month.
 //!   - [`fact`]: what was taken in from the outside, only added to.
 //!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
@@ -6183,6 +6184,474 @@ pub mod summary {
     }
 }
 
+pub mod period {
+    //! The statement over time: what was used, what came of it and what was lost
+    //! late, day by day, week by week and month by month.
+    //!
+    //! ```text
+    //! entries ──── when a call was made ─────┐
+    //! outcomes ─── when it counted, was final┼──by_period──> first day of a period -> Flow
+    //! late ─────── when the loss came ───────┘
+    //! ```
+    //!
+    //! What was used in a period and what came out in it are two things: a pull request
+    //! that is merged this week can have been paid for last week. So a [`Flow`] has both
+    //! and takes neither from the other.
+    //!
+    //! The unit is the day. A week and a month are given beside it, since they are asked
+    //! for most. Any other period is days added up, which a reader can do: every number
+    //! of a [`Flow`] adds up over days.
+    //!
+    //! # What always holds
+    //!
+    //! - The days, the weeks and the months each add up to the whole statement.
+    //! - A week and a month are their days added up.
+
+    use std::collections::BTreeMap;
+
+    use crate::entry::{Amount, Entry, Place};
+
+    use crate::object::{At, ObjectId};
+
+    use crate::outcome::Outcome;
+
+    use crate::statement::Statement;
+
+    use crate::summary::Group;
+
+    const DAY: i128 = 86_400;
+
+    /// How far the clock that days are cut by is ahead of UTC. It is the same all year:
+    /// a place that changes its clock is not known here.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct UtcOffset {
+        minutes: i16,
+    }
+
+    impl UtcOffset {
+        /// The offset that `text` says, such as `+09:00` or `-03:30`; at most 14 hours.
+        pub fn parse(text: &str) -> Option<UtcOffset> {
+            #[allow(clippy::let_unit_value)]
+            let result = Self::__rsfx_body_parse(text);
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.is_none_or(|offset| offset.minutes.abs() <= 14 * 60),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|offset| offset.minutes.abs() <= 14 * 60)"
+                );
+                assert!(
+                    result.is_none_or(|offset| offset.minutes == 0 || offset.shown() == text),
+                    "{}",
+                    "rsfx ensures failed: result.is_none_or(|offset| offset.minutes == 0 || offset.shown() == text)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_parse(text: &str) -> Option<UtcOffset> {
+            let (is_behind, digits) = match text.strip_prefix('+') {
+                Some(digits) => (false, digits),
+                None => (true, text.strip_prefix('-')?),
+            };
+            let (hours, minutes) = digits.split_once(':')?;
+            let number = |text: &str| {
+                let is_two = text.len() == 2 && text.chars().all(|c| c.is_ascii_digit());
+                if is_two {
+                    text.parse::<i16>().ok()
+                } else {
+                    None
+                }
+            };
+            let (hours, minutes) = (number(hours)?, number(minutes)?);
+            let all = hours * 60 + minutes;
+            if minutes > 59 || all > 14 * 60 {
+                return None;
+            }
+            Some(UtcOffset {
+                minutes: if is_behind { -all } else { all },
+            })
+        }
+
+        /// As it is written, such as `+09:00`.
+        pub fn shown(self) -> String {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_shown();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.len() >= 6,
+                    "{}",
+                    "rsfx ensures failed: result.len() >= 6"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_shown(self) -> String {
+            let sign = if self.minutes < 0 { '-' } else { '+' };
+            let all = self.minutes.unsigned_abs();
+            format!("{sign}{:02}:{:02}", all / 60, all % 60)
+        }
+
+        /// The day that `at` is on by this clock.
+        pub fn day_of(self, at: At) -> Day {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_day_of(at);
+            #[cfg(debug_assertions)]
+            {
+                assert!(result.0 >= -1, "{}", "rsfx ensures failed: result.0 >= -1");
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_day_of(self, at: At) -> Day {
+            let there = i128::from(at.0) + i128::from(self.minutes) * 60;
+            Day(there.div_euclid(DAY) as i64)
+        }
+    }
+
+    /// A day, by how many are between it and 1970-01-01.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct Day(pub i64);
+
+    impl Day {
+        /// Its year, month and day of the month.
+        pub fn date(self) -> (i64, u8, u8) {
+            assert!(
+                self.0.abs() < 1_000_000_000,
+                "{}",
+                "rsfx requires failed: self.0.abs() < 1_000_000_000"
+            );
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_date();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    (1..=12).contains(&result.1) && (1..=31).contains(&result.2),
+                    "{}",
+                    "rsfx ensures failed: (1..=12).contains(&result.1) && (1..=31).contains(&result.2)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_date(self) -> (i64, u8, u8) {
+            // Years begin in March here, so that the day that is there every four years
+            // is the last one. An era is 400 of them.
+            let days = self.0 + 719_468;
+            let era = days.div_euclid(146_097);
+            let of_era = days.rem_euclid(146_097);
+            let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+            let of_year = of_era - (365 * year + year / 4 - year / 100);
+            let month = (5 * of_year + 2) / 153;
+            let day = of_year - (153 * month + 2) / 5 + 1;
+            let month = if month < 10 { month + 3 } else { month - 9 };
+            let year = year + era * 400 + i64::from(month <= 2);
+            (year, month as u8, day as u8)
+        }
+    }
+
+    /// How long a period is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Step {
+        /// A day.
+        Day,
+        /// From Monday to Sunday.
+        Week,
+        /// A month of the calendar.
+        Month,
+    }
+
+    impl Step {
+        /// The first day of the period that `day` is in.
+        pub fn first(self, day: Day) -> Day {
+            assert!(
+                day.0.abs() < 999_999_900,
+                "{}",
+                "rsfx requires failed: day.0.abs() < 999_999_900"
+            );
+            #[cfg(debug_assertions)]
+            let __rsfx_self = self.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = day.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_first(day);
+            #[cfg(debug_assertions)]
+            {
+                let day = __rsfx_kept1;
+                assert!(
+                    result <= day && day.0 - result.0 < 31,
+                    "{}",
+                    "rsfx ensures failed: result <= day && day.0 - result.0 < 31"
+                );
+                assert!(
+                    __rsfx_self != Step::Week || (result.0 + 3).rem_euclid(7) == 0,
+                    "{}",
+                    "rsfx ensures failed: self != Step::Week || (result.0 + 3).rem_euclid(7) == 0"
+                );
+                assert!(
+                    __rsfx_self != Step::Month
+                        || (result.date().2 == 1 && result.date().1 == day.date().1),
+                    "{}",
+                    "rsfx ensures failed: self != Step::Month || (result.date().2 == 1 && result.date().1 == day.date().1)"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_first(self, day: Day) -> Day {
+            match self {
+                Step::Day => day,
+                // 1970-01-01 was a Thursday.
+                Step::Week => Day(day.0 - (day.0 + 3).rem_euclid(7)),
+                Step::Month => Day(day.0 - i64::from(day.date().2) + 1),
+            }
+        }
+    }
+
+    /// Outcomes that came in a period, with what they cost whenever that was used.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Came {
+        /// How many objects.
+        pub objects: u64,
+        /// All that was used on them.
+        pub amount: Amount,
+        /// The part of the cost that was lost by the time they were final, or until
+        /// now, in micro-USD.
+        pub loss_micros: u128,
+    }
+
+    impl Came {
+        fn plus(self, other: Came) -> Came {
+            Came {
+                objects: self.objects + other.objects,
+                amount: self.amount.plus(other.amount),
+                loss_micros: self.loss_micros + other.loss_micros,
+            }
+        }
+    }
+
+    /// What went on in a period.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Flow {
+        /// What was used in it on one object, whatever came of that.
+        pub on_objects: Amount,
+        /// What was used in it for several objects.
+        pub shared: Amount,
+        /// What was used in it for no object.
+        pub outside: Amount,
+        /// The objects that first counted in it, those that were reversed later too.
+        pub recognized: Came,
+        /// The objects that became final in it.
+        pub settled: Came,
+        /// What was lost in it of outcomes that were final, in micro-USD.
+        pub late_micros: u128,
+    }
+
+    impl Flow {
+        /// Everything that was used in it.
+        pub fn used(&self) -> Amount {
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_used();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result.calls >= self.on_objects.calls,
+                    "{}",
+                    "rsfx ensures failed: result.calls >= self.on_objects.calls"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_used(&self) -> Amount {
+            self.on_objects.plus(self.shared).plus(self.outside)
+        }
+
+        /// Two periods together.
+        pub fn plus(self, other: Flow) -> Flow {
+            #[cfg(debug_assertions)]
+            let __rsfx_self = self.clone();
+            #[cfg(debug_assertions)]
+            let __rsfx_kept1 = other.clone();
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_plus(other);
+            #[cfg(debug_assertions)]
+            {
+                let other = __rsfx_kept1;
+                assert!(
+                    result.settled.objects == __rsfx_self.settled.objects + other.settled.objects,
+                    "{}",
+                    "rsfx ensures failed: result.settled.objects == self.settled.objects + other.settled.objects"
+                );
+                assert!(
+                    result.late_micros == __rsfx_self.late_micros + other.late_micros,
+                    "{}",
+                    "rsfx ensures failed: result.late_micros == self.late_micros + other.late_micros"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_plus(self, other: Flow) -> Flow {
+            Flow {
+                on_objects: self.on_objects.plus(other.on_objects),
+                shared: self.shared.plus(other.shared),
+                outside: self.outside.plus(other.outside),
+                recognized: self.recognized.plus(other.recognized),
+                settled: self.settled.plus(other.settled),
+                late_micros: self.late_micros + other.late_micros,
+            }
+        }
+    }
+
+    /// All of the periods together.
+    pub fn whole(flows: &BTreeMap<Day, Flow>) -> Flow {
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_whole(flows);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                result.settled.objects
+                    == flows.values().map(|flow| flow.settled.objects).sum::<u64>(),
+                "{}",
+                "rsfx ensures failed: result.settled.objects\n        == flows.values().map(|flow| flow.settled.objects).sum::<u64>()"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_whole(flows: &BTreeMap<Day, Flow>) -> Flow {
+        flows
+            .values()
+            .fold(Flow::default(), |sum, flow| sum.plus(*flow))
+    }
+
+    /// What went on, by the first day of each period. One in which nothing did is not
+    /// there. `objects` has the sums of each object ([`crate::summary::Summary::objects`]).
+    pub fn by_period(
+        entries: &[Entry],
+        outcomes: &BTreeMap<ObjectId, Outcome>,
+        statement: &Statement,
+        objects: &BTreeMap<ObjectId, Group>,
+        offset: UtcOffset,
+        step: Step,
+    ) -> BTreeMap<Day, Flow> {
+        assert!(
+            statement.total == crate::entry::total(entries),
+            "{}",
+            "rsfx requires failed: statement.total == crate::entry::total(entries)"
+        );
+        assert!(
+            entries.iter().all(|entry| entry.at.0 < 1 << 40),
+            "{}",
+            "rsfx requires failed: entries.iter().all(|entry| entry.at.0 < 1 << 40)"
+        );
+        assert!(
+            statement.late.iter().all(|late| late.at.0 < 1 << 40),
+            "{}",
+            "rsfx requires failed: statement.late.iter().all(|late| late.at.0 < 1 << 40)"
+        );
+        assert!(
+            outcomes.values().all(|one| {
+                one.recognized_at.is_none_or(|at| at.0 < 1 << 40)
+                    && one.settled_at.is_none_or(|at| at.0 < 1 << 40)
+            }),
+            "{}",
+            "rsfx requires failed: outcomes.values().all(|one| {\n        one.recognized_at.is_none_or(|at| at.0 < 1 << 40)\n            && one.settled_at.is_none_or(|at| at.0 < 1 << 40)\n    })"
+        );
+        #[cfg(debug_assertions)]
+        let __rsfx_kept3 = step.clone();
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_by_period(entries, outcomes, statement, objects, offset, step);
+        #[cfg(debug_assertions)]
+        {
+            let step = __rsfx_kept3;
+            assert!(
+                result.keys().all(|day| step.first(*day) == *day),
+                "{}",
+                "rsfx ensures failed: result.keys().all(|day| step.first(*day) == *day)"
+            );
+            assert!(
+                whole(&result).used() == statement.total,
+                "{}",
+                "rsfx ensures failed: whole(&result).used() == statement.total"
+            );
+            assert!(
+                whole(&result).late_micros
+                    == statement
+                        .late
+                        .iter()
+                        .map(|late| late.loss_micros)
+                        .sum::<u128>(),
+                "{}",
+                "rsfx ensures failed: whole(&result).late_micros\n        == statement.late.iter().map(|late| late.loss_micros).sum::<u128>()"
+            );
+            assert!(
+                whole(&result).settled.objects
+                    == outcomes
+                        .values()
+                        .filter(|one| one.settled_at.is_some())
+                        .count() as u64,
+                "{}",
+                "rsfx ensures failed: whole(&result).settled.objects\n        == outcomes.values().filter(|one| one.settled_at.is_some()).count() as u64"
+            );
+            assert!(
+                whole(&result).recognized.objects
+                    == outcomes
+                        .values()
+                        .filter(|one| one.recognized_at.is_some())
+                        .count() as u64,
+                "{}",
+                "rsfx ensures failed: whole(&result).recognized.objects\n        == outcomes.values().filter(|one| one.recognized_at.is_some()).count() as u64"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_by_period(
+        entries: &[Entry],
+        outcomes: &BTreeMap<ObjectId, Outcome>,
+        statement: &Statement,
+        objects: &BTreeMap<ObjectId, Group>,
+        offset: UtcOffset,
+        step: Step,
+    ) -> BTreeMap<Day, Flow> {
+        let period = |at: At| step.first(offset.day_of(at));
+        let mut flows: BTreeMap<Day, Flow> = BTreeMap::new();
+        for entry in entries {
+            let flow = flows.entry(period(entry.at)).or_default();
+            let part = match &entry.place {
+                Place::On(_) => &mut flow.on_objects,
+                Place::Shared(_) => &mut flow.shared,
+                Place::Outside(_) => &mut flow.outside,
+            };
+            *part = part.with(entry.cost_micros);
+        }
+        for (id, outcome) in outcomes {
+            let group = objects.get(id).copied().unwrap_or_default();
+            let came = Came {
+                objects: 1,
+                amount: group.amount,
+                loss_micros: group.loss_micros,
+            };
+            if let Some(at) = outcome.recognized_at {
+                let flow = flows.entry(period(at)).or_default();
+                flow.recognized = flow.recognized.plus(came);
+            }
+            if let Some(at) = outcome.settled_at {
+                let flow = flows.entry(period(at)).or_default();
+                flow.settled = flow.settled.plus(came);
+            }
+        }
+        for late in &statement.late {
+            flows.entry(period(late.at)).or_default().late_micros += late.loss_micros;
+        }
+        flows
+    }
+}
+
 pub mod fact {
     //! What was taken in from the outside: facts, each a value with a key, kept in
     //! a [`FactBook`] that is only added to.
@@ -9492,6 +9961,8 @@ pub mod accounting_properties {
 
     use crate::outcome::{Outcome, read};
 
+    use crate::period::{Flow, Step, UtcOffset, by_period};
+
     use crate::statement::state;
 
     use crate::summary::summarize;
@@ -9735,6 +10206,62 @@ pub mod accounting_properties {
             && of_causes == late
             && sums.on_objects.objects == 3
             && sums.states.values().map(|group| group.objects).sum::<u64>() == 3
+    }
+
+    /// The days, the weeks and the months are the same statement: a week and a month are
+    /// their days added up, wherever the clock is.
+    pub fn prop_a_period_is_its_days_added_up(
+        calls: Vec<CallCase>,
+        events: Vec<EventCase>,
+        written: u8,
+        days: u8,
+        hours: i8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result =
+            __rsfx_body_prop_a_period_is_its_days_added_up(calls, events, written, days, hours);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_a_period_is_its_days_added_up(
+        calls: Vec<CallCase>,
+        events: Vec<EventCase>,
+        written: u8,
+        days: u8,
+        hours: i8,
+    ) -> bool {
+        let entries = placed(&calls, &MoveBook::default());
+        let of = |events: &[EventCase]| {
+            read(&history(events, written, 23), &delivery(days), At(24 * DAY))
+        };
+        let outcomes: BTreeMap<ObjectId, Outcome> = BTreeMap::from([
+            (object(0), of(&events)),
+            (object(1), of(&[])),
+            (object(2), of(&events)),
+        ]);
+        let Ok(made) = state(&entries, &outcomes) else {
+            return false;
+        };
+        let sums = summarize(&made);
+        let sign = if hours < 0 { '-' } else { '+' };
+        let text = format!("{sign}{:02}:30", hours.unsigned_abs() % 14);
+        let Some(offset) = UtcOffset::parse(&text) else {
+            return false;
+        };
+        let flows = |step| by_period(&entries, &outcomes, &made, &sums.objects, offset, step);
+        let daily = flows(Step::Day);
+        [Step::Week, Step::Month].into_iter().all(|step| {
+            let mut added: BTreeMap<_, Flow> = BTreeMap::new();
+            for (day, flow) in &daily {
+                let sum = added.entry(step.first(*day)).or_default();
+                *sum = sum.plus(*flow);
+            }
+            added == flows(step)
+        })
     }
 
     /// The lines of an object lose exactly the share of its cost, however many
