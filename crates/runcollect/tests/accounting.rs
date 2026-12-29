@@ -195,6 +195,21 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
         call("after", 9, r#""worktree":"login","branch":null"#),
         call("branch", 9, r#""worktree":null,"branch":"feat/other""#),
         call("main", 9, r#""worktree":null,"branch":"main""#),
+        call(
+            "for",
+            7,
+            r#""worktree":null,"branch":"main","work":{"worktree":"login","rests_on":"worked_on"}"#,
+        ),
+        call(
+            "there",
+            2,
+            r#""worktree":"short","branch":"feat/other","work":{"worktree":"short","rests_on":"worked_on"}"#,
+        ),
+        call(
+            "several",
+            7,
+            r#""worktree":null,"branch":"main","work":{"several":["login","other"],"rests_on":"prompt"}"#,
+        ),
     ];
     let ledger = directory("sites").join("rows.jsonl");
     fs::write(&ledger, rows.join("\n")).expect("a ledger");
@@ -228,6 +243,10 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
             .expect(id);
         match &entry.place {
             Place::On(object) => object.key.clone(),
+            Place::Shared(objects) => {
+                let keys: Vec<&str> = objects.iter().map(|object| object.key.as_str()).collect();
+                format!("shared by {}", keys.join(" and "))
+            }
             other => format!("{other:?}"),
         }
     };
@@ -235,6 +254,10 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
         ["first", "between", "after", "branch", "main"].map(place),
         ["1", "2", "Outside(NoObject)", "3", "Outside(NoObject)"]
     );
+    // Made in the main checkout, for the work the ledger names.
+    assert_eq!(["for", "several"].map(place), ["2", "shared by 2 and 3"]);
+    // Worked on where it was made, in a worktree with a branch of another name.
+    assert_eq!(place("there"), "3");
 }
 
 #[test]

@@ -4054,9 +4054,11 @@ pub mod item {
         Issue,
         /// The next commit made in the session of the call.
         NextCommit,
-        /// The worktree the call was made in.
+        /// The worktree of the work the call was for, or, where that is not said, the one it
+        /// was made in.
         Worktree,
-        /// The branch the call was made on. A session can go on naming an older one.
+        /// The branch of the work the call was for, or, where that is not said, the one it was
+        /// made on. A session can go on naming an older one.
         Branch,
     }
 
