@@ -333,11 +333,35 @@ pub(super) fn tag_value<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// The tags of a row that a person or an agent gave. One that rests on the `work` of the
+/// row alone is the ledger's own.
+pub(super) fn given_tags(obj: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    let is_given = |tag: &&Value| match tag.get("from").and_then(Value::as_array) {
+        Some(from) => from.is_empty() || from.iter().any(|one| one.get("work").is_none()),
+        None => true,
+    };
+    let tags = obj.get("tags").and_then(Value::as_array);
+    tags.into_iter()
+        .flatten()
+        .filter(is_given)
+        .filter_map(|tag| tag.as_str().or_else(|| tag.get("tag")?.as_str()))
+}
+
 /// What the tags say about the work a row was for. Tags are the user's own
 /// words: another tag, or a value that is not a hash or a number, is no mark.
-fn work_marks(tags: &[String]) -> WorkMarks {
+///
+/// The repositories are those of the tags a person or an agent gave, and the one the
+/// ledger gives itself only when there is none of these.
+fn work_marks(obj: &Map<String, Value>, tags: &[String]) -> WorkMarks {
     let mut marks = WorkMarks::default();
-    for tag in tags {
+    let is_said = given_tags(obj).any(|tag| tag_value(tag, "#repo:").is_some());
+    let is_repo = |tag: &&str| tag_value(tag, "#repo:").is_some();
+    let of_others = tags
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| !(is_said && is_repo(tag)));
+    let of_a_person = given_tags(obj).filter(|tag| is_said && is_repo(tag));
+    for tag in of_others.chain(of_a_person) {
         if let Some(hash) = tag_value(tag, "#commit:") {
             marks.commits.extend(CommitHash::parse(hash));
         } else if let Some(repo) = tag_value(tag, "#repo:") {
@@ -723,7 +747,7 @@ impl JsonlTokenSource {
                 .map(ToString::to_string);
             let marks = WorkMarks {
                 key,
-                ..work_marks(&tags)
+                ..work_marks(obj, &tags)
             };
 
             let call_id = match parse_call_id(obj).map_err(on_line)? {

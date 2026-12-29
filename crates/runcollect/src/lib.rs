@@ -181,10 +181,11 @@
 //!   nothing here works out a price.
 //! - The ties `worktree` and `branch` go by the names of the work a call was for:
 //!   those a person or an agent gave as a tag, else what `tokenprobe` says in `work`,
-//!   else where the call was made. Of several candidates, those that lead to a
+//!   else where the call was made. The repository is that of a tag `#repo:<owner/name>`
+//!   a person or an agent gave, else the one `work` names beside the name. Of several candidates, those that lead to a
 //!   pull request share the call. A worktree is that of the branch that ends with its
-//!   name after the last `/`. A name leads to a pull request until that has ended, and from when the last one
-//!   ended that had it before. Give `worktree` first: a session can go on naming
+//!   name after the last `/`. A name leads to a pull request until that has ended, and
+//!   from when the last one ended that had it before. Give `worktree` first: a session can go on naming
 //!   the branch it was on before.
 //! - The tie `next_commit` holds only for sessions whose commits are all
 //!   recorded: where some are missing, calls go to a later one that is not theirs.
@@ -321,8 +322,9 @@
 //!   1,000. Until it ends, the later checks of its branch are not taken in either.
 //! - When the ledger names several candidates for the work of a call and one alone
 //!   leads to a pull request, the whole call is on that one.
-//! - The name of a worktree does not say its repository. A call that has the tag of one
-//!   and worked on a worktree of another is placed by the name in the first.
+//! - The name of a worktree or a branch counts only beside its repository. One that the
+//!   ledger does not say (`import --repos` of `tokenprobe`) and no tag gives places no call.
+//!   When a tag gives another repository than the ledger, the name is no mark.
 //! - After a merge by a rebase, a commit is not tied to its pull request when its
 //!   subject was changed or its author's time is another. What it did is then of no
 //!   pull request, and calls that name the new hash are on none.
