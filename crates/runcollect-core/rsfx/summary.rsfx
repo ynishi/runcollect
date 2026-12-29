@@ -1,0 +1,193 @@
+//! The statement added up: by what came of the work, by repository, by what it
+//! was used for, object by object, and by what caused a late loss.
+//!
+//! ```text
+//! Statement ──summarize──> Summary ──┬──> states ─────┐
+//!                                    ├──> repos ──────┼── each adds up to on_objects
+//!                                    ├──> objects ────┘
+//!                                    ├──> accounts    the same cost, by its use
+//!                                    └──> causes      the late losses, by who caused them
+//! ```
+//!
+//! These are the tables a reader of the accounts asks for first. A reader shows
+//! them and adds up nothing, so that every reader shows the same.
+//!
+//! # What always holds
+//!
+//! - Total = on objects + shared + outside.
+//! - An object is once in `states`, once in `repos` and once in `objects`.
+//! - An object can be in several rows of `accounts`, so their `objects` do not add
+//!   up. Their amounts and losses do.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::entry::{Account, Amount};
+use crate::item::State;
+use crate::object::{At, ObjectId};
+use crate::statement::Statement;
+
+/// Objects added up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Group {
+    /// How many objects.
+    pub objects: u64,
+    /// How many of them have no call at all.
+    pub objects_without_calls: u64,
+    /// What was used on them.
+    pub amount: Amount,
+    /// The part of the cost that was lost by the time they were final, or until
+    /// now, in micro-USD.
+    pub loss_micros: u128,
+    /// The part of the cost that was lost after they were final, in micro-USD. It
+    /// takes nothing from the outcome.
+    pub late_micros: u128,
+}
+
+impl Group {
+    /// The part of the cost that was not lost by the time they were final.
+    pub fn kept_micros(&self) -> u128
+        requires self.loss_micros <= self.amount.micros
+        ensures result + self.loss_micros == self.amount.micros
+    {
+        self.amount.micros - self.loss_micros
+    }
+
+    fn plus(self, other: Group) -> Group {
+        Group {
+            objects: self.objects + other.objects,
+            objects_without_calls: self.objects_without_calls + other.objects_without_calls,
+            amount: self.amount.plus(other.amount),
+            loss_micros: self.loss_micros + other.loss_micros,
+            late_micros: self.late_micros + other.late_micros,
+        }
+    }
+}
+
+/// What was used on objects for one account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Use {
+    /// On how many objects.
+    pub objects: u64,
+    /// What was used.
+    pub amount: Amount,
+    /// The part of the cost that was lost, in micro-USD.
+    pub loss_micros: u128,
+}
+
+/// What one object took from others after they were final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cause {
+    /// From how many objects.
+    pub objects: u64,
+    /// What they lost by it, in micro-USD.
+    pub loss_micros: u128,
+    /// When it first did.
+    pub first: At,
+    /// When it last did.
+    pub last: At,
+}
+
+/// The statement added up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    /// All of the objects.
+    pub on_objects: Group,
+    /// What was used for no object, whatever the reason.
+    pub outside: Amount,
+    /// What is on one object or on several, in micro-USD: the part of the total
+    /// that is known to be for an object.
+    pub allocated_micros: u128,
+    /// By what came of them. A state that no object is in is not there.
+    pub states: BTreeMap<State, Group>,
+    /// By repository.
+    pub repos: BTreeMap<String, Group>,
+    /// Every object, those without a call included.
+    pub objects: BTreeMap<ObjectId, Group>,
+    /// By what it was used for. `None` is where that was not said.
+    pub accounts: BTreeMap<Option<Account>, Use>,
+    /// The losses that came after an outcome was final, by the object whose work
+    /// caused them. `None` is where that is not known.
+    pub causes: BTreeMap<Option<ObjectId>, Cause>,
+}
+
+fn all<'a>(groups: impl Iterator<Item = &'a Group>) -> Group
+    with {}
+{
+    groups.fold(Group::default(), |sum, group| sum.plus(*group))
+}
+
+/// Add the statement up.
+pub fn summarize(statement: &Statement) -> Summary
+    with {}
+    requires statement.balances()
+    requires statement.lines.iter().all(|line| line.loss_micros <= line.amount.micros)
+    requires statement.lines.iter().all(|line| statement.states.contains_key(&line.object))
+    requires statement.late.iter().all(|late| statement.states.contains_key(&late.object))
+    ensures all(result.states.values()) == result.on_objects
+    ensures all(result.repos.values()) == result.on_objects
+    ensures all(result.objects.values()) == result.on_objects
+    ensures result.on_objects.objects == statement.states.len() as u64
+    ensures result.on_objects.amount.plus(statement.shared).plus(result.outside) == statement.total
+    ensures result.accounts.values().map(|one| one.amount.micros).sum::<u128>()
+        == result.on_objects.amount.micros
+    ensures result.accounts.values().map(|one| one.loss_micros).sum::<u128>()
+        == result.on_objects.loss_micros
+    ensures result.causes.values().map(|one| one.loss_micros).sum::<u128>()
+        == result.on_objects.late_micros
+    ensures result.allocated_micros + result.outside.micros == statement.total.micros
+{
+    let fresh = Group { objects: 1, objects_without_calls: 1, ..Group::default() };
+    let mut objects: BTreeMap<ObjectId, Group> =
+        statement.states.keys().map(|id| (id.clone(), fresh)).collect();
+    let mut accounts: BTreeMap<Option<Account>, Use> = BTreeMap::new();
+    let mut used_on: BTreeSet<(&Option<Account>, &ObjectId)> = BTreeSet::new();
+    for line in &statement.lines {
+        let object = objects.entry(line.object.clone()).or_insert(fresh);
+        object.objects_without_calls = 0;
+        object.amount = object.amount.plus(line.amount);
+        object.loss_micros += line.loss_micros;
+        let one = accounts.entry(line.account.clone()).or_default();
+        one.objects += u64::from(used_on.insert((&line.account, &line.object)));
+        one.amount = one.amount.plus(line.amount);
+        one.loss_micros += line.loss_micros;
+    }
+
+    let mut causes: BTreeMap<Option<ObjectId>, Cause> = BTreeMap::new();
+    let mut taken_from: BTreeSet<(&Option<ObjectId>, &ObjectId)> = BTreeSet::new();
+    for late in &statement.late {
+        objects.entry(late.object.clone()).or_insert(fresh).late_micros += late.loss_micros;
+        let cause = causes.entry(late.by.clone()).or_insert(Cause {
+            objects: 0,
+            loss_micros: 0,
+            first: late.at,
+            last: late.at,
+        });
+        cause.objects += u64::from(taken_from.insert((&late.by, &late.object)));
+        cause.loss_micros += late.loss_micros;
+        cause.first = cause.first.min(late.at);
+        cause.last = cause.last.max(late.at);
+    }
+
+    let mut states: BTreeMap<State, Group> = BTreeMap::new();
+    let mut repos: BTreeMap<String, Group> = BTreeMap::new();
+    for (id, group) in &objects {
+        let repo = repos.entry(id.repo.clone()).or_default();
+        *repo = repo.plus(*group);
+        if let Some(state) = statement.states.get(id) {
+            let state = states.entry(*state).or_default();
+            *state = state.plus(*group);
+        }
+    }
+    let on_objects = all(objects.values());
+    let outside = statement.outside.values().copied().fold(Amount::default(), Amount::plus);
+    Summary {
+        on_objects,
+        outside,
+        allocated_micros: on_objects.amount.micros + statement.shared.micros,
+        states,
+        repos,
+        objects,
+        accounts,
+        causes,
+    }
+}

@@ -6,13 +6,32 @@
 //! charged and is on no call: it is not in `total`. Amounts of two valuations are
 //! not to be added up.
 //! `as_of` is the moment an object was read of: nothing is known after it.
+//!
+//! `summary` has the accounts added up, to be shown as they are:
+//!
+//! | Table | A row for each | Order |
+//! |---|---|---|
+//! | `states` | state that an object is in | settled, recognized, open, reversed, abandoned |
+//! | `repos` | repository | the dearest first |
+//! | `accounts` | use of the calls; `null` is where it was not said | the dearest first |
+//! | `causes` | object that took from others after they were final; `null` is where it is not known | the largest loss first |
+//!
+//! - `on_objects`, `states`, `repos` and `objects` have the same total, each.
+//! - `loss_micros` is a part of the cost, and `kept_micros` the rest of it.
+//!   `late_micros` was lost after the outcome was final, and is not taken from either.
+//! - `amount` of an object is `null` when no call is on it: that is no cost of 0.
+//! - `share` is one amount as a part of another, from 0 to 1. It is `null` when the
+//!   other is 0, and when the two are not both amounts: a cost by a number of
+//!   objects is a mean, which `runchart` gives over those whose cost is known.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use runcollect_core::accounts::{Accounts, Measured, Used};
 use runcollect_core::entry::{Amount, Outside};
-use runcollect_core::item::Sum;
+use runcollect_core::item::{State, Sum};
 use runcollect_core::object::ObjectId;
+use runcollect_core::summary::{Group, Summary, Use, summarize};
 use serde::Serialize;
 
 use super::item_file::StateDto;
@@ -34,6 +53,71 @@ struct AccountsDto {
     lines: Vec<LineDto>,
     late: Vec<LateDto>,
     measures: Vec<MeasuredDto>,
+    summary: SummaryDto,
+}
+
+#[derive(Debug, Serialize)]
+struct SummaryDto {
+    on_objects: GroupDto,
+    outside: AmountDto,
+    allocated: PartDto,
+    states: Vec<StateRowDto>,
+    repos: Vec<RepoRowDto>,
+    accounts: Vec<AccountRowDto>,
+    causes: Vec<CauseRowDto>,
+}
+
+/// One amount as a part of another, in micro-USD.
+#[derive(Debug, Serialize)]
+struct PartDto {
+    micros: u128,
+    of_micros: u128,
+    share: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupDto {
+    objects: u64,
+    objects_without_calls: u64,
+    amount: AmountDto,
+    /// The cost as a part of the total.
+    share: Option<f64>,
+    kept_micros: u128,
+    loss_micros: u128,
+    late_micros: u128,
+}
+
+#[derive(Debug, Serialize)]
+struct StateRowDto {
+    state: StateDto,
+    #[serde(flatten)]
+    group: GroupDto,
+}
+
+#[derive(Debug, Serialize)]
+struct RepoRowDto {
+    repo: String,
+    #[serde(flatten)]
+    group: GroupDto,
+}
+
+#[derive(Debug, Serialize)]
+struct AccountRowDto {
+    account: Option<String>,
+    objects: u64,
+    amount: AmountDto,
+    /// The cost as a part of what is on objects.
+    share: Option<f64>,
+    loss_micros: u128,
+}
+
+#[derive(Debug, Serialize)]
+struct CauseRowDto {
+    by: Option<String>,
+    objects: u64,
+    loss_micros: u128,
+    first_at: u64,
+    last_at: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,10 +137,14 @@ struct AmountDto {
 #[derive(Debug, Serialize)]
 struct ObjectDto {
     object: String,
+    repo: String,
     state: StateDto,
     as_of: u64,
     recognized_at: Option<u64>,
     settled_at: Option<u64>,
+    amount: Option<AmountDto>,
+    loss_micros: u128,
+    late_micros: u128,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +179,7 @@ struct RatioDto {
     over_is: &'static str,
     under: u128,
     under_is: &'static str,
+    share: Option<f64>,
     unpriced_calls: u64,
     objects_without_calls: u64,
 }
@@ -139,9 +228,102 @@ fn sum(sum: Sum) -> &'static str {
     }
 }
 
+/// `part` of `whole`, from 0 to 1.
+fn share(part: u128, whole: u128) -> Option<f64> {
+    (whole > 0).then(|| part as f64 / whole as f64)
+}
+
+fn group(group: &Group, total: u128) -> GroupDto {
+    GroupDto {
+        objects: group.objects,
+        objects_without_calls: group.objects_without_calls,
+        amount: group.amount.into(),
+        share: share(group.amount.micros, total),
+        kept_micros: group.kept_micros(),
+        loss_micros: group.loss_micros,
+        late_micros: group.late_micros,
+    }
+}
+
+fn account_row(account: Option<String>, one: &Use, on_objects: u128) -> AccountRowDto {
+    AccountRowDto {
+        account,
+        objects: one.objects,
+        amount: one.amount.into(),
+        share: share(one.amount.micros, on_objects),
+        loss_micros: one.loss_micros,
+    }
+}
+
+/// The states, those that count first.
+const STATES: [State; 5] = [
+    State::Settled,
+    State::Recognized,
+    State::Open,
+    State::Reversed,
+    State::Abandoned,
+];
+
+fn summary(sums: &Summary, total: u128) -> SummaryDto {
+    // Rows of the same amount stay in the order of their names.
+    let mut repos: Vec<RepoRowDto> = sums
+        .repos
+        .iter()
+        .map(|(repo, one)| RepoRowDto {
+            repo: repo.clone(),
+            group: group(one, total),
+        })
+        .collect();
+    repos.sort_by_key(|row| Reverse(row.group.amount.micros));
+    let mut accounts: Vec<AccountRowDto> = sums
+        .accounts
+        .iter()
+        .map(|(account, one)| {
+            let account = account.as_ref().map(|account| account.0.clone());
+            account_row(account, one, sums.on_objects.amount.micros)
+        })
+        .collect();
+    accounts.sort_by_key(|row| Reverse(row.amount.micros));
+    let mut causes: Vec<CauseRowDto> = sums
+        .causes
+        .iter()
+        .map(|(by, cause)| CauseRowDto {
+            by: by.as_ref().map(shown),
+            objects: cause.objects,
+            loss_micros: cause.loss_micros,
+            first_at: cause.first.0,
+            last_at: cause.last.0,
+        })
+        .collect();
+    causes.sort_by_key(|row| Reverse(row.loss_micros));
+    SummaryDto {
+        on_objects: group(&sums.on_objects, total),
+        outside: sums.outside.into(),
+        allocated: PartDto {
+            micros: sums.allocated_micros,
+            of_micros: total,
+            share: share(sums.allocated_micros, total),
+        },
+        states: STATES
+            .into_iter()
+            .filter_map(|state| {
+                let one = sums.states.get(&state)?;
+                Some(StateRowDto {
+                    state: state.into(),
+                    group: group(one, total),
+                })
+            })
+            .collect(),
+        repos,
+        accounts,
+        causes,
+    }
+}
+
 /// Write the accounts as JSON, with a line break at the end.
 pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::Error> {
     let statement = &accounts.statement;
+    let sums = summarize(statement);
     let dto = AccountsDto {
         v: VERSION,
         object: (&accounts.object).into(),
@@ -158,12 +340,19 @@ pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::E
         objects: accounts
             .outcomes
             .iter()
-            .map(|(id, outcome)| ObjectDto {
-                object: shown(id),
-                state: outcome.state.into(),
-                as_of: outcome.as_of.0,
-                recognized_at: outcome.recognized_at.map(|at| at.0),
-                settled_at: outcome.settled_at.map(|at| at.0),
+            .map(|(id, outcome)| {
+                let one = sums.objects.get(id).copied().unwrap_or_default();
+                ObjectDto {
+                    object: shown(id),
+                    repo: id.repo.clone(),
+                    state: outcome.state.into(),
+                    as_of: outcome.as_of.0,
+                    recognized_at: outcome.recognized_at.map(|at| at.0),
+                    settled_at: outcome.settled_at.map(|at| at.0),
+                    amount: (one.amount.calls > 0).then(|| one.amount.into()),
+                    loss_micros: one.loss_micros,
+                    late_micros: one.late_micros,
+                }
             })
             .collect(),
         lines: statement
@@ -198,6 +387,9 @@ pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::E
                             over_is: sum(figure.over_is),
                             under: figure.under,
                             under_is: sum(figure.under_is),
+                            share: (figure.over_is != Sum::Count && figure.under_is != Sum::Count)
+                                .then(|| share(figure.over, figure.under))
+                                .flatten(),
                             unpriced_calls: figure.unpriced_calls,
                             objects_without_calls: figure.objects_without_calls,
                         };
@@ -218,6 +410,7 @@ pub fn format_accounts_json(accounts: &Accounts) -> Result<String, serde_json::E
                 }
             })
             .collect(),
+        summary: summary(&sums, statement.total.micros),
     };
     let mut json = serde_json::to_string_pretty(&dto)?;
     json.push('\n');

@@ -16,6 +16,7 @@ use crate::item::{
 use crate::object::{At, Event, EventKind, History, ObjectId, Unit};
 use crate::outcome::{Outcome, read};
 use crate::statement::state;
+use crate::summary::summarize;
 use crate::valuation::{Charge, Priced, value};
 
 const DAY: u64 = 86_400;
@@ -163,6 +164,39 @@ pub fn prop_nothing_is_lost_or_counted_twice(
         && made.total.micros == given
         && made.total.unpriced == unpriced
         && made.total.calls == calls.len() as u64
+}
+
+/// Every table of the summary has all that is on objects, whatever came of them.
+#[property(cases = 1000, seed = 7)]
+pub fn prop_every_table_adds_up_to_the_same(
+    calls: Vec<CallCase>,
+    first: Vec<EventCase>,
+    second: Vec<EventCase>,
+    written: u8,
+    days: u8,
+) -> bool
+    with {}
+    ensures result
+{
+    let entries = placed(&calls, &MoveBook::default());
+    let of = |events: &[EventCase]| {
+        read(&history(events, written, 23), &delivery(days), At(u64::MAX))
+    };
+    let outcomes: BTreeMap<ObjectId, Outcome> =
+        BTreeMap::from([(object(0), of(&first)), (object(1), of(&second)), (object(2), of(&[]))]);
+    let Ok(made) = state(&entries, &outcomes) else { return false };
+    let sums = summarize(&made);
+    let cost: u128 = made.lines.iter().map(|line| line.amount.micros).sum();
+    let late: u128 = made.late.iter().map(|line| line.loss_micros).sum();
+    let of_states: u128 = sums.states.values().map(|group| group.amount.micros).sum();
+    let of_repos: u128 = sums.repos.values().map(|group| group.amount.micros).sum();
+    let of_uses: u128 = sums.accounts.values().map(|one| one.amount.micros).sum();
+    let of_causes: u128 = sums.causes.values().map(|cause| cause.loss_micros).sum();
+    let kept = sums.on_objects.kept_micros() + sums.on_objects.loss_micros;
+    [of_states, of_repos, of_uses, kept].iter().all(|sum| *sum == cost)
+        && of_causes == late
+        && sums.on_objects.objects == 3
+        && sums.states.values().map(|group| group.objects).sum::<u64>() == 3
 }
 
 /// The lines of an object lose exactly the share of its cost, however many

@@ -20,6 +20,7 @@
 //!   - [`entry`]: every call, with its one place.
 //!   - [`outcome`]: what the history of an object comes to.
 //!   - [`statement`]: the costs beside the outcomes, and the measures.
+//!   - [`summary`]: the statement added up, as the tables a reader shows.
 //!   - [`fact`]: what was taken in from the outside, only added to.
 //!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
@@ -5870,6 +5871,318 @@ pub mod statement {
     }
 }
 
+pub mod summary {
+    //! The statement added up: by what came of the work, by repository, by what it
+    //! was used for, object by object, and by what caused a late loss.
+    //!
+    //! ```text
+    //! Statement ──summarize──> Summary ──┬──> states ─────┐
+    //!                                    ├──> repos ──────┼── each adds up to on_objects
+    //!                                    ├──> objects ────┘
+    //!                                    ├──> accounts    the same cost, by its use
+    //!                                    └──> causes      the late losses, by who caused them
+    //! ```
+    //!
+    //! These are the tables a reader of the accounts asks for first. A reader shows
+    //! them and adds up nothing, so that every reader shows the same.
+    //!
+    //! # What always holds
+    //!
+    //! - Total = on objects + shared + outside.
+    //! - An object is once in `states`, once in `repos` and once in `objects`.
+    //! - An object can be in several rows of `accounts`, so their `objects` do not add
+    //!   up. Their amounts and losses do.
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::entry::{Account, Amount};
+
+    use crate::item::State;
+
+    use crate::object::{At, ObjectId};
+
+    use crate::statement::Statement;
+
+    /// Objects added up.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Group {
+        /// How many objects.
+        pub objects: u64,
+        /// How many of them have no call at all.
+        pub objects_without_calls: u64,
+        /// What was used on them.
+        pub amount: Amount,
+        /// The part of the cost that was lost by the time they were final, or until
+        /// now, in micro-USD.
+        pub loss_micros: u128,
+        /// The part of the cost that was lost after they were final, in micro-USD. It
+        /// takes nothing from the outcome.
+        pub late_micros: u128,
+    }
+
+    impl Group {
+        /// The part of the cost that was not lost by the time they were final.
+        pub fn kept_micros(&self) -> u128 {
+            assert!(
+                self.loss_micros <= self.amount.micros,
+                "{}",
+                "rsfx requires failed: self.loss_micros <= self.amount.micros"
+            );
+            #[allow(clippy::let_unit_value)]
+            let result = self.__rsfx_body_kept_micros();
+            #[cfg(debug_assertions)]
+            {
+                assert!(
+                    result + self.loss_micros == self.amount.micros,
+                    "{}",
+                    "rsfx ensures failed: result + self.loss_micros == self.amount.micros"
+                );
+            }
+            result
+        }
+        #[allow(dead_code, clippy::all)]
+        fn __rsfx_body_kept_micros(&self) -> u128 {
+            self.amount.micros - self.loss_micros
+        }
+
+        fn plus(self, other: Group) -> Group {
+            Group {
+                objects: self.objects + other.objects,
+                objects_without_calls: self.objects_without_calls + other.objects_without_calls,
+                amount: self.amount.plus(other.amount),
+                loss_micros: self.loss_micros + other.loss_micros,
+                late_micros: self.late_micros + other.late_micros,
+            }
+        }
+    }
+
+    /// What was used on objects for one account.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Use {
+        /// On how many objects.
+        pub objects: u64,
+        /// What was used.
+        pub amount: Amount,
+        /// The part of the cost that was lost, in micro-USD.
+        pub loss_micros: u128,
+    }
+
+    /// What one object took from others after they were final.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Cause {
+        /// From how many objects.
+        pub objects: u64,
+        /// What they lost by it, in micro-USD.
+        pub loss_micros: u128,
+        /// When it first did.
+        pub first: At,
+        /// When it last did.
+        pub last: At,
+    }
+
+    /// The statement added up.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Summary {
+        /// All of the objects.
+        pub on_objects: Group,
+        /// What was used for no object, whatever the reason.
+        pub outside: Amount,
+        /// What is on one object or on several, in micro-USD: the part of the total
+        /// that is known to be for an object.
+        pub allocated_micros: u128,
+        /// By what came of them. A state that no object is in is not there.
+        pub states: BTreeMap<State, Group>,
+        /// By repository.
+        pub repos: BTreeMap<String, Group>,
+        /// Every object, those without a call included.
+        pub objects: BTreeMap<ObjectId, Group>,
+        /// By what it was used for. `None` is where that was not said.
+        pub accounts: BTreeMap<Option<Account>, Use>,
+        /// The losses that came after an outcome was final, by the object whose work
+        /// caused them. `None` is where that is not known.
+        pub causes: BTreeMap<Option<ObjectId>, Cause>,
+    }
+
+    fn all<'a>(groups: impl Iterator<Item = &'a Group>) -> Group {
+        groups.fold(Group::default(), |sum, group| sum.plus(*group))
+    }
+
+    /// Add the statement up.
+    pub fn summarize(statement: &Statement) -> Summary {
+        assert!(
+            statement.balances(),
+            "{}",
+            "rsfx requires failed: statement.balances()"
+        );
+        assert!(
+            statement
+                .lines
+                .iter()
+                .all(|line| line.loss_micros <= line.amount.micros),
+            "{}",
+            "rsfx requires failed: statement.lines.iter().all(|line| line.loss_micros <= line.amount.micros)"
+        );
+        assert!(
+            statement
+                .lines
+                .iter()
+                .all(|line| statement.states.contains_key(&line.object)),
+            "{}",
+            "rsfx requires failed: statement.lines.iter().all(|line| statement.states.contains_key(&line.object))"
+        );
+        assert!(
+            statement
+                .late
+                .iter()
+                .all(|late| statement.states.contains_key(&late.object)),
+            "{}",
+            "rsfx requires failed: statement.late.iter().all(|late| statement.states.contains_key(&late.object))"
+        );
+        #[allow(clippy::let_unit_value)]
+        let result = __rsfx_body_summarize(statement);
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                all(result.states.values()) == result.on_objects,
+                "{}",
+                "rsfx ensures failed: all(result.states.values()) == result.on_objects"
+            );
+            assert!(
+                all(result.repos.values()) == result.on_objects,
+                "{}",
+                "rsfx ensures failed: all(result.repos.values()) == result.on_objects"
+            );
+            assert!(
+                all(result.objects.values()) == result.on_objects,
+                "{}",
+                "rsfx ensures failed: all(result.objects.values()) == result.on_objects"
+            );
+            assert!(
+                result.on_objects.objects == statement.states.len() as u64,
+                "{}",
+                "rsfx ensures failed: result.on_objects.objects == statement.states.len() as u64"
+            );
+            assert!(
+                result
+                    .on_objects
+                    .amount
+                    .plus(statement.shared)
+                    .plus(result.outside)
+                    == statement.total,
+                "{}",
+                "rsfx ensures failed: result.on_objects.amount.plus(statement.shared).plus(result.outside) == statement.total"
+            );
+            assert!(
+                result
+                    .accounts
+                    .values()
+                    .map(|one| one.amount.micros)
+                    .sum::<u128>()
+                    == result.on_objects.amount.micros,
+                "{}",
+                "rsfx ensures failed: result.accounts.values().map(|one| one.amount.micros).sum::<u128>()\n        == result.on_objects.amount.micros"
+            );
+            assert!(
+                result
+                    .accounts
+                    .values()
+                    .map(|one| one.loss_micros)
+                    .sum::<u128>()
+                    == result.on_objects.loss_micros,
+                "{}",
+                "rsfx ensures failed: result.accounts.values().map(|one| one.loss_micros).sum::<u128>()\n        == result.on_objects.loss_micros"
+            );
+            assert!(
+                result
+                    .causes
+                    .values()
+                    .map(|one| one.loss_micros)
+                    .sum::<u128>()
+                    == result.on_objects.late_micros,
+                "{}",
+                "rsfx ensures failed: result.causes.values().map(|one| one.loss_micros).sum::<u128>()\n        == result.on_objects.late_micros"
+            );
+            assert!(
+                result.allocated_micros + result.outside.micros == statement.total.micros,
+                "{}",
+                "rsfx ensures failed: result.allocated_micros + result.outside.micros == statement.total.micros"
+            );
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_summarize(statement: &Statement) -> Summary {
+        let fresh = Group {
+            objects: 1,
+            objects_without_calls: 1,
+            ..Group::default()
+        };
+        let mut objects: BTreeMap<ObjectId, Group> = statement
+            .states
+            .keys()
+            .map(|id| (id.clone(), fresh))
+            .collect();
+        let mut accounts: BTreeMap<Option<Account>, Use> = BTreeMap::new();
+        let mut used_on: BTreeSet<(&Option<Account>, &ObjectId)> = BTreeSet::new();
+        for line in &statement.lines {
+            let object = objects.entry(line.object.clone()).or_insert(fresh);
+            object.objects_without_calls = 0;
+            object.amount = object.amount.plus(line.amount);
+            object.loss_micros += line.loss_micros;
+            let one = accounts.entry(line.account.clone()).or_default();
+            one.objects += u64::from(used_on.insert((&line.account, &line.object)));
+            one.amount = one.amount.plus(line.amount);
+            one.loss_micros += line.loss_micros;
+        }
+
+        let mut causes: BTreeMap<Option<ObjectId>, Cause> = BTreeMap::new();
+        let mut taken_from: BTreeSet<(&Option<ObjectId>, &ObjectId)> = BTreeSet::new();
+        for late in &statement.late {
+            objects
+                .entry(late.object.clone())
+                .or_insert(fresh)
+                .late_micros += late.loss_micros;
+            let cause = causes.entry(late.by.clone()).or_insert(Cause {
+                objects: 0,
+                loss_micros: 0,
+                first: late.at,
+                last: late.at,
+            });
+            cause.objects += u64::from(taken_from.insert((&late.by, &late.object)));
+            cause.loss_micros += late.loss_micros;
+            cause.first = cause.first.min(late.at);
+            cause.last = cause.last.max(late.at);
+        }
+
+        let mut states: BTreeMap<State, Group> = BTreeMap::new();
+        let mut repos: BTreeMap<String, Group> = BTreeMap::new();
+        for (id, group) in &objects {
+            let repo = repos.entry(id.repo.clone()).or_default();
+            *repo = repo.plus(*group);
+            if let Some(state) = statement.states.get(id) {
+                let state = states.entry(*state).or_default();
+                *state = state.plus(*group);
+            }
+        }
+        let on_objects = all(objects.values());
+        let outside = statement
+            .outside
+            .values()
+            .copied()
+            .fold(Amount::default(), Amount::plus);
+        Summary {
+            on_objects,
+            outside,
+            allocated_micros: on_objects.amount.micros + statement.shared.micros,
+            states,
+            repos,
+            objects,
+            accounts,
+            causes,
+        }
+    }
+}
+
 pub mod fact {
     //! What was taken in from the outside: facts, each a value with a key, kept in
     //! a [`FactBook`] that is only added to.
@@ -9181,6 +9494,8 @@ pub mod accounting_properties {
 
     use crate::statement::state;
 
+    use crate::summary::summarize;
+
     use crate::valuation::{Charge, Priced, value};
 
     const DAY: u64 = 86_400;
@@ -9367,6 +9682,59 @@ pub mod accounting_properties {
             && made.total.micros == given
             && made.total.unpriced == unpriced
             && made.total.calls == calls.len() as u64
+    }
+
+    /// Every table of the summary has all that is on objects, whatever came of them.
+    pub fn prop_every_table_adds_up_to_the_same(
+        calls: Vec<CallCase>,
+        first: Vec<EventCase>,
+        second: Vec<EventCase>,
+        written: u8,
+        days: u8,
+    ) -> bool {
+        #[allow(clippy::let_unit_value)]
+        let result =
+            __rsfx_body_prop_every_table_adds_up_to_the_same(calls, first, second, written, days);
+        #[cfg(debug_assertions)]
+        {
+            assert!(result, "{}", "rsfx ensures failed: result");
+        }
+        result
+    }
+    #[allow(dead_code, clippy::all)]
+    fn __rsfx_body_prop_every_table_adds_up_to_the_same(
+        calls: Vec<CallCase>,
+        first: Vec<EventCase>,
+        second: Vec<EventCase>,
+        written: u8,
+        days: u8,
+    ) -> bool {
+        let entries = placed(&calls, &MoveBook::default());
+        let of = |events: &[EventCase]| {
+            read(&history(events, written, 23), &delivery(days), At(u64::MAX))
+        };
+        let outcomes: BTreeMap<ObjectId, Outcome> = BTreeMap::from([
+            (object(0), of(&first)),
+            (object(1), of(&second)),
+            (object(2), of(&[])),
+        ]);
+        let Ok(made) = state(&entries, &outcomes) else {
+            return false;
+        };
+        let sums = summarize(&made);
+        let cost: u128 = made.lines.iter().map(|line| line.amount.micros).sum();
+        let late: u128 = made.late.iter().map(|line| line.loss_micros).sum();
+        let of_states: u128 = sums.states.values().map(|group| group.amount.micros).sum();
+        let of_repos: u128 = sums.repos.values().map(|group| group.amount.micros).sum();
+        let of_uses: u128 = sums.accounts.values().map(|one| one.amount.micros).sum();
+        let of_causes: u128 = sums.causes.values().map(|cause| cause.loss_micros).sum();
+        let kept = sums.on_objects.kept_micros() + sums.on_objects.loss_micros;
+        [of_states, of_repos, of_uses, kept]
+            .iter()
+            .all(|sum| *sum == cost)
+            && of_causes == late
+            && sums.on_objects.objects == 3
+            && sums.states.values().map(|group| group.objects).sum::<u64>() == 3
     }
 
     /// The lines of an object lose exactly the share of its cost, however many

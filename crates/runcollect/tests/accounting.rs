@@ -287,11 +287,32 @@ fn kept_facts_give_the_accounts_of_the_calls() {
 "##
         )
     );
-    assert!(
-        format_accounts_json(&accounts)
-            .expect("JSON")
-            .contains("acme/demo#5")
+    let json: serde_json::Value =
+        serde_json::from_str(&format_accounts_json(&accounts).expect("JSON")).expect("JSON");
+    let object = &json["objects"][0];
+    assert_eq!(object["object"], "acme/demo#5");
+    assert_eq!(object["amount"]["micros"], 10_000_000);
+    let summary = &json["summary"];
+    assert_eq!(summary["states"][0]["state"], "settled");
+    for all in [
+        &summary["on_objects"],
+        &summary["states"][0],
+        &summary["repos"][0],
+    ] {
+        assert_eq!(all["amount"], object["amount"]);
+        assert_eq!(all["kept_micros"], 10_000_000);
+    }
+    let uses = summary["accounts"].as_array().expect("a list");
+    let uses: Vec<_> = uses
+        .iter()
+        .map(|one| (one["account"].as_str(), one["share"].as_f64()))
+        .collect();
+    assert_eq!(
+        uses,
+        [(None, Some(0.7)), (Some("work/research"), Some(0.3))]
     );
+    assert_eq!(summary["allocated"]["of_micros"], 12_000_000);
+    assert_eq!(summary["outside"]["micros"], 2_000_000);
 }
 
 #[test]

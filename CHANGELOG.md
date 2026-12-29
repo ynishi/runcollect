@@ -31,6 +31,10 @@ and this project adheres to
   charged for a period (`--charges`) to its calls or settles it apart.
 - `accounts --records` writes the outcomes as records of `runchart`: what each cost,
   what of that was lost, and its verdicts.
+- `accounts` writes a `summary`: the cost, the loss and what was kept, added up by
+  what came of the work, by repository and by use, the late losses by what caused
+  them, and the share of the cost that is for an object. Each object has its own
+  sums. A ratio of two amounts has its `share`. A reader has nothing to add up.
 
 ### Fixed
 
