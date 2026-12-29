@@ -32,6 +32,7 @@ use runcollect::infra::{
 };
 use runcollect::item::ItemId;
 use runcollect::object::At;
+use runcollect::period::UtcOffset;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -153,6 +154,9 @@ enum Commands {
         /// Unix time to draw them up as of; now if omitted.
         #[arg(long)]
         at: Option<u64>,
+        /// The clock that days are cut by, as it is ahead of UTC, such as `+09:00`.
+        #[arg(long, default_value = "+00:00", allow_hyphen_values = true, value_parser = utc_offset)]
+        utc_offset: UtcOffset,
     },
     /// Diagnose the attribution coverage of a bundle.
     Doctor {
@@ -207,6 +211,10 @@ impl From<EventKindArg> for ProcessEventKind {
 fn load_bundle(input_dir: &Path) -> Result<CollectedFacts> {
     read_bundle(input_dir)
         .with_context(|| format!("failed to read bundle from {}", input_dir.display()))
+}
+
+fn utc_offset(text: &str) -> Result<UtcOffset, String> {
+    UtcOffset::parse(text).ok_or_else(|| "give it as +hh:mm or -hh:mm, at most 14:00".to_owned())
 }
 
 fn main() -> Result<()> {
@@ -381,6 +389,7 @@ fn main() -> Result<()> {
             charges,
             records,
             at,
+            utc_offset,
         } => {
             let now = At(at.unwrap_or_else(|| SystemClock.now_unix()));
             let book = book_of(JsonlFactStore::new(&facts).read()?).as_of(now);
@@ -399,7 +408,7 @@ fn main() -> Result<()> {
                 std::fs::write(&path, format_samples_jsonl(&accounts)?)
                     .with_context(|| format!("failed to write {}", path.display()))?;
             }
-            print!("{}", format_accounts_json(&accounts)?);
+            print!("{}", format_accounts_json(&accounts, utc_offset)?);
             Ok(())
         }
         Commands::Doctor {

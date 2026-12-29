@@ -71,6 +71,7 @@
 //! - [`valuation`]: what a call is taken to cost.
 //! - [`gather`]: which fact is about which object, and since when.
 //! - [`statement`]: the costs beside the outcomes, and the measures.
+//! - [`summary`] and [`period`]: the statement added up, and over time.
 //! - [`accounts`] and [`sample`]: all of it together, and object by object.
 //! - Its files are in [`infra::fact_source`], [`infra::fact_store`],
 //!   [`infra::item_file`], [`infra::charge_file`], [`infra::accounts_view`] and
@@ -199,7 +200,7 @@
 //! runcollect event add --events <jsonl> --kind <model|jig|process> --title <text> --repo <name> [--at <unix-secs>]
 //! runcollect doctor --in <dir> [--repo-name <name>]
 //! runcollect intake --facts <facts.jsonl> --repos <repos.json> [--ledger <jsonl>]...
-//! runcollect accounts --facts <facts.jsonl> --items <items.json> --by <outcome item> --valued <valuation item> [--charges <json>] [--records <jsonl>] [--at <unix-secs>]
+//! runcollect accounts --facts <facts.jsonl> --items <items.json> --by <outcome item> --valued <valuation item> [--charges <json>] [--records <jsonl>] [--at <unix-secs>] [--utc-offset <+hh:mm>]
 //! ```
 //!
 //! For example, two repositories and one ledger:
@@ -228,7 +229,8 @@
 //!   needed.
 //! - **`accounts`**: writes JSON to stdout ([`infra::accounts_view`]), and the
 //!   records for `runchart` to the file of `--records`. It asks nothing outside.
-//!   With `--at` it reads only what was heard up to then.
+//!   With `--at` it reads only what was heard up to then. `--utc-offset` is where
+//!   the days, weeks and months of its `periods` begin; it is UTC if omitted.
 //! - **One or several**: exactly one of `--repo` and `--repos` is needed. The
 //!   settings of a repository are options with `--repo`, and fields of the list
 //!   with `--repos`; the options are then an error.

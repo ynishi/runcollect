@@ -35,6 +35,9 @@ and this project adheres to
   what came of the work, by repository and by use, the late losses by what caused
   them, and the share of the cost that is for an object. Each object has its own
   sums. A ratio of two amounts has its `share`. A reader has nothing to add up.
+- `accounts` writes `periods`: by day, week and month, what was used, which outcomes
+  counted and became final with what they cost, and what was lost late.
+  `--utc-offset` says where a day begins.
 
 ### Fixed
 
