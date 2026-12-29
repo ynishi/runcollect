@@ -18,6 +18,7 @@
 //!   - [`entry`]: every call, with its one place.
 //!   - [`outcome`]: what the history of an object comes to.
 //!   - [`statement`]: the costs beside the outcomes, and the measures.
+//!   - [`summary`]: the statement added up, as the tables a reader shows.
 //!   - [`fact`]: what was taken in from the outside, only added to.
 //!   - [`valuation`]: what a call is taken to cost.
 //!   - [`gather`]: which fact is about which object.
@@ -86,6 +87,11 @@ pub mod outcome;
 pub mod statement;
 
 #[allow_effects()]
+#[deps(object, item, entry, statement)]
+#[require_contracts]
+pub mod summary;
+
+#[allow_effects()]
 #[deps(object, item, entry, price)]
 #[require_contracts]
 pub mod fact;
@@ -123,5 +129,5 @@ pub mod properties;
 
 #[cfg(test)]
 #[allow_effects()]
-#[deps(object, item, entry, outcome, statement, valuation)]
+#[deps(object, item, entry, outcome, statement, summary, valuation)]
 pub mod accounting_properties;
