@@ -41,8 +41,8 @@ use serde_json::{Map, Value};
 
 use super::git_source::GitRepo;
 use super::token_source::{
-    each_row, is_call, parse_account, parse_call_id, parse_cost_lines, parse_rfc3339_unix,
-    parse_tags, parse_timestamp, parse_token_counts, tag_value,
+    each_row, given_tags, is_call, parse_account, parse_call_id, parse_cost_lines,
+    parse_rfc3339_unix, parse_tags, parse_timestamp, parse_token_counts, tag_value,
 };
 
 /// The most pull requests and runs asked for at once.
@@ -601,10 +601,7 @@ pub fn read_ledgers(paths: &[PathBuf]) -> Result<Vec<Fact>, AppError> {
                 tokens: parse_token_counts(obj).map_err(wrong)?,
                 lines: parse_cost_lines(obj).map_err(wrong)?,
                 account,
-                marks: marks_of(
-                    &parse_tags(obj, line_no, path)?,
-                    &work_names(obj).map_err(wrong)?,
-                ),
+                marks: marks_of(obj, &parse_tags(obj, line_no, path)?).map_err(wrong)?,
             };
             match calls.insert(call.clone(), fact) {
                 None => Ok(()),
@@ -669,12 +666,40 @@ fn commits_made(obj: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// What the `work` of a row says a call was for.
-enum Work {
-    /// This one.
-    One(Tie, String),
-    /// One of these, and the ledger does not say which.
-    Several(Tie, Vec<String>),
+/// A name of the work a call was for: that of a worktree or of a branch, and the
+/// repository it is one of, when that is told. The same name in two is two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Name {
+    tie: Tie,
+    name: String,
+    repo: Option<String>,
+}
+
+/// A step of the ledger that tells of the work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// What was worked on, by the call or by those of its prompt.
+    WorkedOn,
+    /// Where the call was made.
+    MadeIn,
+    /// The branch it was made on.
+    Branch,
+}
+
+/// What the ledger tells of a piece of work: its name, unless the repository alone is
+/// told, and its repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    name: Option<(Tie, String)>,
+    repo: Option<String>,
+}
+
+/// What the `work` of a row says a call was for: the candidates of one step, more than
+/// one when the ledger does not say which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Work {
+    step: Step,
+    candidates: Vec<Candidate>,
 }
 
 impl Work {
@@ -686,32 +711,56 @@ impl Work {
             Some(Value::Object(work)) => work,
             Some(_) => return Err("a `work` that is no object".to_string()),
         };
-        let (tie, member) = match text(work, "rests_on") {
-            Some("worked_on" | "made_in" | "prompt") => (Tie::Worktree, "worktree"),
-            Some("branch") => (Tie::Branch, "branch"),
+        let step = match text(work, "rests_on") {
+            Some("worked_on" | "prompt") => Step::WorkedOn,
+            Some("made_in") => Step::MadeIn,
+            Some("branch") => Step::Branch,
             _ => return Err("a `work` that rests on nothing that is known".to_string()),
         };
-        let name = |value: &Value| {
-            let name = value.as_str().filter(|name| !name.is_empty());
-            name.map(str::to_string)
-                .ok_or_else(|| "a name in `work` that is empty or no text".to_string())
-        };
-        let other = if member == "branch" {
-            "worktree"
-        } else {
-            "branch"
-        };
-        if work.contains_key(other) {
-            return Err(format!("a `work` with a `{other}` it does not rest on"));
-        }
-        match (work.get(member), work.get("several")) {
-            (Some(one), None) => Ok(Some(Work::One(tie, name(one)?))),
-            (None, Some(Value::Array(several))) if several.len() > 1 => {
-                let names = several.iter().map(name).collect::<Result<_, _>>()?;
-                Ok(Some(Work::Several(tie, names)))
+        let candidates = match work.get("several") {
+            None => vec![Self::candidate(work, step)?],
+            Some(Value::Array(several)) if several.len() > 1 => {
+                if ["worktree", "branch", "repo"]
+                    .iter()
+                    .any(|it| work.contains_key(*it))
+                {
+                    return Err("a `work` that names one and several".to_string());
+                }
+                let one = |value: &Value| match value {
+                    Value::Object(one) => Self::candidate(one, step),
+                    _ => Err("a candidate in `work` that is no object".to_string()),
+                };
+                several.iter().map(one).collect::<Result<_, _>>()?
             }
-            _ => Err("a `work` that names neither one nor several".to_string()),
+            Some(_) => return Err("a `several` in `work` that is not several".to_string()),
+        };
+        Ok(Some(Work { step, candidates }))
+    }
+
+    fn candidate(obj: &Map<String, Value>, step: Step) -> Result<Candidate, String> {
+        let word = |member: &str| match obj.get(member) {
+            None => Ok(None),
+            Some(Value::String(word)) if !word.is_empty() => Ok(Some(word.clone())),
+            Some(_) => Err("a name in `work` that is empty or no text".to_string()),
+        };
+        let name = match (word("worktree")?, word("branch")?) {
+            (None, None) => None,
+            (Some(name), None) if step != Step::Branch => Some((Tie::Worktree, name)),
+            (None, Some(name)) if step == Step::Branch => Some((Tie::Branch, name)),
+            _ => return Err("a `work` with a name it does not rest on".to_string()),
+        };
+        let repo = word("repo")?.map(|repo| repo.to_lowercase());
+        if name.is_none() && (repo.is_none() || step == Step::Branch) {
+            return Err("a `work` that names nothing".to_string());
         }
+        Ok(Candidate { name, repo })
+    }
+
+    /// The one repository of all its candidates.
+    fn repo(&self) -> Option<&str> {
+        let first = self.candidates.first()?.repo.as_deref()?;
+        let is_first = |one: &Candidate| one.repo.as_deref() == Some(first);
+        self.candidates.iter().all(is_first).then_some(first)
     }
 }
 
@@ -728,56 +777,116 @@ impl Work {
 /// Where a call was made is asked last: a session in the main checkout can work on a
 /// worktree by its path. When the work is on the worktree the call was made in, the
 /// branch of that place is a name of it too: a worktree can hold a branch of another
-/// name.
-fn work_names(obj: &Map<String, Value>) -> Result<Vec<(Tie, String)>, String> {
-    let work = Work::of(obj)?;
+/// name. The branch is of the repository of that place, which the ledger says only when
+/// the work rests on the place.
+fn work_names(obj: &Map<String, Value>, work: Option<&Work>) -> Vec<Name> {
     let given = given_names(obj);
     if !given.is_empty() {
-        return Ok(given);
+        return given;
     }
-    let place = || {
+    // `repo` is that of the place, when it is told.
+    let place = |repo: Option<&String>| -> Vec<Name> {
         [(Tie::Worktree, "worktree"), (Tie::Branch, "branch")]
             .into_iter()
-            .filter_map(|(tie, member)| Some((tie, text(obj, member)?.to_string())))
+            .filter_map(|(tie, member)| {
+                Some(Name {
+                    tie,
+                    name: text(obj, member)?.to_string(),
+                    repo: repo.cloned(),
+                })
+            })
             .collect()
     };
-    Ok(match work {
-        None => place(),
-        Some(Work::One(Tie::Worktree, name)) if text(obj, "worktree") == Some(&name) => place(),
-        Some(Work::One(tie, name)) => vec![(tie, name)],
-        Some(Work::Several(tie, names)) => names.into_iter().map(|name| (tie, name)).collect(),
-    })
+    let Some(work) = work else {
+        return place(None);
+    };
+    if let [Candidate { name, repo }] = work.candidates.as_slice() {
+        let is_the_place = match name {
+            // Another repository can have a worktree of the same name: the place is the same
+            // for sure when the work rests on it, and when no repository is told.
+            Some((tie, name)) => {
+                *tie == Tie::Worktree
+                    && text(obj, "worktree") == Some(name.as_str())
+                    && (work.step == Step::MadeIn || repo.is_none())
+            }
+            None => work.step == Step::MadeIn,
+        };
+        if is_the_place {
+            return place(repo.as_ref());
+        }
+    }
+    // Of one that is told by its repository alone nothing is named: what was worked on
+    // is not at the place.
+    let named = work.candidates.iter().filter_map(|one| {
+        let (tie, name) = one.name.clone()?;
+        Some(Name {
+            tie,
+            name,
+            repo: one.repo.clone(),
+        })
+    });
+    named.collect()
 }
 
-/// The names in the tags a person or an agent gave. A tag that rests on the `work` of
-/// the row alone is the ledger's own.
-fn given_names(obj: &Map<String, Value>) -> Vec<(Tie, String)> {
-    let is_given = |tag: &Value| match tag.get("from").and_then(Value::as_array) {
-        Some(from) => from.is_empty() || from.iter().any(|one| one.get("work").is_none()),
-        None => true,
-    };
-    let tags = obj.get("tags").and_then(Value::as_array);
-    tags.into_iter()
-        .flatten()
-        .filter(|tag| is_given(tag))
-        .filter_map(|tag| tag.as_str().or_else(|| tag.get("tag")?.as_str()))
+fn given_names(obj: &Map<String, Value>) -> Vec<Name> {
+    given_tags(obj)
         .filter_map(|tag| {
-            let named = |tie, prefix| Some((tie, tag_value(tag, prefix)?.to_string()));
+            let named = |tie, prefix| {
+                Some(Name {
+                    tie,
+                    name: tag_value(tag, prefix)?.to_string(),
+                    repo: None,
+                })
+            };
             named(Tie::Worktree, "#worktree:").or_else(|| named(Tie::Branch, "#branch:"))
         })
         .collect()
 }
 
-/// What the tags and the names of [`work_names`] say of the work the call was for. A
-/// number and a name hold only beside the name of one repository.
-fn marks_of(tags: &[String], names: &[(Tie, String)]) -> Vec<Mark> {
-    let mut repos: Vec<String> = tags
-        .iter()
+/// The repositories a person or an agent says the call was for, each once. A word that
+/// is no `owner/name` names none.
+fn given_repos(obj: &Map<String, Value>) -> Vec<String> {
+    let mut repos: Vec<String> = given_tags(obj)
         .filter_map(|tag| tag_value(tag, "#repo:"))
+        .filter(|repo| repo.contains('/'))
         .map(str::to_lowercase)
         .collect();
     repos.sort_unstable();
     repos.dedup();
+    repos
+}
+
+/// What a row says of the work its call was for.
+///
+/// A number and a name hold only beside one repository:
+///
+/// ```text
+/// the tags `#repo` of a person or an agent   several name none
+/// the repository beside the name             told by the ledger of the same place
+/// the repository of `work`                   for a number or a name that a tag gave
+/// ```
+///
+/// A name the ledger has in another repository than the tags say is no mark: it is not
+/// one of theirs.
+fn marks_of(obj: &Map<String, Value>, tags: &[String]) -> Result<Vec<Mark>, String> {
+    let work = Work::of(obj)?;
+    let given = given_repos(obj);
+    let repo_beside = |own: Option<&str>| -> Option<String> {
+        match (given.as_slice(), own) {
+            ([], own) => own.map(str::to_string),
+            ([repo], None) => Some(repo.clone()),
+            ([repo], Some(own)) => (repo == own).then(|| repo.clone()),
+            _ => None,
+        }
+    };
+    // Of a tag that gives a number or a name, the repository is said by another tag or
+    // by the ledger, and the word of a person comes before that of the ledger.
+    let of_a_tag = match given.as_slice() {
+        [] => work.as_ref().and_then(Work::repo).map(str::to_string),
+        [repo] => Some(repo.clone()),
+        _ => None,
+    };
+    let is_the_ledgers = given_names(obj).is_empty();
     let mut marks: Vec<Mark> = tags
         .iter()
         .filter_map(|tag| {
@@ -792,27 +901,30 @@ fn marks_of(tags: &[String], names: &[(Tie, String)]) -> Vec<Mark> {
                 Some(number) => (Tie::PullRequest, number),
                 None => (Tie::Issue, tag_value(tag, "#issue:")?),
             };
-            let [repo] = repos.as_slice() else {
-                return None;
-            };
-            number.bytes().all(|b| b.is_ascii_digit()).then(|| Mark {
+            let is_number = number.bytes().all(|b| b.is_ascii_digit());
+            is_number.then_some(Mark {
                 tie,
-                repo: repo.clone(),
+                repo: of_a_tag.clone()?,
                 key: number.to_string(),
             })
         })
         .collect();
-    if let [repo] = repos.as_slice() {
-        let named = names.iter().filter(|(_, name)| !name.is_empty());
-        marks.extend(named.map(|(tie, name)| Mark {
-            tie: *tie,
-            repo: repo.clone(),
-            key: name.clone(),
-        }));
-    }
+    let named = work_names(obj, work.as_ref()).into_iter();
+    marks.extend(named.filter(|one| !one.name.is_empty()).filter_map(|one| {
+        let repo = if is_the_ledgers {
+            repo_beside(one.repo.as_deref())
+        } else {
+            of_a_tag.clone()
+        };
+        Some(Mark {
+            tie: one.tie,
+            repo: repo?,
+            key: one.name,
+        })
+    }));
     marks.sort_unstable();
     marks.dedup();
-    marks
+    Ok(marks)
 }
 
 #[cfg(test)]
@@ -854,104 +966,184 @@ mod tests {
         assert_eq!(joined_subject("wait…", "Body"), "wait…");
     }
 
-    fn names(row: &str) -> Vec<(Tie, String)> {
-        let Ok(Value::Object(row)) = serde_json::from_str(row) else {
-            panic!("a row");
+    /// The marks of a row with these members, as `<tie> <repository> <key>`.
+    fn marks(members: &[&str]) -> Vec<String> {
+        let row = format!("{{{}}}", members.join(","));
+        let row: Map<String, Value> = serde_json::from_str(&row).expect("a row");
+        let tags = parse_tags(&row, 1, Path::new("rows")).expect("tags");
+        let marks = marks_of(&row, &tags).expect("a row that can be read");
+        let tie = |tie| match tie {
+            Tie::Commit => "commit",
+            Tie::PullRequest => "pr",
+            Tie::Issue => "issue",
+            Tie::Worktree => "worktree",
+            Tie::Branch => "branch",
+            Tie::NextCommit => "next",
         };
-        work_names(&row).expect("a row that can be read")
+        let shown = |mark: &Mark| format!("{} {} {}", tie(mark.tie), mark.repo, mark.key);
+        marks.iter().map(shown).collect()
     }
+
+    const PLACE: &str = r#""worktree":"here","branch":"feat/long""#;
 
     #[test]
     fn a_number_or_a_name_without_one_repository_is_no_mark() {
-        let tags = |tags: &[&str]| tags.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let names = names(r#"{"worktree":"x","branch":"feat/x"}"#);
-        assert!(marks_of(&tags(&["#issue:5"]), &names).is_empty());
-        assert!(marks_of(&tags(&["#issue:5", "#repo:a/b", "#repo:a/c"]), &names).is_empty());
-        let marks = marks_of(
-            &tags(&["#issue:5", "#repo:A/b", "#commit:ABCDEF1", "#commit:HEAD"]),
-            &names,
+        assert!(marks(&[PLACE, r##""tags":["#issue:5"]"##]).is_empty());
+        assert!(marks(&[PLACE, r##""tags":["#issue:5","#repo:a/b","#repo:a/c"]"##]).is_empty());
+        assert_eq!(
+            marks(&[
+                PLACE,
+                r##""tags":["#issue:5","#repo:A/b","#commit:ABCDEF1","#commit:HEAD"]"##
+            ]),
+            [
+                "commit  abcdef1",
+                "issue a/b 5",
+                "worktree a/b here",
+                "branch a/b feat/long"
+            ]
         );
-        let expected = [
-            (Tie::Commit, "", "abcdef1"),
-            (Tie::Issue, "a/b", "5"),
-            (Tie::Worktree, "a/b", "x"),
-            (Tie::Branch, "a/b", "feat/x"),
-        ];
-        let found: Vec<_> = marks
-            .iter()
-            .map(|mark| (mark.tie, mark.repo.as_str(), mark.key.as_str()))
-            .collect();
-        assert_eq!(found, expected);
     }
 
     #[test]
     fn what_a_call_was_for_comes_before_where_it_was_made() {
-        let place = r#""worktree":"here","branch":"feat/long""#;
-        let own = r##""tags":[{"tag":"#worktree:there","from":[{"work":{}}]}]"##;
-        let there = r#""work":{"worktree":"there","rests_on":"worked_on"}"#;
-        let is_here = |tie, name| vec![(tie, name), (Tie::Branch, "feat/long")];
-        let cases: Vec<(String, Vec<(Tie, &str)>)> = vec![
-            (String::new(), is_here(Tie::Worktree, "here")),
-            (r#""work":null"#.into(), is_here(Tie::Worktree, "here")),
-            (format!("{there},{own}"), vec![(Tie::Worktree, "there")]),
+        let is_here = ["worktree a/b here", "branch a/b feat/long"];
+        for (work, expected) in [
+            ("null", is_here.to_vec()),
             (
-                r#""work":{"several":["a","b"],"rests_on":"prompt"}"#.into(),
-                vec![(Tie::Worktree, "a"), (Tie::Worktree, "b")],
+                r#"{"worktree":"there","rests_on":"worked_on"}"#,
+                vec!["worktree a/b there"],
             ),
             (
-                r#""work":{"several":["a","b"],"rests_on":"branch"}"#.into(),
-                vec![(Tie::Branch, "a"), (Tie::Branch, "b")],
+                r#"{"several":[{"worktree":"a"},{"worktree":"b"}],"rests_on":"prompt"}"#,
+                vec!["worktree a/b a", "worktree a/b b"],
             ),
             (
-                r#""work":{"several":["a","b"],"rests_on":"made_in"}"#.into(),
-                vec![(Tie::Worktree, "a"), (Tie::Worktree, "b")],
+                r#"{"several":[{"branch":"a"},{"branch":"b"}],"rests_on":"branch"}"#,
+                vec!["branch a/b a", "branch a/b b"],
             ),
             // The branch of the place names the same work when that is on the worktree there.
             (
-                r#""work":{"worktree":"here","rests_on":"made_in"}"#.into(),
-                is_here(Tie::Worktree, "here"),
+                r#"{"worktree":"here","rests_on":"made_in"}"#,
+                is_here.to_vec(),
             ),
             (
-                r#""work":{"worktree":"here","rests_on":"worked_on"}"#.into(),
-                is_here(Tie::Worktree, "here"),
+                r#"{"worktree":"here","rests_on":"worked_on"}"#,
+                is_here.to_vec(),
             ),
-        ];
-        for (members, expected) in cases {
-            let row = [place, &members].join(",");
-            let row = format!("{{{}}}", row.trim_end_matches(','));
-            let found = names(&row);
-            let found: Vec<_> = found.iter().map(|(tie, name)| (*tie, &**name)).collect();
-            assert_eq!(found, expected, "{row}");
+        ] {
+            let work = format!(r#""work":{work}"#);
+            assert_eq!(
+                marks(&[PLACE, &work, r##""tags":["#repo:a/b"]"##]),
+                expected,
+                "{work}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_of_the_repository_the_ledger_says_beside_it() {
+        for (work, expected) in [
+            (
+                r#"{"worktree":"x","repo":"A/b","rests_on":"worked_on"}"#,
+                vec!["worktree a/b x"],
+            ),
+            (
+                r#"{"branch":"x","repo":"a/b","rests_on":"branch"}"#,
+                vec!["branch a/b x"],
+            ),
+            (
+                r#"{"worktree":"here","repo":"a/b","rests_on":"made_in"}"#,
+                vec!["worktree a/b here", "branch a/b feat/long"],
+            ),
+            // One of the same name can be in another repository than the place.
+            (
+                r#"{"worktree":"here","repo":"a/b","rests_on":"worked_on"}"#,
+                vec!["worktree a/b here"],
+            ),
+            (
+                r#"{"several":[{"worktree":"x","repo":"a/b"},{"worktree":"x","repo":"a/c"}],"rests_on":"worked_on"}"#,
+                vec!["worktree a/b x", "worktree a/c x"],
+            ),
+            // One whose repository is not told is none.
+            (
+                r#"{"several":[{"worktree":"x","repo":"a/b"},{"worktree":"y"}],"rests_on":"worked_on"}"#,
+                vec!["worktree a/b x"],
+            ),
+            (r#"{"worktree":"x","rests_on":"worked_on"}"#, vec![]),
+            // The repository of the place is that of its names; one worked on is not.
+            (
+                r#"{"repo":"a/b","rests_on":"made_in"}"#,
+                vec!["worktree a/b here", "branch a/b feat/long"],
+            ),
+            (r#"{"repo":"a/b","rests_on":"worked_on"}"#, vec![]),
+        ] {
+            assert_eq!(
+                marks(&[PLACE, &format!(r#""work":{work}"#)]),
+                expected,
+                "{work}"
+            );
         }
     }
 
     #[test]
     fn what_a_person_or_an_agent_says_comes_first() {
-        for (tag, expected) in [
+        let work = r#""work":{"worktree":"there","repo":"a/b","rests_on":"worked_on"}"#;
+        for (tags, expected) in [
+            // A tag of the ledger itself is what `work` says already.
+            (
+                r##"{"tag":"#worktree:there","from":[{"work":{}}]},{"tag":"#repo:a/b","from":[{"work":{}}]}"##,
+                vec!["worktree a/b there"],
+            ),
             (
                 r##"{"tag":"#worktree:said","from":[{"work":{}},{"label":"l"}]}"##,
-                (Tie::Worktree, "said"),
+                vec!["worktree a/b said"],
             ),
             (
                 r##"{"tag":"#branch:feat/said","from":[]}"##,
-                (Tie::Branch, "feat/said"),
+                vec!["branch a/b feat/said"],
             ),
-            (r##""#worktree:said""##, (Tie::Worktree, "said")),
+            (r##""#worktree:said""##, vec!["worktree a/b said"]),
+            (r##""#issue:5""##, vec!["issue a/b 5", "worktree a/b there"]),
+            // It is said to be of another repository, and the name is not one of that.
+            (r##""#repo:a/c""##, vec![]),
+            (r##""#repo:a/c","#issue:5""##, vec!["issue a/c 5"]),
+            (
+                r##""#repo:a/c","#issue:5",{"tag":"#repo:a/b","from":[{"work":{}}]}"##,
+                vec!["issue a/c 5"],
+            ),
+            (
+                r##""#repo:a/c","#worktree:said""##,
+                vec!["worktree a/c said"],
+            ),
+            (r##""#repo:a/c","#repo:a/b""##, vec![]),
+            // No repository is named by a word without its owner.
+            (r##""#repo:b""##, vec!["worktree a/b there"]),
         ] {
-            let work = r#""work":{"worktree":"there","rests_on":"worked_on"}"#;
-            let found = names(&format!(r#"{{"worktree":"here",{work},"tags":[{tag}]}}"#));
-            let found: Vec<_> = found.iter().map(|(tie, name)| (*tie, &**name)).collect();
-            assert_eq!(found, [expected], "{tag}");
+            let tags = format!(r#""tags":[{tags}]"#);
+            assert_eq!(marks(&[PLACE, work, &tags]), expected, "{tags}");
         }
+    }
+
+    /// A number and a name of a tag are of one repository, and the ledger names two.
+    #[test]
+    fn a_tag_beside_several_repositories_of_the_ledger_is_no_mark() {
+        let work = |of: &str| {
+            format!(
+                r#""work":{{"several":[{{"worktree":"x","repo":"a/b"}},{{"worktree":"y","repo":"{of}"}}],"rests_on":"worked_on"}}"#
+            )
+        };
+        let said = r##""tags":["#issue:5","#worktree:said"]"##;
+        assert!(marks(&[&work("a/c"), said]).is_empty());
+        assert_eq!(
+            marks(&[&work("a/b"), said]),
+            ["issue a/b 5", "worktree a/b said"]
+        );
     }
 
     #[test]
     fn a_name_that_is_given_twice_is_one_mark() {
-        let twice = [
-            (Tie::Worktree, "x".to_string()),
-            (Tie::Worktree, "x".to_string()),
-        ];
-        assert_eq!(marks_of(&["#repo:a/b".to_string()], &twice).len(), 1);
+        let tags = r##""tags":["#repo:a/b","#worktree:x","#worktree:x"]"##;
+        assert_eq!(marks(&[tags]), ["worktree a/b x"]);
     }
 
     #[test]
@@ -969,10 +1161,15 @@ mod tests {
             r#"{"rests_on":"prompt","worktree":"a","several":["a","b"]}"#,
             r#"{"rests_on":"prompt","several":"a"}"#,
             r#"{"rests_on":"prompt","several":["a"]}"#,
-            r#"{"rests_on":"prompt","several":["a",1]}"#,
+            r#"{"rests_on":"prompt","several":["a","b"]}"#,
+            r#"{"rests_on":"prompt","several":[{"worktree":"a"},{}]}"#,
+            r#"{"rests_on":"prompt","several":[{"worktree":"a"},{"branch":"b"}]}"#,
+            r#"{"rests_on":"prompt","repo":"a/b","several":[{"worktree":"a"},{"worktree":"b"}]}"#,
+            r#"{"rests_on":"worked_on","worktree":"a","repo":1}"#,
+            r#"{"rests_on":"branch","repo":"a/b"}"#,
         ] {
             let row = serde_json::from_str(&format!(r#"{{"work":{work}}}"#)).expect("a row");
-            assert!(work_names(&row).is_err(), "{work}");
+            assert!(marks_of(&row, &[]).is_err(), "{work}");
         }
     }
 }

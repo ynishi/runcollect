@@ -28,7 +28,9 @@ and this project adheres to
 - A call is placed by a commit, a number, or the worktree or branch of the work it
   was for: that of a tag `#worktree:<name>` or `#branch:<name>` a person or an agent
   gave, else what `tokenprobe` says in `work` of a row, else where the call was
-  made. One for several pull requests is shared by them and never split.
+  made. The repository is that of a tag `#repo:<owner/name>` a person or an agent
+  gave, else the one `work` names beside the worktree or the branch. One for
+  several pull requests is shared by them and never split.
 - A valuation says which line of cost of a ledger is read, or gives what was
   charged for a period (`--charges`) to its calls or settles it apart.
 - `accounts --records` writes the outcomes as records of `runchart`: what each cost,

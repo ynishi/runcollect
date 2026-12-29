@@ -189,6 +189,13 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
             r##"{{"row":"call","call":"{id}","session":"s","at":"1970-01-01T{hour:02}:00:00Z","costs":{{"reported":{{"usd":"1"}}}},{site},"tags":[{{"tag":"#repo:{REPO}","from":[]}}]}}"##
         )
     };
+    let untagged =
+        |row: String| row.replace(&format!(r##"{{"tag":"#repo:{REPO}","from":[]}}"##), "");
+    let in_repo = |repo: &str| {
+        format!(
+            r#""worktree":null,"branch":"main","work":{{"worktree":"login","repo":"{repo}","rests_on":"worked_on"}}"#
+        )
+    };
     let rows = [
         call("first", 2, r#""worktree":"login","branch":"feat/other""#),
         call("between", 6, r#""worktree":"login","branch":"feat/login""#),
@@ -208,8 +215,11 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
         call(
             "several",
             7,
-            r#""worktree":null,"branch":"main","work":{"several":["login","other"],"rests_on":"prompt"}"#,
+            r#""worktree":null,"branch":"main","work":{"several":[{"worktree":"login"},{"worktree":"other"}],"rests_on":"prompt"}"#,
         ),
+        // No person says the repository; the ledger does, of the place it names.
+        untagged(call("ledger", 7, &in_repo(REPO))),
+        untagged(call("elsewhere", 7, &in_repo("acme/other"))),
     ];
     let ledger = directory("sites").join("rows.jsonl");
     fs::write(&ledger, rows.join("\n")).expect("a ledger");
@@ -256,6 +266,11 @@ fn a_call_is_for_the_pull_request_its_worktree_was_of_at_that_time() {
     );
     // Made in the main checkout, for the work the ledger names.
     assert_eq!(["for", "several"].map(place), ["2", "shared by 2 and 3"]);
+    // By the repository the ledger names, and a worktree of the same name in another.
+    assert_eq!(
+        ["ledger", "elsewhere"].map(place),
+        ["2", "Outside(NotHeard)"]
+    );
     // Worked on where it was made, in a worktree with a branch of another name.
     assert_eq!(place("there"), "3");
 }

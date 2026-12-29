@@ -1044,6 +1044,21 @@ fn tags_are_read_as_marks() {
 }
 
 #[test]
+fn the_repository_a_person_says_comes_before_that_of_the_ledger() {
+    let own = r##"{"tag":"#repo:other/x","from":[{"work":{}}]}"##;
+    assert_eq!(
+        marks_of(&format!(
+            r##","tags":["#issue:42",{own},"#repo:acme/demo"]"##
+        )),
+        issue_42_in(&["acme/demo"])
+    );
+    assert_eq!(
+        marks_of(&format!(r##","tags":["#issue:42",{own}]"##)),
+        issue_42_in(&["other/x"])
+    );
+}
+
+#[test]
 fn a_tag_that_is_not_a_hash_or_a_number_is_no_mark() {
     assert_eq!(
         marks_of(r##","tags":["#commit:HEAD","#issue:abc","#refactor"]"##),
